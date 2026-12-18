@@ -373,7 +373,7 @@ fn read_restricted_token_file(path: &Path) -> Result<SecretString, CoreError> {
 }
 
 fn is_allowed_token_command_env_key(key: &str) -> bool {
-    if key.starts_with("KAT0_NEX0_MCP_SESSION_TOKEN") {
+    if key.starts_with("KAT0_NEXUS_MCP_SESSION_TOKEN") {
         return false;
     }
     is_allowed_subprocess_env_key(key)
@@ -628,7 +628,7 @@ mod tests {
         assert!(!is_allowed_token_command_env_key("MCPHUB_TOKEN"));
         assert!(!is_allowed_token_command_env_key("CARGO_PKG_NAME"));
         assert!(!is_allowed_token_command_env_key(
-            "KAT0_NEX0_MCP_SESSION_TOKEN"
+            "KAT0_NEXUS_MCP_SESSION_TOKEN"
         ));
 
         let argv = vec![

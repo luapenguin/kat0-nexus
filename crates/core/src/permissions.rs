@@ -1172,7 +1172,7 @@ pub fn filter_allowlisted_env(
     vars.into_iter()
         .filter(|(k, _)| {
             is_allowed_subprocess_env_key(k)
-                && !k.starts_with("KAT0_NEX0_MCP_SESSION_TOKEN")
+                && !k.starts_with("KAT0_NEXUS_MCP_SESSION_TOKEN")
                 && !blocked_keys.iter().any(|b| b == k)
         })
         .collect()
@@ -1548,7 +1548,7 @@ mod tests {
                 ("LC_ALL".to_owned(), "C.UTF-8".to_owned()),
                 ("MCPHUB_TOKEN".to_owned(), "secret-1".to_owned()),
                 (
-                    "KAT0_NEX0_MCP_SESSION_TOKEN".to_owned(),
+                    "KAT0_NEXUS_MCP_SESSION_TOKEN".to_owned(),
                     "secret-2".to_owned(),
                 ),
             ],
