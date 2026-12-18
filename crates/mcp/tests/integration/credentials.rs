@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use kat0_nexus_core::config::{McpAccessMode, McpServerConfig, McpServerRole, Nex0Config};
+use kat0_nexus_core::config::{McpAccessMode, McpServerConfig, McpServerRole, NexusConfig};
 use kat0_nexus_core::mcp::McpServerInjection;
 use kat0_nexus_core::redaction::SharedRedactor;
 use kat0_nexus_mcp::{
@@ -26,7 +26,7 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
     let recorder: Arc<dyn ToolEventRecorder> = Arc::new(NoopToolEventRecorder);
 
     // 1. Default config has zero MCP servers -> zero injections (MCPHub not required).
-    let default_cfg = Nex0Config::default();
+    let default_cfg = NexusConfig::default();
     let redactor = SharedRedactor::default();
     let (none_mgr, none_report) = LocalMcpManager::start(LocalMcpStartOptions {
         config: &default_cfg,
@@ -45,7 +45,7 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
     none_mgr.shutdown().await;
 
     // 2. LocalIndividual mode with an unauthenticated individual STDIO MCP + loopback HTTP MCP.
-    let mut indiv_cfg = Nex0Config::default();
+    let mut indiv_cfg = NexusConfig::default();
     indiv_cfg.mcp.access_mode = McpAccessMode::LocalIndividual;
     indiv_cfg.mcp.auto_discover = false;
     indiv_cfg.mcp.servers.insert(
@@ -134,7 +134,7 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
         .mount(&mock_hub)
         .await;
 
-    let mut broker_cfg = Nex0Config::default();
+    let mut broker_cfg = NexusConfig::default();
     broker_cfg.mcp.access_mode = McpAccessMode::LocalBroker;
     broker_cfg.mcp.auto_discover = false;
     broker_cfg.mcp.servers.insert(

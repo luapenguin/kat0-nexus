@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use kat0_nexus_acp::AcpServer;
-use kat0_nexus_core::config::Nex0Config;
+use kat0_nexus_core::config::NexusConfig;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::jsonrpc::ERR_INVALID_PARAMS;
 use kat0_nexus_core::mcp::McpServerInjection;
@@ -66,7 +66,7 @@ async fn codex_to_antigravity_to_codex_incremental_handoff_and_checkpoints()
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
     let server = AcpServer::new(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store.clone(),
         registry,
         redactor,
@@ -298,7 +298,7 @@ async fn native_session_loss_triggers_conservative_reconstruction()
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
     let server = AcpServer::new(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store.clone(),
         registry,
         redactor,
@@ -420,7 +420,7 @@ async fn uncertain_turn_never_advances_checkpoint_and_never_auto_retries()
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
     let server = AcpServer::new(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store.clone(),
         registry,
         redactor,
@@ -551,7 +551,7 @@ async fn external_workspace_edit_and_large_output_spilling_enter_handoff()
         "AGY",
     )?);
 
-    let mut cfg = Nex0Config::default();
+    let mut cfg = NexusConfig::default();
     cfg.limits.max_tool_output_bytes = 256;
 
     let store = AsyncSqliteStore::open_in_memory().await?;
@@ -718,7 +718,7 @@ async fn token_metrics_recorded_with_disaggregated_savings_and_real_usage_separa
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
     let server = AcpServer::new(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store.clone(),
         registry,
         redactor,
@@ -902,7 +902,7 @@ async fn prompt_with_images_forwards_to_codex_and_antigravity_without_bloating_h
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
     let server = AcpServer::new(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store.clone(),
         registry,
         redactor,
@@ -1197,7 +1197,7 @@ async fn rich_turn_events_stream_to_zed_and_populate_task_state_and_tool_summary
     redactor.register("TOP_SECRET_KEY_999".into());
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
     let server = AcpServer::new(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store.clone(),
         registry,
         redactor,
@@ -1339,7 +1339,7 @@ async fn stage2_embedded_context_validates_workspace_redacts_secrets_and_spills_
     redactor.register(SecretString::from(EMBEDDED_SECRET.to_owned()));
 
     let server = build_test_server(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store.clone(),
         vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
         redactor,
@@ -1510,7 +1510,7 @@ async fn stage2_usage_update_emits_strictly_with_real_tokens_and_known_window() 
     let (codex, _agy) = build_multi_runtime_adapters()?;
     let store = AsyncSqliteStore::open_in_memory().await?;
     let server = build_test_server(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store,
         vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
         SecretRedactor::new(),
@@ -1616,7 +1616,7 @@ async fn stage2_compaction_update_and_state_update_respect_capabilities_and_stor
         let (codex, agy) = build_multi_runtime_adapters()?;
         let store = AsyncSqliteStore::open_in_memory().await?;
         let server = build_test_server(
-            Nex0Config::default(),
+            NexusConfig::default(),
             store.clone(),
             vec![
                 Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,
@@ -1701,7 +1701,7 @@ async fn stage2_compaction_update_and_state_update_respect_capabilities_and_stor
         let (codex, agy) = build_multi_runtime_adapters()?;
         let store = AsyncSqliteStore::open_in_memory().await?;
         let server = build_test_server(
-            Nex0Config::default(),
+            NexusConfig::default(),
             store,
             vec![
                 Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,
@@ -1766,7 +1766,7 @@ async fn stage2_boolean_composer_toggles_and_fresh_handoff_reconstruction() -> T
     let (codex, _agy) = build_multi_runtime_adapters()?;
     let store = AsyncSqliteStore::open_in_memory().await?;
     let server = build_test_server(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store,
         vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
         SecretRedactor::new(),

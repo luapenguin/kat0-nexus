@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kat0_nexus_core::config::{Nex0Config, RuntimeType};
+use kat0_nexus_core::config::{NexusConfig, RuntimeType};
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::redaction::WireTracer;
 use kat0_nexus_core::runtime::{
@@ -93,7 +93,7 @@ impl std::fmt::Debug for AgentRegistry {
 impl AgentRegistry {
     /// Builds an [`AgentRegistry`] from validated `kat0-nexus.toml` configuration.
     pub fn from_config(
-        config: &Nex0Config,
+        config: &NexusConfig,
         tracer: WireTracer,
         cache: Option<Arc<dyn CatalogCache>>,
     ) -> Result<Self, CoreError> {

@@ -104,7 +104,7 @@ async fn run_doctor(paths: &AppPaths, trace_wire: bool) -> Result<bool, CoreErro
     Ok(health.fts5_ready && health.permissions_restricted && any_enabled_available)
 }
 
-fn print_mcp_doctor_summary(config: &kat0_nexus_core::config::Nex0Config) {
+fn print_mcp_doctor_summary(config: &kat0_nexus_core::config::NexusConfig) {
     let broker_bind = BrokerBindTarget::ephemeral_loopback();
     let cred_resolver = BrokerCredentialResolver::default();
     let policy_eval = McpPolicyEvaluator::new(config.permissions.mcp.clone());

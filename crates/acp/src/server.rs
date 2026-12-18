@@ -12,7 +12,7 @@ mod turn;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use kat0_nexus_core::config::Nex0Config;
+use kat0_nexus_core::config::NexusConfig;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::jsonrpc::{
     ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, InboundFrame, JsonRpcError, build_response_err,
@@ -71,7 +71,7 @@ impl AcpServer {
     /// `redactor`, and `tracer`.
     #[must_use]
     pub fn new(
-        config: Nex0Config,
+        config: NexusConfig,
         store: AsyncSqliteStore,
         registry: AgentRegistry,
         redactor: impl Into<SharedRedactor>,
@@ -84,7 +84,7 @@ impl AcpServer {
     /// for STDIO MCP bridge spawning when `mcp.broker.transport = "stdio"`.
     #[must_use]
     pub fn with_mcp_paths(
-        config: Nex0Config,
+        config: NexusConfig,
         store: AsyncSqliteStore,
         registry: AgentRegistry,
         redactor: impl Into<SharedRedactor>,

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use kat0_nexus_acp::AcpServer;
 use kat0_nexus_core::config::{
-    AgentConfig, McpAccessMode, McpServerConfig, McpServerRole, Nex0Config, PayloadLimits,
+    AgentConfig, McpAccessMode, McpServerConfig, McpServerRole, NexusConfig, PayloadLimits,
     RuntimeType,
 };
 use kat0_nexus_core::error::CoreError;
@@ -214,7 +214,7 @@ async fn concurrent_acp_instances_share_sqlite_wal_and_isolated_ephemeral_broker
     let mock_mcp = write_mock_stdio_mcp_script(&shared_dir, "mock-mcp.sh", false)?;
 
     let make_cfg = || {
-        let mut cfg = Nex0Config::default();
+        let mut cfg = NexusConfig::default();
         cfg.mcp.enabled = true;
         cfg.mcp.access_mode = McpAccessMode::LocalBroker;
         cfg.mcp.broker.transport = "http".to_owned();
@@ -429,7 +429,7 @@ async fn mid_turn_runtime_crash_unlocks_session_preserves_checkpoint_and_allows_
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
     let server = AcpServer::new(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store.clone(),
         registry,
         redactor,
@@ -696,7 +696,7 @@ async fn mid_turn_mcp_upstream_crash_degrades_cleanly_without_secret_leak()
     let crashing_mcp = write_mock_stdio_mcp_script(&dir, "crash-mcp.sh", true)?;
     let ws = TempDir::new()?;
 
-    let mut cfg = Nex0Config::default();
+    let mut cfg = NexusConfig::default();
     cfg.mcp.enabled = true;
     cfg.mcp.access_mode = McpAccessMode::LocalBroker;
     cfg.mcp.broker.transport = "http".to_owned();
@@ -821,7 +821,7 @@ done
     std::fs::write(&script, body)?;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
 
-    let mut cfg = Nex0Config::default();
+    let mut cfg = NexusConfig::default();
     cfg.agents.clear();
     cfg.agents.insert(
         "codex".to_owned(),

@@ -10,7 +10,7 @@ use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
 
 use kat0_nexus_context::{Llmlingua2Compressor, NoopCompressor};
 use kat0_nexus_core::capabilities::{ClientIdentity, NegotiatedClientCapabilities};
-use kat0_nexus_core::config::Nex0Config;
+use kat0_nexus_core::config::NexusConfig;
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, WorkspaceRootSet};
 use kat0_nexus_core::redaction::SharedRedactor;
 use kat0_nexus_core::runtime::NativeSessionHandle;
@@ -136,7 +136,7 @@ impl LogicalSessionState {
 }
 
 pub(crate) struct ServerState {
-    pub(crate) config: Nex0Config,
+    pub(crate) config: NexusConfig,
     pub(crate) store: AsyncSqliteStore,
     pub(crate) registry: AgentRegistry,
     pub(crate) compressor: Arc<dyn PromptCompressor>,
@@ -168,7 +168,7 @@ impl std::fmt::Debug for ServerState {
 
 impl ServerState {
     pub(super) fn new(
-        config: Nex0Config,
+        config: NexusConfig,
         store: AsyncSqliteStore,
         registry: AgentRegistry,
         compressor: Arc<dyn PromptCompressor>,
@@ -258,7 +258,7 @@ impl Drop for ActiveTurnAttributionGuard {
     }
 }
 
-pub(super) fn build_configured_compressor(config: &Nex0Config) -> Arc<dyn PromptCompressor> {
+pub(super) fn build_configured_compressor(config: &NexusConfig) -> Arc<dyn PromptCompressor> {
     if config
         .context
         .compression

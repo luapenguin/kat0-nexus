@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use kat0_nexus_acp::AcpServer;
-use kat0_nexus_core::config::Nex0Config;
+use kat0_nexus_core::config::NexusConfig;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::jsonrpc::ERR_INVALID_PARAMS;
 use kat0_nexus_core::mcp::McpServerInjection;
@@ -211,7 +211,7 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
 
     let dir = TempDir::new()?;
     let store = AsyncSqliteStore::open(&dir.path().join("stage4-switch.db")).await?;
-    let mut cfg = Nex0Config::default();
+    let mut cfg = NexusConfig::default();
     cfg.orchestrator.default_agent = "antigravity".to_owned();
     assert!(cfg.session.announce_active_model);
 
@@ -618,7 +618,7 @@ async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
 
     let dir = TempDir::new()?;
     let store = AsyncSqliteStore::open(&dir.path().join("stale-native-recovery.db")).await?;
-    let mut cfg = Nex0Config::default();
+    let mut cfg = NexusConfig::default();
     cfg.orchestrator.default_agent = "antigravity".to_owned();
 
     let agy = Arc::new(EphemeralNativeAdapter {
@@ -967,7 +967,7 @@ async fn native_mode_selector_syncs_switches_across_runtimes_supports_set_mode_a
 
     let dir = TempDir::new()?;
     let store = AsyncSqliteStore::open(&dir.path().join("mode-selector.db")).await?;
-    let mut cfg = Nex0Config::default();
+    let mut cfg = NexusConfig::default();
     cfg.orchestrator.default_agent = "antigravity".to_owned();
 
     let agy = Arc::new(ModeAwareAdapter {
@@ -1251,7 +1251,7 @@ async fn acp_sequence_s1_default_config_options_burst_after_session_new() -> Tes
     let (codex, agy) = build_multi_runtime_adapters()?;
     let store = AsyncSqliteStore::open_in_memory().await?;
     let server = build_test_server(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store,
         vec![
             Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,

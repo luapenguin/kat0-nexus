@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use kat0_nexus_acp::AcpServer;
-use kat0_nexus_core::config::{ClientForwardedMcpPolicy, FsBackend, Nex0Config};
+use kat0_nexus_core::config::{ClientForwardedMcpPolicy, FsBackend, NexusConfig};
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::mcp::{McpServerInjection, scrub_inbound_acp_line_for_trace};
 use kat0_nexus_core::permissions::{
@@ -211,7 +211,7 @@ done
     )?;
     std::fs::set_permissions(&mcp_script, std::fs::Permissions::from_mode(0o700))?;
 
-    let mut cfg = Nex0Config::default();
+    let mut cfg = NexusConfig::default();
     cfg.mcp.access_mode = McpAccessMode::LocalBroker;
     cfg.mcp.servers.insert(
         "local_stdio".to_owned(),
@@ -665,7 +665,7 @@ async fn stage4_workspace_trust_reuse_and_negative_security_suite()
     );
     let tracer = WireTracer::new(false, 4096, SecretRedactor::new())?;
     let server = AcpServer::new(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store.clone(),
         registry,
         SecretRedactor::new(),
@@ -950,7 +950,7 @@ async fn acp_client_handshake_minimal_and_full_profiles_and_permission_mediation
         let (codex, _agy) = build_multi_runtime_adapters()?;
         let store = AsyncSqliteStore::open_in_memory().await?;
         let server = build_test_server(
-            Nex0Config::default(),
+            NexusConfig::default(),
             store,
             vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
             SecretRedactor::new(),
@@ -983,7 +983,7 @@ async fn acp_client_handshake_minimal_and_full_profiles_and_permission_mediation
 
         let store = AsyncSqliteStore::open_in_memory().await?;
         let server = build_test_server(
-            Nex0Config::default(),
+            NexusConfig::default(),
             store,
             vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
             SecretRedactor::new(),
@@ -1068,7 +1068,7 @@ async fn acp_sequence_s4_mcp_servers_secret_sentinels_never_leak_to_store_or_res
     let tracer_check = WireTracer::new(true, 4096, redactor.clone())?;
 
     let server = build_test_server(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store.clone(),
         vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
         redactor,
@@ -1186,7 +1186,7 @@ async fn stage1_underscore_revoke_extension_traceparent_and_current_mode_update(
     let (codex, agy) = build_multi_runtime_adapters()?;
     let store = AsyncSqliteStore::open_in_memory().await?;
     let server = build_test_server(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store.clone(),
         vec![
             Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,
@@ -1325,7 +1325,7 @@ async fn stage1_unicode_confusables_hard_deny_bidi_and_warn_homoglyphs() -> Test
         .await?;
 
     let server = build_test_server(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store.clone(),
         vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
         SecretRedactor::new(),
@@ -1432,7 +1432,7 @@ async fn stage1_client_forwarded_mcp_policies_ignore_and_import_with_consent() -
     {
         let (codex, _agy) = build_multi_runtime_adapters()?;
         let store = AsyncSqliteStore::open_in_memory().await?;
-        let mut cfg = Nex0Config::default();
+        let mut cfg = NexusConfig::default();
         cfg.mcp.client_forwarded = ClientForwardedMcpPolicy::Ignore;
         let server = build_test_server(
             cfg,
@@ -1469,7 +1469,7 @@ async fn stage1_client_forwarded_mcp_policies_ignore_and_import_with_consent() -
     {
         let (codex, _agy) = build_multi_runtime_adapters()?;
         let store = AsyncSqliteStore::open_in_memory().await?;
-        let mut cfg = Nex0Config::default();
+        let mut cfg = NexusConfig::default();
         cfg.mcp.client_forwarded = ClientForwardedMcpPolicy::ImportWithConsent;
         let server = build_test_server(
             cfg,
@@ -1539,7 +1539,7 @@ async fn stage3_opt_in_client_fs_delegation_respects_policy_git_guard_and_sandbo
             .await?;
 
         let server = build_test_server(
-            Nex0Config::default(),
+            NexusConfig::default(),
             store,
             vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
             SecretRedactor::new(),
@@ -1596,7 +1596,7 @@ async fn stage3_opt_in_client_fs_delegation_respects_policy_git_guard_and_sandbo
                 .to_str()
                 .ok_or("non-utf8 path")?,
         )?;
-        let mut cfg = Nex0Config::default();
+        let mut cfg = NexusConfig::default();
         cfg.permissions.fs_backend = FsBackend::Client;
 
         let mut redactor = SecretRedactor::new();
@@ -1763,7 +1763,7 @@ async fn stage3_opt_in_client_fs_delegation_respects_policy_git_guard_and_sandbo
         store
             .set_workspace_trust(ws_canon, TrustScope::Persistent, 3_000)
             .await?;
-        let mut cfg = Nex0Config::default();
+        let mut cfg = NexusConfig::default();
         cfg.permissions.fs_backend = FsBackend::Client;
 
         let server = build_test_server(
@@ -1822,7 +1822,7 @@ async fn stage3_inline_tool_diffs_and_locations_redact_validate_workspace_and_bo
     let mut redactor = SecretRedactor::new();
     redactor.register(SecretString::from(DIFF_SECRET.to_owned()));
 
-    let mut cfg = Nex0Config::default();
+    let mut cfg = NexusConfig::default();
     cfg.limits.max_tool_output_bytes = 256;
 
     let server = build_test_server(
@@ -1986,7 +1986,7 @@ async fn stage3_inline_tool_diffs_and_locations_redact_validate_workspace_and_bo
 #[tokio::test]
 async fn stage5_declarative_permission_rules_precedence_audit_and_unix_socket_block()
 -> TestResult<()> {
-    let config = Nex0Config::from_toml_str(
+    let config = NexusConfig::from_toml_str(
         r#"
 schema_version = 2
 

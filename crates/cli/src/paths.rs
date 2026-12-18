@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use directories::BaseDirs;
-use kat0_nexus_core::config::Nex0Config;
+use kat0_nexus_core::config::NexusConfig;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
 use kat0_nexus_core::redaction::{SecretRedactor, SharedRedactor, WireTracer};
@@ -36,16 +36,16 @@ pub(crate) fn resolve_paths(
     })
 }
 
-pub(crate) fn load_config(path: &Path) -> Result<(Nex0Config, bool), CoreError> {
+pub(crate) fn load_config(path: &Path) -> Result<(NexusConfig, bool), CoreError> {
     if !path.exists() {
-        let cfg = Nex0Config::default();
+        let cfg = NexusConfig::default();
         cfg.validate()?;
         return Ok((cfg, false));
     }
     let raw = std::fs::read_to_string(path).map_err(|err| {
         CoreError::InvalidConfig(format!("failed to read '{}': {err}", path.display()))
     })?;
-    let cfg = Nex0Config::from_toml_str(&raw)?;
+    let cfg = NexusConfig::from_toml_str(&raw)?;
     if cfg.has_any_token_command() {
         verify_config_not_group_or_world_writable(path)?;
     }
@@ -79,7 +79,7 @@ fn verify_config_not_group_or_world_writable(_path: &Path) -> Result<(), CoreErr
 }
 
 pub(crate) fn build_redactor_and_tracer(
-    config: &Nex0Config,
+    config: &NexusConfig,
     enabled: bool,
     creds: &dyn CredentialProvider,
 ) -> Result<(SharedRedactor, WireTracer), CoreError> {
@@ -172,7 +172,7 @@ mod tests {
         use kat0_nexus_core::config::{McpServerConfig, McpServerRole};
         use kat0_nexus_core::redaction::WireDirection;
 
-        let mut cfg = Nex0Config::default();
+        let mut cfg = NexusConfig::default();
         cfg.mcp.servers.insert(
             "mcphub".to_owned(),
             McpServerConfig {

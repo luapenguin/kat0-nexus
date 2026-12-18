@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use kat0_nexus_core::config::{McpAccessMode, McpServerConfig, Nex0Config, ToolDiscoveryMode};
+use kat0_nexus_core::config::{McpAccessMode, McpServerConfig, NexusConfig, ToolDiscoveryMode};
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::mcp::{McpServerInjection, validate_local_http_url};
 use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
@@ -54,7 +54,7 @@ struct ManagedBroker {
 /// Startup parameters for [`LocalMcpManager::start`].
 pub struct LocalMcpStartOptions<'a> {
     /// Validated orchestrator configuration.
-    pub config: &'a Nex0Config,
+    pub config: &'a NexusConfig,
     /// Optional grant/recall persistence store.
     pub store: Option<Arc<dyn McpBrokerStore>>,
     /// Live shared secret redactor populated with resolved upstream credentials.

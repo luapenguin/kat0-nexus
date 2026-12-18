@@ -378,7 +378,7 @@ async fn execute_reserved_prompt(
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
-    use kat0_nexus_core::config::Nex0Config;
+    use kat0_nexus_core::config::NexusConfig;
     use kat0_nexus_core::error::CoreError;
     use kat0_nexus_core::redaction::{SharedRedactor, WireTracer};
     use kat0_nexus_core::session::{Criticality, EventKind, RuntimeId, TokenBudget};
@@ -410,7 +410,7 @@ mod tests {
         let tracer = WireTracer::new(false, 2048, redactor.clone())?;
         let calls = Arc::new(AtomicUsize::new(0));
         let server = AcpServer::new(
-            Nex0Config::default(),
+            NexusConfig::default(),
             store.clone(),
             registry,
             redactor,

@@ -15,7 +15,7 @@ Para cerrar el MVP `v0.1.0`, el archivo de configuración `~/.config/kat0-nexus/
 
 ## Decisión
 
-Se congela el esquema `schema_version = 1` de `kat0-nexus.toml` para `v0.1.0` con las siguientes invariantes obligatorias verificadas por `Nex0Config::validate()`:
+Se congela el esquema `schema_version = 1` de `kat0-nexus.toml` para `v0.1.0` con las siguientes invariantes obligatorias verificadas por `NexusConfig::validate()`:
 
 1. **Presupuesto de handoff calibrado:**
    - `context.max_handoff_tokens = 4000` por defecto (acotado al rango `1..=128_000`).

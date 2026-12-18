@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use kat0_nexus_acp::AcpServer;
-use kat0_nexus_core::config::Nex0Config;
+use kat0_nexus_core::config::NexusConfig;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::mcp::McpServerInjection;
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
@@ -316,7 +316,7 @@ pub fn build_multi_runtime_adapters()
 }
 
 pub async fn build_test_server(
-    config: Nex0Config,
+    config: NexusConfig,
     store: AsyncSqliteStore,
     adapters: Vec<Arc<dyn RuntimeAdapter>>,
     redactor: SecretRedactor,

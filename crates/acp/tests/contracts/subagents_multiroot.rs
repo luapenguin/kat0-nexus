@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use kat0_nexus_acp::{AcpServer, TwoHopDebugLog, read_session_trace_records};
-use kat0_nexus_core::config::{FsBackend, Nex0Config};
+use kat0_nexus_core::config::{FsBackend, NexusConfig};
 use kat0_nexus_core::jsonrpc::ERR_INVALID_PARAMS;
 use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, MAX_ADDITIONAL_ROOTS, PermissionDecision, TrustScope,
@@ -49,7 +49,7 @@ async fn stage6_multi_root_additional_directories_isolation_cap_and_selective_re
         .await?;
 
     let server = build_test_server(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store.clone(),
         vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
         SecretRedactor::new(),
@@ -262,7 +262,7 @@ async fn stage6_subagents_cap_privilege_intersection_and_cascading_cancel_close(
 
     // 1. Minimal client without `subagents` capability cannot spawn subagents.
     {
-        let mut cfg = Nex0Config::default();
+        let mut cfg = NexusConfig::default();
         cfg.orchestrator.max_parallel_agents = 2;
         let (codex, _agy) = build_multi_runtime_adapters()?;
         let store = AsyncSqliteStore::open_in_memory().await?;
@@ -292,7 +292,7 @@ async fn stage6_subagents_cap_privilege_intersection_and_cascading_cancel_close(
     }
 
     // 2. Full client with `max_parallel_agents = 2`.
-    let mut cfg = Nex0Config::default();
+    let mut cfg = NexusConfig::default();
     cfg.orchestrator.max_parallel_agents = 2;
     let (codex, _agy) = build_multi_runtime_adapters()?;
     let store = AsyncSqliteStore::open_in_memory().await?;
@@ -588,7 +588,7 @@ async fn stage6_two_hop_debug_log_permissions_ring_bound_correlation_and_zero_bl
         300,
         Some(Arc::new(store.clone())),
     );
-    let server = AcpServer::new(Nex0Config::default(), store, registry, redactor, tracer);
+    let server = AcpServer::new(NexusConfig::default(), store, registry, redactor, tracer);
 
     let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
     let _init = client.initialize().await?;
@@ -842,7 +842,7 @@ async fn stage1_hardening_untrusted_git_skip_dangling_symlink_persisted_deny_and
     let (codex, _agy) = build_multi_runtime_adapters()?;
     let store = AsyncSqliteStore::open_in_memory().await?;
     let server = build_test_server(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store.clone(),
         vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
         SecretRedactor::new(),
@@ -907,7 +907,7 @@ async fn stage1_hardening_untrusted_git_skip_dangling_symlink_persisted_deny_and
             .set_workspace_trust(ws_canon, TrustScope::Persistent, 1_000)
             .await?;
 
-        let mut cfg2 = Nex0Config::default();
+        let mut cfg2 = NexusConfig::default();
         cfg2.permissions.fs_backend = FsBackend::Client;
 
         let (_codex2, agy2) = build_multi_runtime_adapters()?;
@@ -973,7 +973,7 @@ async fn stage1_hardening_untrusted_git_skip_dangling_symlink_persisted_deny_and
         .set_workspace_trust(tree_canon.clone(), TrustScope::Persistent, 1_000)
         .await?;
 
-    let mut cfg3 = Nex0Config::default();
+    let mut cfg3 = NexusConfig::default();
     cfg3.orchestrator.max_parallel_agents = 4;
 
     let (codex3, _agy3) = build_multi_runtime_adapters()?;
@@ -1095,7 +1095,7 @@ async fn stage2_shared_redactor_scrubs_token_file_secret_in_two_hop_debug_log() 
         std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600))?;
     }
 
-    let mut cfg = Nex0Config::default();
+    let mut cfg = NexusConfig::default();
     cfg.mcp.enabled = true;
     cfg.mcp.auto_inject = true;
     cfg.mcp.auto_discover = false;

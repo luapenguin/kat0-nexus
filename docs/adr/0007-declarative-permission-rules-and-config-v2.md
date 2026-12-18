@@ -35,7 +35,7 @@ bloqueos duros del núcleo (sudo, credenciales personales, .git write, Trojan So
 ### 2. Evolución retrocompatible de `kat0-nexus.toml` (`schema_version = 2`)
 
 - `SUPPORTED_SCHEMA_VERSION` avanza de `1` a `2`.
-- `Nex0Config::validate()` acepta explícitamente `schema_version = 1` (retrocompatible) y `schema_version = 2`, rechazando cualquier versión `0` o `>= 3`.
+- `NexusConfig::validate()` acepta explícitamente `schema_version = 1` (retrocompatible) y `schema_version = 2`, rechazando cualquier versión `0` o `>= 3`.
 - Todas las estructuras conservan `#[serde(deny_unknown_fields)]`. `[permissions.rules]` usa `#[serde(default)]` (vacío por defecto), de modo que configuraciones v1 existentes siguen funcionando sin cambios.
 
 ### 3. Ciclo de vida avanzado en ACP v1 estable (`session/close`, `session/fork`, `messageId`)

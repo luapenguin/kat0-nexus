@@ -7,7 +7,7 @@
 ## Decisión
 
 1. **MCPHub no es obligatorio; todo MCP debe ser estrictamente local:**
-   - La configuración por defecto (`Nex0Config::default()`) no exige MCPHub ni ningún servidor MCP preconfigurado (`mcp.servers` vacío).
+   - La configuración por defecto (`NexusConfig::default()`) no exige MCPHub ni ningún servidor MCP preconfigurado (`mcp.servers` vacío).
    - Cada entrada en `[mcp.servers.<nombre>]` soporta:
      - **Servidores MCP locales individuales** (`role = "individual"`): transporte `stdio` local (`command` + `args` separados, sin shell, con grupo de procesos aislado) o `streamable-http` estrictamente *loopback*.
      - **Un broker/hub MCP local centralizado** (`role = "broker"`, p. ej. una instancia local de MCPHub): `streamable-http` en *loopback* o `stdio` local.

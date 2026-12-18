@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use kat0_nexus_core::config::Nex0Config;
+use kat0_nexus_core::config::NexusConfig;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
 use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
@@ -981,7 +981,7 @@ done
 #[tokio::test]
 #[ignore = "requires real local codex/agy binaries and active user authentication"]
 async fn real_installed_runtimes_discover_models() -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = Nex0Config::default();
+    let cfg = NexusConfig::default();
     let tracer = WireTracer::new(
         false,
         cfg.limits.max_trace_line_bytes,

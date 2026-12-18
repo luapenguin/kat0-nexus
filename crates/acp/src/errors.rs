@@ -3,7 +3,7 @@
 //! Centralized typed mapping from Layer-0 [`CoreError`] to redacted ACP
 //! JSON-RPC 2.0 [`JsonRpcError`] responses.
 
-use kat0_nexus_core::config::Nex0Config;
+use kat0_nexus_core::config::NexusConfig;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::jsonrpc::{ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError};
 use kat0_nexus_core::redaction::SharedRedactor;
@@ -39,7 +39,7 @@ pub(crate) fn core_to_rpc(err: &CoreError, redactor: &SharedRedactor) -> JsonRpc
 #[must_use]
 pub(crate) fn core_to_rpc_with_config(
     err: &CoreError,
-    config: &Nex0Config,
+    config: &NexusConfig,
     redactor: &SharedRedactor,
 ) -> JsonRpcError {
     match err {
@@ -66,7 +66,7 @@ pub(crate) fn core_to_rpc_with_config(
     }
 }
 
-fn runtime_login_command(config: &Nex0Config, runtime: &str) -> String {
+fn runtime_login_command(config: &NexusConfig, runtime: &str) -> String {
     config
         .agents
         .get(runtime)
@@ -114,7 +114,7 @@ mod tests {
                 runtime: "codex".to_owned(),
                 detail: "expired SECRET_TOKEN_987654321".to_owned(),
             },
-            &Nex0Config::default(),
+            &NexusConfig::default(),
             &redactor,
         );
         assert_eq!(auth.code, ERR_INTERNAL);

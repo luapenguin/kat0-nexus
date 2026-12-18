@@ -34,7 +34,7 @@ pub const SUPPORTED_SCHEMA_VERSION: u32 = 2;
 /// Root configuration loaded from `~/.config/kat0-nexus/kat0-nexus.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Nex0Config {
+pub struct NexusConfig {
     /// Explicit configuration schema version.
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
@@ -67,7 +67,7 @@ pub struct Nex0Config {
     pub limits: PayloadLimits,
 }
 
-impl Default for Nex0Config {
+impl Default for NexusConfig {
     fn default() -> Self {
         Self {
             schema_version: SUPPORTED_SCHEMA_VERSION,
@@ -84,7 +84,7 @@ impl Default for Nex0Config {
     }
 }
 
-impl Nex0Config {
+impl NexusConfig {
     /// Parses and validates a `kat0-nexus.toml` document.
     pub fn from_toml_str(input: &str) -> Result<Self, CoreError> {
         let cfg: Self =
@@ -1291,14 +1291,14 @@ mod tests {
 
     #[test]
     fn default_config_roundtrips_and_validates() -> Result<(), Box<dyn std::error::Error>> {
-        let cfg = Nex0Config::default();
+        let cfg = NexusConfig::default();
         cfg.validate()?;
         assert_eq!(cfg.context.max_handoff_tokens, 4000);
         assert_eq!(cfg.context.compression.backend, "local");
         assert_eq!(cfg.context.compression.execution, "local");
         assert!(cfg.context.compression.preserve_critical_content);
         let serialized = toml::to_string_pretty(&cfg)?;
-        let reparsed = Nex0Config::from_toml_str(&serialized)?;
+        let reparsed = NexusConfig::from_toml_str(&serialized)?;
         assert_eq!(cfg, reparsed);
         Ok(())
     }
@@ -1310,7 +1310,7 @@ schema_version = 1
 [context.compression]
 execution = "remote"
 "#;
-        assert!(Nex0Config::from_toml_str(remote_compression).is_err());
+        assert!(NexusConfig::from_toml_str(remote_compression).is_err());
 
         let disable_critical_protection = r#"
 schema_version = 1
@@ -1318,21 +1318,21 @@ schema_version = 1
 enabled = true
 preserve_critical_content = false
 "#;
-        assert!(Nex0Config::from_toml_str(disable_critical_protection).is_err());
+        assert!(NexusConfig::from_toml_str(disable_critical_protection).is_err());
 
         let huge_handoff_budget = r#"
 schema_version = 1
 [context]
 max_handoff_tokens = 250000
 "#;
-        assert!(Nex0Config::from_toml_str(huge_handoff_budget).is_err());
+        assert!(NexusConfig::from_toml_str(huge_handoff_budget).is_err());
 
         let bad_profile = r#"
 schema_version = 1
 [permissions]
 profile = "danger-full-access"
 "#;
-        assert!(Nex0Config::from_toml_str(bad_profile).is_err());
+        assert!(NexusConfig::from_toml_str(bad_profile).is_err());
 
         let valid_ro = r#"
 schema_version = 1
@@ -1344,7 +1344,7 @@ profile = "read-only"
 [context.compression]
 backend = "noop"
 "#;
-        assert!(Nex0Config::from_toml_str(valid_ro).is_ok());
+        assert!(NexusConfig::from_toml_str(valid_ro).is_ok());
 
         let inverted_timeouts = r#"
 schema_version = 1
@@ -1352,14 +1352,14 @@ schema_version = 1
 turn_idle_timeout_secs = 500
 turn_max_timeout_secs = 300
 "#;
-        assert!(Nex0Config::from_toml_str(inverted_timeouts).is_err());
+        assert!(NexusConfig::from_toml_str(inverted_timeouts).is_err());
 
         let zero_idle = r#"
 schema_version = 1
 [orchestrator]
 turn_idle_timeout_secs = 0
 "#;
-        assert!(Nex0Config::from_toml_str(zero_idle).is_err());
+        assert!(NexusConfig::from_toml_str(zero_idle).is_err());
     }
 
     #[test]
@@ -1368,7 +1368,7 @@ turn_idle_timeout_secs = 0
 schema_version = 1
 unexpected_field = true
 "#;
-        assert!(Nex0Config::from_toml_str(bad).is_err());
+        assert!(NexusConfig::from_toml_str(bad).is_err());
     }
 
     #[test]
@@ -1379,7 +1379,7 @@ schema_version = 1
 [mcp]
 allow_manual_runtime_config = true
 "#;
-        assert!(Nex0Config::from_toml_str(bad).is_err());
+        assert!(NexusConfig::from_toml_str(bad).is_err());
     }
 
     #[test]
@@ -1400,7 +1400,7 @@ max_message_bytes = 65536
 max_tool_output_bytes = 32768
 max_trace_line_bytes = 1024
 "#;
-        let parsed = Nex0Config::from_toml_str(ok_cfg)?;
+        let parsed = NexusConfig::from_toml_str(ok_cfg)?;
         assert_eq!(parsed.limits.max_message_bytes, 65_536);
         assert!(parsed.limits.check_message_bytes(65_536).is_ok());
         assert!(parsed.limits.check_message_bytes(65_537).is_err());
@@ -1414,7 +1414,7 @@ transport = "streamable-http"
 url = "http://127.0.0.1:3000/mcp"
 keyring_service = "kat0-nexus"
 "#;
-        assert!(Nex0Config::from_toml_str(unpaired_keyring).is_err());
+        assert!(NexusConfig::from_toml_str(unpaired_keyring).is_err());
 
         let empty_cmd = r#"
 schema_version = 1
@@ -1424,7 +1424,7 @@ transport = "streamable-http"
 url = "http://127.0.0.1:3000/mcp"
 token_command = []
 "#;
-        assert!(Nex0Config::from_toml_str(empty_cmd).is_err());
+        assert!(NexusConfig::from_toml_str(empty_cmd).is_err());
 
         let zero_limit = r#"
 schema_version = 1
@@ -1432,7 +1432,7 @@ schema_version = 1
 [limits]
 max_message_bytes = 0
 "#;
-        assert!(Nex0Config::from_toml_str(zero_limit).is_err());
+        assert!(NexusConfig::from_toml_str(zero_limit).is_err());
         Ok(())
     }
 
@@ -1440,7 +1440,7 @@ max_message_bytes = 0
     fn supports_optional_mcps_individual_local_and_local_broker_while_rejecting_remote()
     -> Result<(), Box<dyn std::error::Error>> {
         // Default config requires no MCPHub or MCP servers at all.
-        let default_cfg = Nex0Config::default();
+        let default_cfg = NexusConfig::default();
         assert!(default_cfg.mcp.servers.is_empty());
         assert_eq!(default_cfg.mcp.access_mode, McpAccessMode::LocalBroker);
 
@@ -1463,7 +1463,7 @@ transport = "streamable-http"
 url = "http://127.0.0.1:3000/mcp"
 token_env = "MCPHUB_TOKEN"
 "#;
-        let parsed = Nex0Config::from_toml_str(mixed)?;
+        let parsed = NexusConfig::from_toml_str(mixed)?;
         assert_eq!(parsed.mcp.access_mode, McpAccessMode::LocalIndividual);
         assert_eq!(parsed.mcp.servers.len(), 2);
         assert_eq!(
@@ -1480,7 +1480,7 @@ schema_version = 1
 transport = "streamable-http"
 url = "https://mcp.example.com/mcp"
 "#;
-        assert!(Nex0Config::from_toml_str(remote).is_err());
+        assert!(NexusConfig::from_toml_str(remote).is_err());
 
         // Non-loopback IPv4 bind/target must be rejected.
         let lan = r#"
@@ -1490,7 +1490,7 @@ schema_version = 1
 transport = "streamable-http"
 url = "http://192.168.1.25:3000/mcp"
 "#;
-        assert!(Nex0Config::from_toml_str(lan).is_err());
+        assert!(NexusConfig::from_toml_str(lan).is_err());
 
         // STDIO missing command must be rejected.
         let bad_stdio = r#"
@@ -1499,17 +1499,17 @@ schema_version = 1
 [mcp.servers.broken]
 transport = "stdio"
 "#;
-        assert!(Nex0Config::from_toml_str(bad_stdio).is_err());
+        assert!(NexusConfig::from_toml_str(bad_stdio).is_err());
         Ok(())
     }
 
     #[test]
     fn session_announce_active_model_defaults_true_and_rejects_unknown_fields()
     -> Result<(), Box<dyn std::error::Error>> {
-        let default_cfg = Nex0Config::default();
+        let default_cfg = NexusConfig::default();
         assert!(default_cfg.session.announce_active_model);
 
-        let disabled = Nex0Config::from_toml_str(
+        let disabled = NexusConfig::from_toml_str(
             r#"
 schema_version = 1
 
@@ -1519,7 +1519,7 @@ announce_active_model = false
         )?;
         assert!(!disabled.session.announce_active_model);
 
-        let unknown = Nex0Config::from_toml_str(
+        let unknown = NexusConfig::from_toml_str(
             r#"
 schema_version = 1
 
@@ -1534,7 +1534,7 @@ announce_unknown_flag = true
     #[test]
     fn mcp_client_forwarded_policy_defaults_to_notify_and_validates()
     -> Result<(), Box<dyn std::error::Error>> {
-        let default_cfg = Nex0Config::default();
+        let default_cfg = NexusConfig::default();
         assert_eq!(
             default_cfg.mcp.client_forwarded,
             ClientForwardedMcpPolicy::Notify
@@ -1549,7 +1549,7 @@ announce_unknown_flag = true
                 ClientForwardedMcpPolicy::ImportWithConsent,
             ),
         ] {
-            let parsed = Nex0Config::from_toml_str(&format!(
+            let parsed = NexusConfig::from_toml_str(&format!(
                 "schema_version = 1\n\n[mcp]\nclient_forwarded = \"{raw}\"\n"
             ))?;
             assert_eq!(parsed.mcp.client_forwarded, expected);
@@ -1557,7 +1557,7 @@ announce_unknown_flag = true
         }
 
         assert!(
-            Nex0Config::from_toml_str(
+            NexusConfig::from_toml_str(
                 "schema_version = 1\n\n[mcp]\nclient_forwarded = \"auto-import\"\n"
             )
             .is_err()
@@ -1568,16 +1568,16 @@ announce_unknown_flag = true
     #[test]
     fn permissions_fs_backend_defaults_to_sandbox_and_accepts_client_opt_in()
     -> Result<(), Box<dyn std::error::Error>> {
-        let default_cfg = Nex0Config::default();
+        let default_cfg = NexusConfig::default();
         assert_eq!(default_cfg.permissions.fs_backend, FsBackend::Sandbox);
 
-        let opt_in = Nex0Config::from_toml_str(
+        let opt_in = NexusConfig::from_toml_str(
             "schema_version = 1\n\n[permissions]\nfs_backend = \"client\"\n",
         )?;
         assert_eq!(opt_in.permissions.fs_backend, FsBackend::Client);
 
         assert!(
-            Nex0Config::from_toml_str(
+            NexusConfig::from_toml_str(
                 "schema_version = 1\n\n[permissions]\nfs_backend = \"host-unrestricted\"\n"
             )
             .is_err()
@@ -1589,16 +1589,16 @@ announce_unknown_flag = true
     fn config_v2_parses_declarative_rules_and_keeps_v1_backward_compatible()
     -> Result<(), Box<dyn std::error::Error>> {
         // Legacy v1 config remains 100% readable.
-        let v1 = Nex0Config::from_toml_str("schema_version = 1\n")?;
+        let v1 = NexusConfig::from_toml_str("schema_version = 1\n")?;
         assert_eq!(v1.schema_version, 1);
         assert!(v1.permissions.rules.deny.is_empty());
 
         // Unsupported v0 or v3 must fail fast.
-        assert!(Nex0Config::from_toml_str("schema_version = 0\n").is_err());
-        assert!(Nex0Config::from_toml_str("schema_version = 3\n").is_err());
+        assert!(NexusConfig::from_toml_str("schema_version = 0\n").is_err());
+        assert!(NexusConfig::from_toml_str("schema_version = 3\n").is_err());
 
         // v2 config with `[permissions.rules]` parses strictly and validates.
-        let v2 = Nex0Config::from_toml_str(
+        let v2 = NexusConfig::from_toml_str(
             r#"
 schema_version = 2
 
@@ -1627,7 +1627,7 @@ tool = "*"
 
         // Unknown field inside rules must fail (`deny_unknown_fields`).
         assert!(
-            Nex0Config::from_toml_str(
+            NexusConfig::from_toml_str(
                 r#"
 schema_version = 2
 [[permissions.rules.allow]]
@@ -1648,14 +1648,14 @@ schema_version = 2
 [orchestrator]
 max_parallel_agents = 65
 "#;
-        assert!(Nex0Config::from_toml_str(too_many_agents).is_err());
+        assert!(NexusConfig::from_toml_str(too_many_agents).is_err());
 
         let huge_msg = r#"
 schema_version = 2
 [limits]
 max_message_bytes = 999999999
 "#;
-        assert!(Nex0Config::from_toml_str(huge_msg).is_err());
+        assert!(NexusConfig::from_toml_str(huge_msg).is_err());
 
         let bad_server_name = r#"
 schema_version = 2
@@ -1663,7 +1663,7 @@ schema_version = 2
 transport = "stdio"
 command = "/usr/bin/true"
 "#;
-        assert!(Nex0Config::from_toml_str(bad_server_name).is_err());
+        assert!(NexusConfig::from_toml_str(bad_server_name).is_err());
 
         let rel_token_file = r#"
 schema_version = 2
@@ -1672,7 +1672,7 @@ transport = "streamable-http"
 url = "http://127.0.0.1:3000/mcp"
 token_file = "relative/hub.token"
 "#;
-        assert!(Nex0Config::from_toml_str(rel_token_file).is_err());
+        assert!(NexusConfig::from_toml_str(rel_token_file).is_err());
 
         let rel_token_cmd = r#"
 schema_version = 2
@@ -1681,7 +1681,7 @@ transport = "streamable-http"
 url = "http://127.0.0.1:3000/mcp"
 token_command = ["./evil-helper"]
 "#;
-        assert!(Nex0Config::from_toml_str(rel_token_cmd).is_err());
+        assert!(NexusConfig::from_toml_str(rel_token_cmd).is_err());
 
         let shell_token_cmd = r#"
 schema_version = 2
@@ -1690,7 +1690,7 @@ transport = "streamable-http"
 url = "http://127.0.0.1:3000/mcp"
 token_command = ["sh", "-c", "echo secret"]
 "#;
-        assert!(Nex0Config::from_toml_str(shell_token_cmd).is_err());
+        assert!(NexusConfig::from_toml_str(shell_token_cmd).is_err());
 
         // Stage 2 (L7): broker require_session_auth = false is rejected fail-closed.
         let disabled_broker_auth = r#"
@@ -1698,21 +1698,21 @@ schema_version = 2
 [mcp.broker]
 require_session_auth = false
 "#;
-        assert!(Nex0Config::from_toml_str(disabled_broker_auth).is_err());
+        assert!(NexusConfig::from_toml_str(disabled_broker_auth).is_err());
     }
 
     #[test]
     fn tool_discovery_mode_enum_deserializes_valid_variants_and_rejects_invalid()
     -> Result<(), Box<dyn std::error::Error>> {
         let direct =
-            Nex0Config::from_toml_str("schema_version = 2\n[mcp]\ntool_discovery = \"direct\"\n")?;
+            NexusConfig::from_toml_str("schema_version = 2\n[mcp]\ntool_discovery = \"direct\"\n")?;
         assert_eq!(direct.mcp.tool_discovery, ToolDiscoveryMode::Direct);
-        let prog = Nex0Config::from_toml_str(
+        let prog = NexusConfig::from_toml_str(
             "schema_version = 2\n[mcp]\ntool_discovery = \"progressive\"\n",
         )?;
         assert_eq!(prog.mcp.tool_discovery, ToolDiscoveryMode::Progressive);
         assert!(
-            Nex0Config::from_toml_str("schema_version = 2\n[mcp]\ntool_discovery = \"magic\"\n")
+            NexusConfig::from_toml_str("schema_version = 2\n[mcp]\ntool_discovery = \"magic\"\n")
                 .is_err()
         );
         Ok(())

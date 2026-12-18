@@ -10,7 +10,7 @@ use agent_client_protocol::v1::schema::{
     TextContent,
 };
 use kat0_nexus_core::capabilities::TraceParent;
-use kat0_nexus_core::config::Nex0Config;
+use kat0_nexus_core::config::NexusConfig;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::jsonrpc::{ERR_INTERNAL, JsonRpcError, build_notification};
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
@@ -582,7 +582,7 @@ async fn emit_runtime_turn_error_notice(
     caps: kat0_nexus_core::capabilities::NegotiatedClientCapabilities,
     out_tx: &mpsc::Sender<Value>,
     session_id: &SessionId,
-    config: &Nex0Config,
+    config: &NexusConfig,
     err: &CoreError,
     turn_redactor: &SecretRedactor,
 ) {
@@ -616,7 +616,7 @@ async fn emit_runtime_turn_error_notice(
     }
 }
 
-fn runtime_login_command(config: &Nex0Config, runtime: &str) -> String {
+fn runtime_login_command(config: &NexusConfig, runtime: &str) -> String {
     config
         .agents
         .get(runtime)

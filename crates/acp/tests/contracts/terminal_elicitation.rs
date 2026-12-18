@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use kat0_nexus_acp::AcpServer;
-use kat0_nexus_core::config::{AgentConfig, Nex0Config, RuntimeType};
+use kat0_nexus_core::config::{AgentConfig, NexusConfig, RuntimeType};
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, TrustScope};
 use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
@@ -34,7 +34,7 @@ async fn stage2_terminal_auth_methods_auth_status_and_actionable_auth_quota_erro
     redactor.register(SecretString::from(LEAK_SENTINEL.to_owned()));
 
     let server = build_test_server(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store,
         vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
         redactor,
@@ -144,7 +144,7 @@ async fn stage4_live_agent_owned_terminal_streaming_redacts_split_secrets_and_bo
     let mut redactor = SecretRedactor::new();
     redactor.register(SecretString::from(SPLIT_SECRET.to_owned()));
 
-    let mut cfg = Nex0Config::default();
+    let mut cfg = NexusConfig::default();
     cfg.limits.max_terminal_stream_bytes = 96;
 
     let workspace = TempDir::new()?;
@@ -317,7 +317,7 @@ async fn stage4_elicitation_form_url_validation_child_mediation_and_cancel_abort
         redactor.register(SecretString::from(ELICIT_SECRET.to_owned()));
 
         let server = build_test_server(
-            Nex0Config::default(),
+            NexusConfig::default(),
             store,
             vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
             redactor,
@@ -452,7 +452,7 @@ async fn stage4_elicitation_form_url_validation_child_mediation_and_cancel_abort
         let (codex, _agy) = build_multi_runtime_adapters()?;
         let store = AsyncSqliteStore::open_in_memory().await?;
         let server = build_test_server(
-            Nex0Config::default(),
+            NexusConfig::default(),
             store,
             vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
             SecretRedactor::new(),
@@ -547,7 +547,7 @@ done
         perms.set_mode(0o755);
         std::fs::set_permissions(&script_path, perms)?;
 
-        let mut cfg = Nex0Config::default();
+        let mut cfg = NexusConfig::default();
         cfg.orchestrator.default_agent = "antigravity".to_owned();
         cfg.agents.clear();
         cfg.agents.insert(
@@ -677,7 +677,7 @@ async fn stage4_linked_git_worktree_snapshot_and_git_metadata_write_protection()
         .await?;
 
     let server = build_test_server(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store.clone(),
         vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
         SecretRedactor::new(),
