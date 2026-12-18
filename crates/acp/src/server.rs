@@ -12,20 +12,20 @@ mod turn;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use kat0_nex0_core::config::Nex0Config;
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::jsonrpc::{
+use kat0_nexus_core::config::Nex0Config;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::jsonrpc::{
     ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, InboundFrame, JsonRpcError, build_response_err,
     build_response_ok, parse_frame,
 };
-use kat0_nex0_core::mcp::scrub_inbound_acp_line_for_trace;
-use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
-use kat0_nex0_core::redaction::{SharedRedactor, WireDirection, WireTracer};
-use kat0_nex0_core::traits::PromptCompressor;
-use kat0_nex0_mcp::{BrokerCredentialResolver, LocalMcpManager, LocalMcpStartOptions};
-use kat0_nex0_runtimes::AgentRegistry;
-use kat0_nex0_runtimes::jsonrpc::{read_bounded_line, write_bounded_frame};
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_core::mcp::scrub_inbound_acp_line_for_trace;
+use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nexus_core::redaction::{SharedRedactor, WireDirection, WireTracer};
+use kat0_nexus_core::traits::PromptCompressor;
+use kat0_nexus_mcp::{BrokerCredentialResolver, LocalMcpManager, LocalMcpStartOptions};
+use kat0_nexus_runtimes::AgentRegistry;
+use kat0_nexus_runtimes::jsonrpc::{read_bounded_line, write_bounded_frame};
+use kat0_nexus_store::AsyncSqliteStore;
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::sync::mpsc;
@@ -58,7 +58,7 @@ use self::turn::handle_session_prompt;
 /// Upper bound on queued outbound ACP frames to provide backpressure.
 const OUTBOUND_QUEUE_CAPACITY: usize = 128;
 
-/// Frontend ACP v1 server bridging Zed (or any ACP client) to `kat0-nex0`'s
+/// Frontend ACP v1 server bridging Zed (or any ACP client) to `kat0-nexus`'s
 /// shared session store, local MCP manager, and native runtime adapters.
 #[derive(Debug)]
 pub struct AcpServer {
@@ -343,11 +343,11 @@ impl AcpServer {
             InboundFrame::Notification { method, params } => {
                 if method == "session/cancel" {
                     handle_session_cancel(&self.state, params).await;
-                } else if method == "_nex0/workspace/revoke" {
+                } else if method == "_nexus/workspace/revoke" {
                     handle_workspace_revoke_notification(&self.state, params).await;
-                } else if method == "nex0/workspace/revoke" {
+                } else if method == "nexus/workspace/revoke" {
                     tracing::warn!(
-                        "deprecated ACP extension notification 'nex0/workspace/revoke' received; use '_nex0/workspace/revoke'"
+                        "deprecated ACP extension notification 'nexus/workspace/revoke' received; use '_nexus/workspace/revoke'"
                     );
                     handle_workspace_revoke_notification(&self.state, params).await;
                 }
@@ -412,7 +412,7 @@ impl AcpServer {
                 handle_set_config_option(&self.state, out_tx, params).await
             }
             "session/set_mode" => handle_set_mode(&self.state, out_tx, params).await,
-            "_nex0/subagent/spawn" => {
+            "_nexus/subagent/spawn" => {
                 let catalog = ensure_catalog(&self.state).await;
                 match handle_subagent_spawn(&self.state, out_tx, params, catalog).await {
                     Ok((val, post)) => {

@@ -5,10 +5,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use kat0_nex0_core::config::{McpAccessMode, McpServerConfig, McpServerRole, Nex0Config};
-use kat0_nex0_core::mcp::McpServerInjection;
-use kat0_nex0_core::redaction::SharedRedactor;
-use kat0_nex0_mcp::{
+use kat0_nexus_core::config::{McpAccessMode, McpServerConfig, McpServerRole, Nex0Config};
+use kat0_nexus_core::mcp::McpServerInjection;
+use kat0_nexus_core::redaction::SharedRedactor;
+use kat0_nexus_mcp::{
     BrokerCredentialResolver, DenyOnAskPrompter, LocalMcpManager, LocalMcpStartOptions,
     McpPermissionPrompter, NoopToolEventRecorder, ToolEventRecorder,
 };
@@ -107,7 +107,7 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
     indiv_mgr.shutdown().await;
 
     // 3. Wiremock loopback simulating a local authenticated MCPHub broker:
-    // upstream token is sent ONLY by kat0-nex0's client, never placed into injections.
+    // upstream token is sent ONLY by kat0-nexus's client, never placed into injections.
     let mock_hub = MockServer::start().await;
     let hub_secret = "LOCAL_HUB_SECRET_TOKEN_XYZ";
     let dir = TempDir::new()?;
@@ -175,7 +175,7 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
             url,
             ephemeral_session_token,
         } => {
-            assert_eq!(name, "kat0-nex0");
+            assert_eq!(name, "kat0-nexus");
             assert!(url.starts_with("http://127.0.0.1:"));
             let session_tok = ephemeral_session_token
                 .as_ref()

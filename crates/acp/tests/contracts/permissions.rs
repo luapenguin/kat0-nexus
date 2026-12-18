@@ -7,22 +7,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use kat0_nex0_acp::AcpServer;
-use kat0_nex0_core::config::{ClientForwardedMcpPolicy, FsBackend, Nex0Config};
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::mcp::{McpServerInjection, scrub_inbound_acp_line_for_trace};
-use kat0_nex0_core::permissions::{
+use kat0_nexus_acp::AcpServer;
+use kat0_nexus_core::config::{ClientForwardedMcpPolicy, FsBackend, Nex0Config};
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::mcp::{McpServerInjection, scrub_inbound_acp_line_for_trace};
+use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationKind, PermissionDecision, TrustScope,
 };
-use kat0_nex0_core::redaction::{SecretRedactor, WireDirection, WireTracer};
-use kat0_nex0_core::runtime::{
+use kat0_nexus_core::redaction::{SecretRedactor, WireDirection, WireTracer};
+use kat0_nexus_core::runtime::{
     BoxFuture, ModelDescriptor, NativeSessionHandle, PromptInput, RuntimeAdapter,
     RuntimeCapabilities, RuntimeCatalog, ToolCallEventKind, ToolCallEventStatus, ToolDiff,
     ToolLocation, TurnEvent, TurnEventSink, TurnOutcome,
 };
-use kat0_nex0_core::session::{EventKind, RuntimeId, SessionId, TurnState};
-use kat0_nex0_runtimes::AgentRegistry;
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_core::session::{EventKind, RuntimeId, SessionId, TurnState};
+use kat0_nexus_runtimes::AgentRegistry;
+use kat0_nexus_store::AsyncSqliteStore;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -42,8 +42,8 @@ async fn mcp_broker_ask_escalates_over_acp_permission_and_records_untrusted_tool
     use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
 
-    use kat0_nex0_core::config::{McpAccessMode, McpServerConfig, McpServerRole};
-    use kat0_nex0_mcp::PROGRESSIVE_CALL_TOOL;
+    use kat0_nexus_core::config::{McpAccessMode, McpServerConfig, McpServerRole};
+    use kat0_nexus_mcp::PROGRESSIVE_CALL_TOOL;
     use rmcp::model::{CallToolRequestParams, ClientConfig, Implementation};
     use rmcp::service::ServiceExt;
     use rmcp::transport::streamable_http_client::{
@@ -899,7 +899,7 @@ async fn stage4_workspace_trust_reuse_and_negative_security_suite()
         &mut client_to_srv,
         &json!({
             "jsonrpc": "2.0",
-            "method": "nex0/workspace/revoke",
+            "method": "nexus/workspace/revoke",
             "params": { "workspaceRoot": ws_a.path().canonicalize()? }
         }),
     )
@@ -961,7 +961,7 @@ async fn acp_client_handshake_minimal_and_full_profiles_and_permission_mediation
         let mut client = FakeAcpClient::connect(server, ClientProfile::MinimalV1);
         let init = client.initialize().await?;
         assert_eq!(init["result"]["protocolVersion"], 1);
-        assert_eq!(init["result"]["agentInfo"]["name"], "kat0-nex0");
+        assert_eq!(init["result"]["agentInfo"]["name"], "kat0-nexus");
         assert_eq!(init["result"]["agentCapabilities"]["loadSession"], true);
         assert_eq!(
             init["result"]["agentCapabilities"]["promptCapabilities"]["image"],
@@ -1267,10 +1267,10 @@ async fn stage1_underscore_revoke_extension_traceparent_and_current_mode_update(
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].traceparent.as_deref(), Some(TRACEPARENT));
 
-    // 4. Canonical `_nex0/workspace/revoke` revokes persisted workspace trust.
+    // 4. Canonical `_nexus/workspace/revoke` revokes persisted workspace trust.
     client
         .send_notification(
-            "_nex0/workspace/revoke",
+            "_nexus/workspace/revoke",
             json!({ "workspaceRoot": canon.as_str() }),
         )
         .await?;
@@ -1280,13 +1280,13 @@ async fn stage1_underscore_revoke_extension_traceparent_and_current_mode_update(
         .await?;
     assert!(store.get_workspace_trust(canon.clone()).await?.is_none());
 
-    // 5. Deprecated alias `nex0/workspace/revoke` still works cleanly during transition.
+    // 5. Deprecated alias `nexus/workspace/revoke` still works cleanly during transition.
     store
         .set_workspace_trust(canon.clone(), TrustScope::Persistent, 1_700_000_000_001)
         .await?;
     client
         .send_notification(
-            "nex0/workspace/revoke",
+            "nexus/workspace/revoke",
             json!({ "workspaceRoot": canon.as_str() }),
         )
         .await?;

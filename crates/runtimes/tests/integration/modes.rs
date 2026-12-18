@@ -8,10 +8,10 @@ async fn antigravity_hot_switches_model_clamps_thought_level_and_rejects_invalid
 -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
 
-    use kat0_nex0_core::config::{PermissionsConfig, RuntimeType};
-    use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
-    use kat0_nex0_core::runtime::{PromptInput, SessionConfigRequest};
-    use kat0_nex0_core::session::{SessionId, TurnId, TurnState};
+    use kat0_nexus_core::config::{PermissionsConfig, RuntimeType};
+    use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+    use kat0_nexus_core::runtime::{PromptInput, SessionConfigRequest};
+    use kat0_nexus_core::session::{SessionId, TurnId, TurnState};
     use tempfile::TempDir;
 
     use super::support::{build_adapter, write_executable_script};
@@ -244,10 +244,10 @@ async fn codex_switches_model_per_turn_and_confirms_effective_model_id()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
 
-    use kat0_nex0_core::config::{PermissionsConfig, RuntimeType};
-    use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
-    use kat0_nex0_core::runtime::{PromptInput, SessionConfigRequest};
-    use kat0_nex0_core::session::{SessionId, TurnId, TurnState};
+    use kat0_nexus_core::config::{PermissionsConfig, RuntimeType};
+    use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+    use kat0_nexus_core::runtime::{PromptInput, SessionConfigRequest};
+    use kat0_nexus_core::session::{SessionId, TurnId, TurnState};
     use tempfile::TempDir;
 
     use super::support::{build_adapter, write_executable_script};
@@ -378,10 +378,10 @@ async fn antigravity_discovers_and_syncs_native_modes_with_legacy_fallback_and_f
 -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
 
-    use kat0_nex0_core::config::{PermissionsConfig, RuntimeType};
-    use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
-    use kat0_nex0_core::runtime::{PromptInput, SessionConfigRequest};
-    use kat0_nex0_core::session::{SessionId, TurnId, TurnState};
+    use kat0_nexus_core::config::{PermissionsConfig, RuntimeType};
+    use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+    use kat0_nexus_core::runtime::{PromptInput, SessionConfigRequest};
+    use kat0_nexus_core::session::{SessionId, TurnId, TurnState};
     use tempfile::TempDir;
 
     use super::support::{build_adapter, write_executable_script};
@@ -653,10 +653,10 @@ async fn codex_discovers_collaboration_modes_degrades_on_method_not_found_and_ap
 -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
 
-    use kat0_nex0_core::config::{PermissionsConfig, RuntimeType};
-    use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
-    use kat0_nex0_core::runtime::PromptInput;
-    use kat0_nex0_core::session::{SessionId, TurnId, TurnState};
+    use kat0_nexus_core::config::{PermissionsConfig, RuntimeType};
+    use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+    use kat0_nexus_core::runtime::PromptInput;
+    use kat0_nexus_core::session::{SessionId, TurnId, TurnState};
     use tempfile::TempDir;
 
     use super::support::{build_adapter, write_executable_script};

@@ -1,4 +1,4 @@
-# cargo-deny configuration for kat0-nex0
+# cargo-deny configuration for kat0-nexus
 
 [graph]
 targets = [
@@ -34,13 +34,13 @@ allow = [
 
 # The workspace crates use AGPL v3. External dependencies use the allowlist above.
 exceptions = [
-    { crate = "kat0-nex0", allow = ["AGPL-3.0-only"] },
-    { crate = "kat0-nex0-acp", allow = ["AGPL-3.0-only"] },
-    { crate = "kat0-nex0-context", allow = ["AGPL-3.0-only"] },
-    { crate = "kat0-nex0-core", allow = ["AGPL-3.0-only"] },
-    { crate = "kat0-nex0-mcp", allow = ["AGPL-3.0-only"] },
-    { crate = "kat0-nex0-runtimes", allow = ["AGPL-3.0-only"] },
-    { crate = "kat0-nex0-store", allow = ["AGPL-3.0-only"] },
+    { crate = "kat0-nexus", allow = ["AGPL-3.0-only"] },
+    { crate = "kat0-nexus-acp", allow = ["AGPL-3.0-only"] },
+    { crate = "kat0-nexus-context", allow = ["AGPL-3.0-only"] },
+    { crate = "kat0-nexus-core", allow = ["AGPL-3.0-only"] },
+    { crate = "kat0-nexus-mcp", allow = ["AGPL-3.0-only"] },
+    { crate = "kat0-nexus-runtimes", allow = ["AGPL-3.0-only"] },
+    { crate = "kat0-nexus-store", allow = ["AGPL-3.0-only"] },
 ]
 
 [bans]

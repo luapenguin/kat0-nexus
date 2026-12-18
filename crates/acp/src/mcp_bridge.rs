@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Correlated ACP bridge connecting `kat0-nex0-mcp`'s local broker to the
+//! Correlated ACP bridge connecting `kat0-nexus-mcp`'s local broker to the
 //! frontend ACP stream (`session/request_permission` for `Ask` escalations and
 //! redacted `Event Store` recording for authorized MCP tool calls/results).
 
@@ -14,18 +14,18 @@ use agent_client_protocol::v1::schema::{
     RequestPermissionRequest, RequestPermissionResponse, SessionId as AcpSessionId, ToolCallId,
     ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
-use kat0_nex0_core::config::PayloadLimits;
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::jsonrpc::{JsonRpcError, build_request};
-use kat0_nex0_core::redaction::SharedRedactor;
-use kat0_nex0_core::runtime::BoxFuture;
-use kat0_nex0_core::session::{Criticality, EventKind, PayloadBlob, RuntimeId, SessionId, TurnId};
-use kat0_nex0_core::time::now_epoch_ms;
-use kat0_nex0_core::traits::NewSessionEvent;
-use kat0_nex0_mcp::{
+use kat0_nexus_core::config::PayloadLimits;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::jsonrpc::{JsonRpcError, build_request};
+use kat0_nexus_core::redaction::SharedRedactor;
+use kat0_nexus_core::runtime::BoxFuture;
+use kat0_nexus_core::session::{Criticality, EventKind, PayloadBlob, RuntimeId, SessionId, TurnId};
+use kat0_nexus_core::time::now_epoch_ms;
+use kat0_nexus_core::traits::NewSessionEvent;
+use kat0_nexus_mcp::{
     McpApprovalOutcome, McpApprovalRequest, McpPermissionPrompter, ToolEventRecorder,
 };
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_store::AsyncSqliteStore;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 

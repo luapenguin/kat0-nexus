@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `kat0-nex0` CLI binary and ACP entry point (Layer 3 adapter).
+//! `kat0-nexus` CLI binary and ACP entry point (Layer 3 adapter).
 
 #![forbid(unsafe_code)]
 
@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use kat0_nex0_core::error::CoreError;
+use kat0_nexus_core::error::CoreError;
 use tracing_subscriber::EnvFilter;
 
 use crate::commands::agents::AgentsAction;
@@ -24,16 +24,16 @@ use crate::paths::resolve_paths;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "kat0-nex0",
+    name = "kat0-nexus",
     version,
     about = "Session-centric multi-agent orchestrator for Zed and ACP clients"
 )]
 struct Cli {
-    /// Optional explicit path to kat0-nex0.toml (defaults to ~/.config/kat0-nex0/kat0-nex0.toml).
+    /// Optional explicit path to kat0-nexus.toml (defaults to ~/.config/kat0-nexus/kat0-nexus.toml).
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
-    /// Optional explicit path to the local SQLite database (defaults to ~/.local/share/kat0-nex0/kat0-nex0.db).
+    /// Optional explicit path to the local SQLite database (defaults to ~/.local/share/kat0-nexus/kat0-nexus.db).
     #[arg(long, global = true)]
     db: Option<PathBuf>,
 
@@ -51,7 +51,7 @@ enum Commands {
     Doctor,
     /// Start the Agent Client Protocol (ACP) stdio server for Zed and compatible clients.
     Acp {
-        /// Opt-in two-hop debug traffic inspector (disabled by default; writes 0600 rotating JSONL in ~/.local/share/kat0-nex0/traces/).
+        /// Opt-in two-hop debug traffic inspector (disabled by default; writes 0600 rotating JSONL in ~/.local/share/kat0-nexus/traces/).
         #[arg(long)]
         debug_log: bool,
         /// Optional explicit directory for --debug-log rotating JSONL traces.
@@ -73,7 +73,7 @@ enum Commands {
         #[command(subcommand)]
         action: McpAction,
     },
-    /// Internal isolated STDIO bridge exposing kat0-nex0's local MCP broker.
+    /// Internal isolated STDIO bridge exposing kat0-nexus's local MCP broker.
     #[command(hide = true)]
     McpBridge,
     /// Inspect persisted logical sessions.

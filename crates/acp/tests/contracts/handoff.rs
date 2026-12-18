@@ -7,20 +7,20 @@ use std::process::Command as StdCommand;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use kat0_nex0_acp::AcpServer;
-use kat0_nex0_core::config::Nex0Config;
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::jsonrpc::ERR_INVALID_PARAMS;
-use kat0_nex0_core::mcp::McpServerInjection;
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy, TrustScope};
-use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
-use kat0_nex0_core::runtime::{
+use kat0_nexus_acp::AcpServer;
+use kat0_nexus_core::config::Nex0Config;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::jsonrpc::ERR_INVALID_PARAMS;
+use kat0_nexus_core::mcp::McpServerInjection;
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy, TrustScope};
+use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
+use kat0_nexus_core::runtime::{
     BoxFuture, ModelDescriptor, NativeSessionHandle, PromptInput, PromptResourceKind,
     RuntimeAdapter, RuntimeCapabilities, RuntimeCatalog, TurnEvent, TurnEventSink, TurnOutcome,
 };
-use kat0_nex0_core::session::{EventKind, RuntimeId, SessionId, TurnState};
-use kat0_nex0_runtimes::AgentRegistry;
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_core::session::{EventKind, RuntimeId, SessionId, TurnState};
+use kat0_nexus_runtimes::AgentRegistry;
+use kat0_nexus_store::AsyncSqliteStore;
 use secrecy::SecretString;
 use serde_json::json;
 use tempfile::TempDir;
@@ -198,7 +198,7 @@ async fn codex_to_antigravity_to_codex_incremental_handoff_and_checkpoints()
         .handoff_context
         .as_deref()
         .ok_or("expected incremental handoff on return to codex")?;
-    assert!(codex_return_handoff.contains("<nex0_handoff mode=\"incremental\">"));
+    assert!(codex_return_handoff.contains("<nexus_handoff mode=\"incremental\">"));
     assert!(codex_return_handoff.contains("Directive BETA: sanitize FTS5"));
     assert!(codex_return_handoff.contains("AGY[gemini-3-pro|none]"));
     let user_directives_section = codex_return_handoff
@@ -216,7 +216,7 @@ async fn codex_to_antigravity_to_codex_incremental_handoff_and_checkpoints()
             .contains("[fts_hit #1 user_prompt @ codex] Directive ALPHA: keep WAL mode"),
         "expected FTS5 historical recall for pre-checkpoint event #1: {codex_return_handoff}"
     );
-    assert_eq!(codex_return_handoff.matches("<nex0_handoff").count(), 1);
+    assert_eq!(codex_return_handoff.matches("<nexus_handoff").count(), 1);
 
     let agy_turns = agy.recorded();
     assert_eq!(agy_turns.len(), 1);
@@ -270,7 +270,7 @@ async fn codex_to_antigravity_to_codex_incremental_handoff_and_checkpoints()
         let text = upd["params"]["update"]["content"]["text"]
             .as_str()
             .unwrap_or("");
-        assert!(!text.contains("<nex0_handoff"));
+        assert!(!text.contains("<nexus_handoff"));
     }
 
     drop(client_to_srv);
@@ -380,7 +380,7 @@ async fn native_session_loss_triggers_conservative_reconstruction()
         .handoff_context
         .as_deref()
         .ok_or("expected reconstructed handoff after NativeSessionLost")?;
-    assert!(reconstructed.contains("<nex0_handoff mode=\"reconstructed\">"));
+    assert!(reconstructed.contains("<nexus_handoff mode=\"reconstructed\">"));
     assert!(reconstructed.contains("Preserve zero unsafe rule"));
     assert!(
         !reconstructed.contains("Continue implementation"),
@@ -392,7 +392,7 @@ async fn native_session_loss_triggers_conservative_reconstruction()
     assert_eq!(persisted[0].0.native_session_id, "native-codex-2");
     assert_eq!(
         persisted[0].1,
-        kat0_nex0_core::session::RuntimeSessionStatus::Active
+        kat0_nexus_core::session::RuntimeSessionStatus::Active
     );
 
     drop(client_to_srv);
@@ -519,9 +519,9 @@ async fn external_workspace_edit_and_large_output_spilling_enter_handoff()
         let status = StdCommand::new("git")
             .args(args)
             .current_dir(repo_dir.path())
-            .env("GIT_AUTHOR_NAME", "nex0-test")
+            .env("GIT_AUTHOR_NAME", "nexus-test")
             .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-            .env("GIT_COMMITTER_NAME", "nex0-test")
+            .env("GIT_COMMITTER_NAME", "nexus-test")
             .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
             .status()?;
         assert!(status.success(), "git {args:?} failed");
@@ -1049,10 +1049,10 @@ async fn prompt_with_images_forwards_to_codex_and_antigravity_without_bloating_h
 #[tokio::test]
 async fn rich_turn_events_stream_to_zed_and_populate_task_state_and_tool_summary()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kat0_nex0_core::runtime::{
+    use kat0_nexus_core::runtime::{
         PlanStep, PlanStepPriority, ToolCallEventKind, ToolCallEventStatus,
     };
-    use kat0_nex0_core::session::{Criticality, TaskStatus};
+    use kat0_nexus_core::session::{Criticality, TaskStatus};
 
     struct RichStreamingAdapter {
         runtime_id: RuntimeId,
@@ -1757,8 +1757,8 @@ async fn stage2_compaction_update_and_state_update_respect_capabilities_and_stor
     Ok(())
 }
 
-/// Stage 2 Item 8: native boolean composer toggles (`nex0_compression`,
-/// `nex0_fresh_handoff`) with `select` fallback on minimal clients and
+/// Stage 2 Item 8: native boolean composer toggles (`nexus_compression`,
+/// `nexus_fresh_handoff`) with `select` fallback on minimal clients and
 /// one-shot clean handoff reconstruction trigger.
 
 #[tokio::test]
@@ -1788,8 +1788,8 @@ async fn stage2_boolean_composer_toggles_and_fresh_handoff_reconstruction() -> T
         .ok_or("missing configOptions")?;
     let comp_opt = opts
         .iter()
-        .find(|o| o["id"] == "nex0_compression")
-        .ok_or("missing nex0_compression")?;
+        .find(|o| o["id"] == "nexus_compression")
+        .ok_or("missing nexus_compression")?;
     assert_eq!(comp_opt["type"], "boolean");
 
     // Set boolean options using official ACP RFD `type: "boolean"` payload.
@@ -1798,7 +1798,7 @@ async fn stage2_boolean_composer_toggles_and_fresh_handoff_reconstruction() -> T
             "session/set_config_option",
             json!({
                 "sessionId": session_id,
-                "configId": "nex0_compression",
+                "configId": "nexus_compression",
                 "type": "boolean",
                 "value": false
             }),
@@ -1809,8 +1809,8 @@ async fn stage2_boolean_composer_toggles_and_fresh_handoff_reconstruction() -> T
         .await?;
     let comp_after = set_comp_resp["result"]["configOptions"]
         .as_array()
-        .and_then(|arr| arr.iter().find(|o| o["id"] == "nex0_compression"))
-        .ok_or("missing updated nex0_compression")?;
+        .and_then(|arr| arr.iter().find(|o| o["id"] == "nexus_compression"))
+        .ok_or("missing updated nexus_compression")?;
     assert_eq!(comp_after["currentValue"], false);
 
     // Run Turn 1 so history exists on Codex.
@@ -1825,13 +1825,13 @@ async fn stage2_boolean_composer_toggles_and_fresh_handoff_reconstruction() -> T
         .await?;
     let _ = client.read_until_response(pid1, DEFAULT_IO_TIMEOUT).await?;
 
-    // Toggle `nex0_fresh_handoff = true` and verify Turn 2 receives a reconstructed handoff.
+    // Toggle `nexus_fresh_handoff = true` and verify Turn 2 receives a reconstructed handoff.
     let set_fresh_id = client
         .send_request_raw(
             "session/set_config_option",
             json!({
                 "sessionId": session_id,
-                "configId": "nex0_fresh_handoff",
+                "configId": "nexus_fresh_handoff",
                 "type": "boolean",
                 "value": true
             }),
@@ -1856,7 +1856,7 @@ async fn stage2_boolean_composer_toggles_and_fresh_handoff_reconstruction() -> T
     assert_eq!(recorded.len(), 2);
     assert!(
         recorded[1].handoff_context.is_some(),
-        "expected fresh handoff reconstruction when nex0_fresh_handoff = true"
+        "expected fresh handoff reconstruction when nexus_fresh_handoff = true"
     );
 
     // Turn 3 must NOT re-trigger fresh handoff (auto-reset to false).
@@ -1874,7 +1874,7 @@ async fn stage2_boolean_composer_toggles_and_fresh_handoff_reconstruction() -> T
     assert_eq!(recorded3.len(), 3);
     assert!(
         recorded3[2].handoff_context.is_none(),
-        "nex0_fresh_handoff must auto-reset after being consumed"
+        "nexus_fresh_handoff must auto-reset after being consumed"
     );
 
     client.close_and_join().await?;

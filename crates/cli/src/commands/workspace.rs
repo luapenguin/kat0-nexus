@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `kat0-nex0 workspace` subcommand handler (`list`, `trust`, `revoke`, `audit`).
+//! `kat0-nexus workspace` subcommand handler (`list`, `trust`, `revoke`, `audit`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Subcommand;
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, TrustScope};
-use kat0_nex0_core::time::now_epoch_ms;
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, TrustScope};
+use kat0_nexus_core::time::now_epoch_ms;
+use kat0_nexus_store::AsyncSqliteStore;
 
 use crate::paths::{AppPaths, canonicalize_workspace};
 

@@ -6,8 +6,8 @@
 use agent_client_protocol::v1::schema::{
     NewSessionResponse, SessionConfigKind, SessionConfigOption,
 };
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::runtime::{ConfirmedSessionConfig, ModeOption};
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::runtime::{ConfirmedSessionConfig, ModeOption};
 use serde_json::{Value, json};
 
 use super::catalog::{

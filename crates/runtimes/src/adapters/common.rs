@@ -4,10 +4,10 @@
 
 use std::time::Duration;
 
-use kat0_nex0_core::config::AgentConfig;
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::runtime::classify_runtime_error;
-use kat0_nex0_core::session::RuntimeId;
+use kat0_nexus_core::config::AgentConfig;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::runtime::classify_runtime_error;
+use kat0_nexus_core::session::RuntimeId;
 use serde_json::{Map, Value};
 
 use crate::supervisor::DEFAULT_SHUTDOWN_GRACE;

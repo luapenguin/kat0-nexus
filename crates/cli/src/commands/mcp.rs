@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `kat0-nex0 mcp` and internal `mcp-bridge` subcommand handlers.
+//! `kat0-nexus mcp` and internal `mcp-bridge` subcommand handlers.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Subcommand;
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::redaction::SharedRedactor;
-use kat0_nex0_core::time::now_epoch_ms;
-use kat0_nex0_mcp::{
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::redaction::SharedRedactor;
+use kat0_nexus_core::time::now_epoch_ms;
+use kat0_nexus_mcp::{
     BrokerCredentialResolver, DenyOnAskPrompter, McpBrokerService, McpBrokerServiceConfig,
     NoopToolEventRecorder, ToolRegistry, build_local_upstream_client, serve_stdio_bridge,
 };
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_store::AsyncSqliteStore;
 
 use crate::paths::{AppPaths, canonicalize_workspace, load_config};
 

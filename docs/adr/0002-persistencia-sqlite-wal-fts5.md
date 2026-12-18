@@ -5,7 +5,7 @@
 
 ## Contexto
 
-`kat0-nex0` necesita persistir localmente historial *append-only*, checkpoints conservadores, estado de tareas, snapshots de *workspace drift*, salidas extensas referenciables, caché de catálogo de modelos, métricas de tokens y políticas/auditoría de permisos, soportando múltiples ventanas concurrentes de Zed sin requerir servicios de base de datos externos ni dependencias fuera del binario nativo.
+`kat0-nexus` necesita persistir localmente historial *append-only*, checkpoints conservadores, estado de tareas, snapshots de *workspace drift*, salidas extensas referenciables, caché de catálogo de modelos, métricas de tokens y políticas/auditoría de permisos, soportando múltiples ventanas concurrentes de Zed sin requerir servicios de base de datos externos ni dependencias fuera del binario nativo.
 
 ## Decisión
 
@@ -23,4 +23,4 @@
 
 ## Verificación
 
-- Tests unitarios y de migración v1→v2, persistencia tras reapertura, concurrencia multi-conexión en modo WAL sobre `tempfile` y permisos Unix `0700`/`0600` en `kat0-nex0-store`.
+- Tests unitarios y de migración v1→v2, persistencia tras reapertura, concurrencia multi-conexión en modo WAL sobre `tempfile` y permisos Unix `0700`/`0600` en `kat0-nexus-store`.

@@ -18,12 +18,12 @@
 
 use std::collections::HashSet;
 
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::session::{
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::session::{
     Checkpoint, Criticality, EventId, EventKind, PayloadBlob, RuntimeId, SessionId, TokenBudget,
     ToolOutputRef, TurnId,
 };
-use kat0_nex0_core::traits::{NewSessionEvent, SessionStore};
+use kat0_nexus_core::traits::{NewSessionEvent, SessionStore};
 use serde::{Deserialize, Serialize};
 
 use crate::llmlingua::Llmlingua2Compressor;
@@ -92,12 +92,12 @@ pub struct RetrievalBenchmarkReport {
 }
 
 impl RetrievalBenchmarkReport {
-    /// Formats a human-readable summary table for `kat0-nex0 context bench-retrieval`.
+    /// Formats a human-readable summary table for `kat0-nexus context bench-retrieval`.
     #[must_use]
     pub fn render_text(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!(
-            "kat0-nex0 context bench-retrieval ({} scenarios, top-k={})\n",
+            "kat0-nexus context bench-retrieval ({} scenarios, top-k={})\n",
             self.scenario_count, self.top_k
         ));
         out.push_str(&format!(
@@ -611,7 +611,7 @@ fn build_scenarios() -> Vec<ScenarioSpec> {
                 SeededEvent {
                     kind: EventKind::ToolResult,
                     criticality: Criticality::Critical,
-                    content: "cargo test -p kat0-nex0-runtime failed on codex_app_server_handshake; full trace stored in [payload_ref:{BLOB_HASH}] (deadlock_detector_timeout_ms=45000 at crates/runtime/src/codex.rs:412)".to_owned(),
+                    content: "cargo test -p kat0-nexus-runtime failed on codex_app_server_handshake; full trace stored in [payload_ref:{BLOB_HASH}] (deadlock_detector_timeout_ms=45000 at crates/runtime/src/codex.rs:412)".to_owned(),
                     is_relevant: true,
                 },
                 filler_event(3, "model catalog cache"),

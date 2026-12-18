@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Integration test harness for `kat0-nex0-mcp`.
+//! Integration test harness for `kat0-nexus-mcp`.
 
 mod integration {
     pub(crate) mod broker;

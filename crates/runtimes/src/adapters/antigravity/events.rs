@@ -11,13 +11,13 @@ use agent_client_protocol::v1::schema::{
     SessionUpdate, StopReason, TextContent, TextResourceContents, ToolCallContent,
     ToolCallLocation, ToolCallStatus, ToolKind,
 };
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::mcp::McpServerInjection;
-use kat0_nex0_core::runtime::{
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::mcp::McpServerInjection;
+use kat0_nexus_core::runtime::{
     PlanStep, PlanStepPriority, PromptInput, PromptResourceKind, ToolCallEventKind,
     ToolCallEventStatus, ToolDiff, ToolLocation, TurnEvent,
 };
-use kat0_nex0_core::session::{TaskStatus, TurnState};
+use kat0_nexus_core::session::{TaskStatus, TurnState};
 use secrecy::ExposeSecret;
 use serde_json::Value;
 

@@ -8,19 +8,19 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
 
-use kat0_nex0_context::{Llmlingua2Compressor, NoopCompressor};
-use kat0_nex0_core::capabilities::{ClientIdentity, NegotiatedClientCapabilities};
-use kat0_nex0_core::config::Nex0Config;
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, WorkspaceRootSet};
-use kat0_nex0_core::redaction::SharedRedactor;
-use kat0_nex0_core::runtime::NativeSessionHandle;
+use kat0_nexus_context::{Llmlingua2Compressor, NoopCompressor};
+use kat0_nexus_core::capabilities::{ClientIdentity, NegotiatedClientCapabilities};
+use kat0_nexus_core::config::Nex0Config;
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, WorkspaceRootSet};
+use kat0_nexus_core::redaction::SharedRedactor;
+use kat0_nexus_core::runtime::NativeSessionHandle;
 #[cfg(feature = "acp-unstable-v2")]
-use kat0_nex0_core::session::EventId;
-use kat0_nex0_core::session::{RuntimeId, SessionId, TurnId};
-use kat0_nex0_core::traits::PromptCompressor;
-use kat0_nex0_mcp::LocalMcpManager;
-use kat0_nex0_runtimes::{AgentRegistry, UnifiedCatalog};
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_core::session::EventId;
+use kat0_nexus_core::session::{RuntimeId, SessionId, TurnId};
+use kat0_nexus_core::traits::PromptCompressor;
+use kat0_nexus_mcp::LocalMcpManager;
+use kat0_nexus_runtimes::{AgentRegistry, UnifiedCatalog};
+use kat0_nexus_store::AsyncSqliteStore;
 use tokio::sync::{Mutex, Notify, RwLock};
 
 use crate::config_options::SessionSelection;

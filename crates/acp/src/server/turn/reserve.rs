@@ -6,11 +6,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kat0_nex0_core::capabilities::TraceParent;
-use kat0_nex0_core::jsonrpc::{ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError};
-use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
-use kat0_nex0_core::runtime::{ModelDescriptor, NativeSessionHandle, PromptImage, PromptResource};
-use kat0_nex0_core::session::{SessionId, TurnId};
+use kat0_nexus_core::capabilities::TraceParent;
+use kat0_nexus_core::jsonrpc::{ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError};
+use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nexus_core::runtime::{ModelDescriptor, NativeSessionHandle, PromptImage, PromptResource};
+use kat0_nexus_core::session::{SessionId, TurnId};
 
 use super::super::state::{ServerState, TurnLifecycle};
 

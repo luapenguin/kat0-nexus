@@ -7,11 +7,11 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use agent_client_protocol::v1::schema::{ContentBlock, EmbeddedResourceResource};
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::jsonrpc::{ERR_INVALID_PARAMS, JsonRpcError};
-use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
-use kat0_nex0_core::redaction::SecretRedactor;
-use kat0_nex0_core::runtime::{
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::jsonrpc::{ERR_INVALID_PARAMS, JsonRpcError};
+use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nexus_core::redaction::SecretRedactor;
+use kat0_nexus_core::runtime::{
     MAX_PROMPT_IMAGES, MAX_PROMPT_RESOURCES, PromptImage, PromptResource, extract_file_uri_path,
 };
 

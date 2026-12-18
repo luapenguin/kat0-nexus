@@ -5,17 +5,17 @@
 
 use std::sync::Arc;
 
-use kat0_nex0_acp::{AcpServer, TwoHopDebugLog, read_session_trace_records};
-use kat0_nex0_core::config::{FsBackend, Nex0Config};
-use kat0_nex0_core::jsonrpc::ERR_INVALID_PARAMS;
-use kat0_nex0_core::permissions::{
+use kat0_nexus_acp::{AcpServer, TwoHopDebugLog, read_session_trace_records};
+use kat0_nexus_core::config::{FsBackend, Nex0Config};
+use kat0_nexus_core::jsonrpc::ERR_INVALID_PARAMS;
+use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, MAX_ADDITIONAL_ROOTS, PermissionDecision, TrustScope,
 };
-use kat0_nex0_core::redaction::{SecretRedactor, WireDirection, WireTraceSink, WireTracer};
-use kat0_nex0_core::runtime::RuntimeAdapter;
-use kat0_nex0_core::session::SessionId;
-use kat0_nex0_runtimes::AgentRegistry;
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_core::redaction::{SecretRedactor, WireDirection, WireTraceSink, WireTracer};
+use kat0_nexus_core::runtime::RuntimeAdapter;
+use kat0_nexus_core::session::SessionId;
+use kat0_nexus_runtimes::AgentRegistry;
+use kat0_nexus_store::AsyncSqliteStore;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -185,7 +185,7 @@ async fn stage6_multi_root_additional_directories_isolation_cap_and_selective_re
     // 6. Hot-revoking root B blocks B immediately while keeping root A operational!
     client
         .send_notification(
-            "_nex0/workspace/revoke",
+            "_nexus/workspace/revoke",
             json!({ "workspaceRoot": canon_b.as_str() }),
         )
         .await?;
@@ -282,7 +282,7 @@ async fn stage6_subagents_cap_privilege_intersection_and_cascading_cancel_close(
             .ok_or("missing sid")?
             .to_owned();
         let spawn_id = min_client
-            .send_request_raw("_nex0/subagent/spawn", json!({ "parentSessionId": pid }))
+            .send_request_raw("_nexus/subagent/spawn", json!({ "parentSessionId": pid }))
             .await?;
         let (spawn_resp, _) = min_client
             .read_until_response(spawn_id, DEFAULT_IO_TIMEOUT)
@@ -346,7 +346,7 @@ async fn stage6_subagents_cap_privilege_intersection_and_cascading_cancel_close(
     // Attempting to spawn a subagent outside parent's roots fails closed.
     let escape_spawn_id = client
         .send_request_raw(
-            "_nex0/subagent/spawn",
+            "_nexus/subagent/spawn",
             json!({
                 "parentSessionId": parent_id,
                 "cwd": canon_outside.as_str()
@@ -361,7 +361,7 @@ async fn stage6_subagents_cap_privilege_intersection_and_cascading_cancel_close(
     // Spawn subagent #1 -> emits `subagent_update` + `ToolCallContent::Session`.
     let sub1_req = client
         .send_request_raw(
-            "_nex0/subagent/spawn",
+            "_nexus/subagent/spawn",
             json!({
                 "parentSessionId": parent_id,
                 "title": "Test investigator",
@@ -457,7 +457,7 @@ async fn stage6_subagents_cap_privilege_intersection_and_cascading_cancel_close(
     // Concurrency cap: spawn subagent #2 (OK), subagent #3 (rejected by Semaphore(2)).
     let sub2_req = client
         .send_request_raw(
-            "_nex0/subagent/spawn",
+            "_nexus/subagent/spawn",
             json!({ "parentSessionId": parent_id, "title": "Worker 2" }),
         )
         .await?;
@@ -469,7 +469,7 @@ async fn stage6_subagents_cap_privilege_intersection_and_cascading_cancel_close(
 
     let sub3_req = client
         .send_request_raw(
-            "_nex0/subagent/spawn",
+            "_nexus/subagent/spawn",
             json!({ "parentSessionId": parent_id, "title": "Worker 3 overflow" }),
         )
         .await?;
@@ -526,7 +526,7 @@ async fn stage6_subagents_cap_privilege_intersection_and_cascading_cancel_close(
             "session/prompt",
             json!({
                 "sessionId": probe_id,
-                "prompt": [{"type": "text", "text": "/nex0-status"}]
+                "prompt": [{"type": "text", "text": "/nexus-status"}]
             }),
         )
         .await?;
@@ -715,7 +715,7 @@ async fn stage6_two_hop_debug_log_permissions_ring_bound_correlation_and_zero_bl
 }
 
 /// Stage 6 Item 21B: validates the ACP Agent Registry manifests
-/// (`registry/kat0-nex0/agent.json`, `icon.svg`, `registry/registry.json`)
+/// (`registry/kat0-nexus/agent.json`, `icon.svg`, `registry/registry.json`)
 /// against the ACP Registry schema and verifies `linux-x86_64` SHA-256
 /// coherence with `SHA256SUMS.txt`.
 
@@ -726,9 +726,9 @@ fn stage6_acp_registry_manifest_validates_schema_icon_and_sha256_coherence() -> 
         .and_then(std::path::Path::parent)
         .ok_or("cannot resolve workspace root")?;
 
-    let agent_raw = std::fs::read_to_string(repo_root.join("registry/kat0-nex0/agent.json"))?;
+    let agent_raw = std::fs::read_to_string(repo_root.join("registry/kat0-nexus/agent.json"))?;
     let agent: Value = serde_json::from_str(&agent_raw)?;
-    assert_eq!(agent["id"], "kat0-nex0");
+    assert_eq!(agent["id"], "kat0-nexus");
     assert_eq!(agent["license"], "AGPL-3.0-only");
     assert!(
         agent["license_url"]
@@ -764,20 +764,20 @@ fn stage6_acp_registry_manifest_validates_schema_icon_and_sha256_coherence() -> 
     }
 
     // Icon must be a 16x16 monochrome SVG using currentColor.
-    let icon_svg = std::fs::read_to_string(repo_root.join("registry/kat0-nex0/icon.svg"))?;
+    let icon_svg = std::fs::read_to_string(repo_root.join("registry/kat0-nexus/icon.svg"))?;
     assert!(icon_svg.contains("width=\"16\"") && icon_svg.contains("height=\"16\""));
     assert!(icon_svg.contains("currentColor"));
 
     // Aggregated registry.json must conform to version 1.0.0 and stay 100% coherent
-    // with registry/kat0-nex0/agent.json (no manual drift on targets, version, or metadata).
+    // with registry/kat0-nexus/agent.json (no manual drift on targets, version, or metadata).
     let reg_raw = std::fs::read_to_string(repo_root.join("registry/registry.json"))?;
     let reg: Value = serde_json::from_str(&reg_raw)?;
     assert_eq!(reg["version"], "1.0.0");
     let agents = reg["agents"].as_array().ok_or("missing agents array")?;
     let reg_agent = agents
         .iter()
-        .find(|a| a["id"] == "kat0-nex0")
-        .ok_or("kat0-nex0 missing from registry/registry.json")?;
+        .find(|a| a["id"] == "kat0-nexus")
+        .ok_or("kat0-nexus missing from registry/registry.json")?;
     assert_eq!(reg_agent["version"], agent["version"]);
     assert_eq!(reg_agent["license"], agent["license"]);
     assert_eq!(reg_agent["license_url"], agent["license_url"]);
@@ -1006,7 +1006,7 @@ async fn stage1_hardening_untrusted_git_skip_dangling_symlink_persisted_deny_and
     // Spawn child B under A, then grandchild C under B.
     let spawn_b = client3
         .send_request_raw(
-            "_nex0/subagent/spawn",
+            "_nexus/subagent/spawn",
             json!({ "parentSessionId": root_sid, "title": "child B" }),
         )
         .await?;
@@ -1020,7 +1020,7 @@ async fn stage1_hardening_untrusted_git_skip_dangling_symlink_persisted_deny_and
 
     let spawn_c = client3
         .send_request_raw(
-            "_nex0/subagent/spawn",
+            "_nexus/subagent/spawn",
             json!({ "parentSessionId": sid_b, "title": "grandchild C" }),
         )
         .await?;
@@ -1078,8 +1078,8 @@ async fn stage1_hardening_untrusted_git_skip_dangling_symlink_persisted_deny_and
 
 #[tokio::test]
 async fn stage2_shared_redactor_scrubs_token_file_secret_in_two_hop_debug_log() -> TestResult<()> {
-    use kat0_nex0_core::config::{McpAccessMode, McpServerConfig, McpServerRole};
-    use kat0_nex0_core::redaction::SharedRedactor;
+    use kat0_nexus_core::config::{McpAccessMode, McpServerConfig, McpServerRole};
+    use kat0_nexus_core::redaction::SharedRedactor;
 
     let tmp = TempDir::new()?;
     let ws = tmp.path().join("ws");
@@ -1119,7 +1119,7 @@ async fn stage2_shared_redactor_scrubs_token_file_secret_in_two_hop_debug_log() 
     );
 
     // Build ONE SharedRedactor passed to TwoHopDebugLog + WireTracer BEFORE AcpServer starts
-    // LocalMcpManager (mirrors `kat0-nex0 acp --debug-log` in CLI).
+    // LocalMcpManager (mirrors `kat0-nexus acp --debug-log` in CLI).
     let shared = SharedRedactor::default();
     let debug_log = Arc::new(TwoHopDebugLog::open(traces_dir.clone(), shared.clone())?);
     let tracer = WireTracer::new(false, 4096, shared.clone())?

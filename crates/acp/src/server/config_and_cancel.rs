@@ -10,13 +10,13 @@ use agent_client_protocol::v1::schema::{
     CancelNotification, CurrentModeUpdate, SessionId as AcpSessionId, SessionNotification,
     SessionUpdate,
 };
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::jsonrpc::{ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_notification};
-use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
-use kat0_nex0_core::runtime::{NativeSessionHandle, SessionConfigRequest};
-use kat0_nex0_core::session::{RuntimeId, RuntimeSessionStatus, SessionId};
-use kat0_nex0_core::time::now_epoch_ms;
-use kat0_nex0_runtimes::UnifiedCatalog;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::jsonrpc::{ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_notification};
+use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nexus_core::runtime::{NativeSessionHandle, SessionConfigRequest};
+use kat0_nexus_core::session::{RuntimeId, RuntimeSessionStatus, SessionId};
+use kat0_nexus_core::time::now_epoch_ms;
+use kat0_nexus_runtimes::UnifiedCatalog;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 

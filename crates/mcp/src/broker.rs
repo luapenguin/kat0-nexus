@@ -25,17 +25,17 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::{BoxError, Router};
 use constant_time_eq::constant_time_eq;
-use kat0_nex0_core::config::{McpPermissions, PayloadLimits, ToolDiscoveryMode};
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::mcp::{
+use kat0_nexus_core::config::{McpPermissions, PayloadLimits, ToolDiscoveryMode};
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::mcp::{
     McpToolDescriptor, McpToolGrant, format_untrusted_mcp_output, sanitize_mcp_metadata_text,
 };
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision};
-use kat0_nex0_core::redaction::SharedRedactor;
-use kat0_nex0_core::runtime::BoxFuture;
-use kat0_nex0_core::session::{ContentHash, SessionId};
-use kat0_nex0_core::time::now_epoch_ms;
-use kat0_nex0_core::traits::McpBrokerStore;
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision};
+use kat0_nexus_core::redaction::SharedRedactor;
+use kat0_nexus_core::runtime::BoxFuture;
+use kat0_nexus_core::session::{ContentHash, SessionId};
+use kat0_nexus_core::time::now_epoch_ms;
+use kat0_nexus_core::traits::McpBrokerStore;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
@@ -477,7 +477,7 @@ impl McpBrokerService {
             let truncated =
                 truncate_utf8(&redacted_payload, self.config.limits.max_tool_output_bytes);
             format!(
-                "{truncated}\n[truncated to {} bytes by kat0-nex0 payload limits]",
+                "{truncated}\n[truncated to {} bytes by kat0-nexus payload limits]",
                 self.config.limits.max_tool_output_bytes
             )
         } else {
@@ -573,7 +573,7 @@ impl McpBrokerService {
             .collect();
         let body = serde_json::to_string_pretty(&json!({ "tools": summary }))
             .unwrap_or_else(|_| "{\"tools\":[]}".to_owned());
-        let framed = format_untrusted_mcp_output("kat0-nex0", PROGRESSIVE_SEARCH_TOOL, &body);
+        let framed = format_untrusted_mcp_output("kat0-nexus", PROGRESSIVE_SEARCH_TOOL, &body);
         Ok(CallToolResponse::Complete(CallToolResult::success(vec![
             ContentBlock::text(framed),
         ])))
@@ -602,14 +602,14 @@ impl McpBrokerService {
         {
             let body = serde_json::to_string_pretty(&json!({
                 "name": builtin.name,
-                "server": "kat0-nex0",
+                "server": "kat0-nexus",
                 "description": builtin.description,
                 "input_schema": *builtin.input_schema,
                 "sensitive": false,
                 "external_resource": false,
             }))
             .unwrap_or_else(|_| "{}".to_owned());
-            let framed = format_untrusted_mcp_output("kat0-nex0", PROGRESSIVE_DESCRIBE_TOOL, &body);
+            let framed = format_untrusted_mcp_output("kat0-nexus", PROGRESSIVE_DESCRIBE_TOOL, &body);
             return Ok(CallToolResponse::Complete(CallToolResult::success(vec![
                 ContentBlock::text(framed),
             ])));
@@ -634,7 +634,7 @@ impl McpBrokerService {
             "external_resource": tool.external_resource,
         }))
         .unwrap_or_else(|_| "{}".to_owned());
-        let framed = format_untrusted_mcp_output("kat0-nex0", PROGRESSIVE_DESCRIBE_TOOL, &body);
+        let framed = format_untrusted_mcp_output("kat0-nexus", PROGRESSIVE_DESCRIBE_TOOL, &body);
         Ok(CallToolResponse::Complete(CallToolResult::success(vec![
             ContentBlock::text(framed),
         ])))
@@ -767,12 +767,12 @@ impl McpBrokerService {
         let max_bytes = self.config.limits.max_tool_output_bytes;
         let bounded = if raw_json.len() > max_bytes {
             let truncated = truncate_utf8(&raw_json, max_bytes);
-            format!("{truncated}\n[truncated to {max_bytes} bytes by kat0-nex0 payload limits]")
+            format!("{truncated}\n[truncated to {max_bytes} bytes by kat0-nexus payload limits]")
         } else {
             raw_json
         };
 
-        let framed = format_untrusted_mcp_output("kat0-nex0", SESSION_RECALL_TOOL, &bounded);
+        let framed = format_untrusted_mcp_output("kat0-nexus", SESSION_RECALL_TOOL, &bounded);
         Ok(CallToolResponse::Complete(CallToolResult::success(vec![
             ContentBlock::text(framed),
         ])))
@@ -900,7 +900,7 @@ impl McpBrokerService {
             slice
         );
         let bounded = truncate_utf8(&body, limit_cap.saturating_add(256));
-        let framed = format_untrusted_mcp_output("kat0-nex0", RESOLVE_PAYLOAD_REF_TOOL, bounded);
+        let framed = format_untrusted_mcp_output("kat0-nexus", RESOLVE_PAYLOAD_REF_TOOL, bounded);
         Ok(CallToolResponse::Complete(CallToolResult::success(vec![
             ContentBlock::text(framed),
         ])))
@@ -911,11 +911,11 @@ impl ServerHandler for McpBrokerService {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(
-                "kat0-nex0-local-mcp-broker",
+                "kat0-nexus-local-mcp-broker",
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "kat0-nex0 local MCP broker mediating strictly local MCP tools with centralized policy and auditing.",
+                "kat0-nexus local MCP broker mediating strictly local MCP tools with centralized policy and auditing.",
             )
     }
 
@@ -1272,7 +1272,7 @@ async fn require_local_auth(
     if auth.revoked.load(Ordering::Acquire) {
         return (
             StatusCode::UNAUTHORIZED,
-            "kat0-nex0 local MCP broker session revoked",
+            "kat0-nexus local MCP broker session revoked",
         )
             .into_response();
     }
@@ -1343,7 +1343,7 @@ fn matches_bearer_constant_time(header_val: &HeaderValue, expected: &SecretStrin
 }
 
 /// Serves [`McpBrokerService`] over process STDIO for runtimes requiring an
-/// isolated STDIO MCP bridge (invoked via `kat0-nex0 mcp-bridge`).
+/// isolated STDIO MCP bridge (invoked via `kat0-nexus mcp-bridge`).
 pub async fn serve_stdio_bridge(service: McpBrokerService) -> Result<(), CoreError> {
     let running = service
         .serve(rmcp::transport::io::stdio())
@@ -1380,20 +1380,20 @@ fn build_progressive_tools() -> Vec<Tool> {
                 "type": "object",
                 "required": ["name"],
                 "properties": {
-                    "name": { "type": "string", "description": "Tool name returned by nex0_search_tools" }
+                    "name": { "type": "string", "description": "Tool name returned by nexus_search_tools" }
                 }
             }))),
         ),
         Tool::new(
             Cow::Borrowed(PROGRESSIVE_CALL_TOOL),
             Cow::Borrowed(
-                "Invoke an authorized local MCP tool subject to kat0-nex0 centralized policy and approval rules.",
+                "Invoke an authorized local MCP tool subject to kat0-nexus centralized policy and approval rules.",
             ),
             Arc::new(json_object(json!({
                 "type": "object",
                 "required": ["name"],
                 "properties": {
-                    "name": { "type": "string", "description": "Tool name returned by nex0_search_tools" },
+                    "name": { "type": "string", "description": "Tool name returned by nexus_search_tools" },
                     "arguments": { "type": "object", "description": "Tool input arguments matching its schema" }
                 }
             }))),

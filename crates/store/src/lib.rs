@@ -21,9 +21,9 @@ pub use sqlite::StoreHealth;
 /// (for offline retrieval benchmarks executed inside `spawn_blocking`).
 pub fn with_in_memory_store<T>(
     f: impl FnOnce(
-        &dyn kat0_nex0_core::traits::SessionStore,
-    ) -> Result<T, kat0_nex0_core::error::CoreError>,
-) -> Result<T, kat0_nex0_core::error::CoreError> {
+        &dyn kat0_nexus_core::traits::SessionStore,
+    ) -> Result<T, kat0_nexus_core::error::CoreError>,
+) -> Result<T, kat0_nexus_core::error::CoreError> {
     let store = sqlite::SqliteStore::open_in_memory()?;
     f(&store)
 }

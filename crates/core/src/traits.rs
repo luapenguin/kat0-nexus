@@ -297,7 +297,7 @@ pub trait PromptCompressor: Send + Sync {
     fn compress(&self, text: &str, budget: TokenBudget) -> Result<String, CoreError>;
 }
 
-/// Narrow asynchronous cache role trait consumed by `kat0-nex0-runtimes`
+/// Narrow asynchronous cache role trait consumed by `kat0-nexus-runtimes`
 /// without depending on concrete storage implementations.
 pub trait CatalogCache: Send + Sync {
     /// Fetches a cached model catalog entry for `runtime_id`, if present.
@@ -313,7 +313,7 @@ pub trait CatalogCache: Send + Sync {
     ) -> BoxFuture<'_, Result<(), CoreError>>;
 }
 
-/// Narrow asynchronous grant persistence role trait consumed by `kat0-nex0-mcp`
+/// Narrow asynchronous grant persistence role trait consumed by `kat0-nexus-mcp`
 /// without depending on concrete storage implementations.
 pub trait McpGrantStore: Send + Sync {
     /// Fetches a persisted MCP tool grant for `(workspace_root, tool_name)`, if any.
@@ -334,7 +334,7 @@ pub trait McpGrantStore: Send + Sync {
     ) -> BoxFuture<'_, Result<usize, CoreError>>;
 }
 
-/// Narrow asynchronous session-recall role trait consumed by `kat0-nex0-mcp`
+/// Narrow asynchronous session-recall role trait consumed by `kat0-nexus-mcp`
 /// for built-in read-only `session_recall` and `resolve_payload_ref` tools.
 pub trait SessionRecallStore: Send + Sync {
     /// Searches events within `session_id` using full-text matching.

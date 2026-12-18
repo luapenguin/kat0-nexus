@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `kat0-nex0 session` subcommand handler (`list`, `show`, `trace`).
+//! `kat0-nexus session` subcommand handler (`list`, `show`, `trace`).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Subcommand;
-use kat0_nex0_acp::{DebugTraceRecord, read_session_trace_records};
-use kat0_nex0_context::count_tokens;
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::session::{RuntimeId, SessionId};
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_acp::{DebugTraceRecord, read_session_trace_records};
+use kat0_nexus_context::count_tokens;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::session::{RuntimeId, SessionId};
+use kat0_nexus_store::AsyncSqliteStore;
 
 use crate::paths::{AppPaths, truncate_utf8_preview};
 
@@ -26,14 +26,14 @@ pub(crate) enum SessionAction {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
-    /// Inspect two-hop redacted traffic traces recorded by `kat0-nex0 acp --debug-log`.
+    /// Inspect two-hop redacted traffic traces recorded by `kat0-nexus acp --debug-log`.
     Trace {
         /// Logical session identifier to correlate across both protocol hops.
         session_id: String,
         /// Maximum number of recent correlated trace frames to display.
         #[arg(long, default_value_t = 100)]
         limit: usize,
-        /// Optional explicit traces directory (defaults to ~/.local/share/kat0-nex0/traces/).
+        /// Optional explicit traces directory (defaults to ~/.local/share/kat0-nexus/traces/).
         #[arg(long)]
         traces_dir: Option<PathBuf>,
     },
@@ -117,8 +117,8 @@ async fn format_session_show(
 fn append_runtime_sessions_section(
     out: &mut String,
     runtime_sessions: &[(
-        kat0_nex0_core::runtime::NativeSessionHandle,
-        kat0_nex0_core::session::RuntimeSessionStatus,
+        kat0_nexus_core::runtime::NativeSessionHandle,
+        kat0_nexus_core::session::RuntimeSessionStatus,
     )],
 ) {
     out.push_str("Runtime sessions:\n");
@@ -136,7 +136,7 @@ fn append_runtime_sessions_section(
 
 fn append_checkpoints_section(
     out: &mut String,
-    checkpoints: &[kat0_nex0_core::session::Checkpoint],
+    checkpoints: &[kat0_nexus_core::session::Checkpoint],
 ) {
     out.push_str("Checkpoints:\n");
     if checkpoints.is_empty() {
@@ -151,7 +151,7 @@ fn append_checkpoints_section(
     }
 }
 
-fn append_tasks_section(out: &mut String, tasks: &[kat0_nex0_core::session::TaskItem]) {
+fn append_tasks_section(out: &mut String, tasks: &[kat0_nexus_core::session::TaskItem]) {
     out.push_str("Tasks:\n");
     if tasks.is_empty() {
         out.push_str("  (none)\n");
@@ -169,7 +169,7 @@ fn append_tasks_section(out: &mut String, tasks: &[kat0_nex0_core::session::Task
 
 fn append_snapshot_section(
     out: &mut String,
-    snapshot: Option<&kat0_nex0_core::session::WorkspaceSnapshot>,
+    snapshot: Option<&kat0_nexus_core::session::WorkspaceSnapshot>,
 ) {
     out.push_str("Latest workspace snapshot:\n");
     if let Some(snap) = snapshot {
@@ -183,7 +183,7 @@ fn append_snapshot_section(
 
 fn append_metrics_section(
     out: &mut String,
-    metrics: &[kat0_nex0_core::session::TokenMetricRecord],
+    metrics: &[kat0_nexus_core::session::TokenMetricRecord],
 ) {
     out.push_str("Token metrics (estimated handoff vs real runtime usage):\n");
     if metrics.is_empty() {
@@ -227,7 +227,7 @@ fn append_metrics_section(
 
 fn append_events_section(
     out: &mut String,
-    events: Vec<kat0_nex0_core::session::SessionEvent>,
+    events: Vec<kat0_nexus_core::session::SessionEvent>,
     limit: usize,
 ) {
     let total_events = events.len();
@@ -265,7 +265,7 @@ fn format_session_trace(
     ));
     if records.is_empty() {
         out.push_str(
-            "  (no correlated trace records found; launch with `kat0-nex0 acp --debug-log` to capture traffic)\n",
+            "  (no correlated trace records found; launch with `kat0-nexus acp --debug-log` to capture traffic)\n",
         );
         return out;
     }
@@ -296,13 +296,13 @@ fn format_runtime_model(runtime_id: &RuntimeId, model_id: Option<&str>) -> Strin
 
 #[cfg(test)]
 mod tests {
-    use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
-    use kat0_nex0_core::runtime::NativeSessionHandle;
-    use kat0_nex0_core::session::{
+    use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+    use kat0_nexus_core::runtime::NativeSessionHandle;
+    use kat0_nexus_core::session::{
         Checkpoint, Criticality, EventKind, RuntimeSessionStatus, TaskItem, TaskStatus,
         TokenMetricRecord, TokenSavingsBreakdown, TurnId, WorkspaceSnapshot,
     };
-    use kat0_nex0_core::traits::NewSessionEvent;
+    use kat0_nexus_core::traits::NewSessionEvent;
 
     use super::*;
 

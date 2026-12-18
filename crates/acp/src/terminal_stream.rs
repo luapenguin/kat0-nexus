@@ -13,14 +13,14 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use kat0_nex0_core::capabilities::NegotiatedClientCapabilities;
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::jsonrpc::build_notification;
-use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
-use kat0_nex0_core::redaction::{SecretRedactor, StreamingRedactor};
-use kat0_nex0_core::runtime::MediatedCommandOutput;
-use kat0_nex0_core::session::SessionId;
-use kat0_nex0_runtimes::WorkspaceSandbox;
+use kat0_nexus_core::capabilities::NegotiatedClientCapabilities;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::jsonrpc::build_notification;
+use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nexus_core::redaction::{SecretRedactor, StreamingRedactor};
+use kat0_nexus_core::runtime::MediatedCommandOutput;
+use kat0_nexus_core::session::SessionId;
+use kat0_nexus_runtimes::WorkspaceSandbox;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 

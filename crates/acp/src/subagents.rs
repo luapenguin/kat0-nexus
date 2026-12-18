@@ -20,12 +20,12 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
-use kat0_nex0_core::capabilities::NegotiatedClientCapabilities;
-use kat0_nex0_core::jsonrpc::{ERR_INVALID_PARAMS, JsonRpcError, build_notification};
-use kat0_nex0_core::permissions::WorkspaceRootSet;
-use kat0_nex0_core::session::SessionId;
-use kat0_nex0_core::time::now_epoch_ms;
-use kat0_nex0_runtimes::UnifiedCatalog;
+use kat0_nexus_core::capabilities::NegotiatedClientCapabilities;
+use kat0_nexus_core::jsonrpc::{ERR_INVALID_PARAMS, JsonRpcError, build_notification};
+use kat0_nexus_core::permissions::WorkspaceRootSet;
+use kat0_nexus_core::session::SessionId;
+use kat0_nexus_core::time::now_epoch_ms;
+use kat0_nexus_runtimes::UnifiedCatalog;
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
@@ -210,7 +210,7 @@ pub(crate) fn build_subagent_tool_call_notification(
     )
 }
 
-/// Handles `_nex0/subagent/spawn`: validates capability + `max_parallel_agents`,
+/// Handles `_nexus/subagent/spawn`: validates capability + `max_parallel_agents`,
 /// enforces `child_roots ⊆ parent_roots` and `child_policy ⊆ parent_policy`,
 /// persists `sessions.parent_session_id`, acquires a bounded concurrency slot,
 /// and announces the child via `subagent_update` + `ToolCallContent::Session`.
@@ -286,7 +286,7 @@ pub(crate) async fn handle_subagent_spawn(
 
     let seq = state.next_session_seq.fetch_add(1, Ordering::Relaxed);
     let nonce = random_session_nonce().map_err(|err| core_to_rpc(&err, &state.redactor))?;
-    let child_id = SessionId::new(format!("nex0-sub{seq}-{}-{nonce}", now_epoch_ms()))
+    let child_id = SessionId::new(format!("nexus-sub{seq}-{}-{nonce}", now_epoch_ms()))
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
     // Acquire bounded semaphore slot BEFORE mutating SQLite or memory.

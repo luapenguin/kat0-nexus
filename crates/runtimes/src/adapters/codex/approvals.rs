@@ -4,12 +4,12 @@
 
 use std::sync::Arc;
 
-use kat0_nex0_core::jsonrpc::{ERR_METHOD_NOT_FOUND, JsonRpcError};
-use kat0_nex0_core::permissions::{
+use kat0_nexus_core::jsonrpc::{ERR_METHOD_NOT_FOUND, JsonRpcError};
+use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, OperationKind, PermissionDecision, has_shell_metacharacters,
 };
-use kat0_nex0_core::runtime::{BoxFuture, RuntimeHostMediator};
-use kat0_nex0_core::session::{RuntimeId, SessionId};
+use kat0_nexus_core::runtime::{BoxFuture, RuntimeHostMediator};
+use kat0_nexus_core::session::{RuntimeId, SessionId};
 use serde_json::{Value, json};
 
 pub(super) fn handle_codex_server_request(

@@ -16,7 +16,7 @@ use crate::error::CoreError;
 /// # Examples
 ///
 /// ```
-/// use kat0_nex0_core::redaction::SecretRedactor;
+/// use kat0_nexus_core::redaction::SecretRedactor;
 /// use secrecy::SecretString;
 ///
 /// let mut redactor = SecretRedactor::new();

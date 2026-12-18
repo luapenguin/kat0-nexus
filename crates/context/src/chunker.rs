@@ -15,7 +15,7 @@
 //!    [`MAX_CONTENT_TOKENS`] (`510`) tokens without splitting inside sentinels
 //!    or UTF-8 characters.
 
-use kat0_nex0_core::error::CoreError;
+use kat0_nexus_core::error::CoreError;
 
 use crate::count_tokens;
 
@@ -186,7 +186,7 @@ fn is_protected_technical_line(trimmed: &str) -> bool {
         || trimmed.starts_with("$ ")
         || trimmed.starts_with("cargo ")
         || trimmed.starts_with("git ")
-        || trimmed.starts_with("kat0-nex0 ")
+        || trimmed.starts_with("kat0-nexus ")
         || trimmed.starts_with("kat0-pipeline ")
         || (trimmed.starts_with('+') && !trimmed.starts_with("+++") && trimmed.len() > 2)
         || (trimmed.starts_with('-') && !trimmed.starts_with("---") && trimmed.starts_with("- "))

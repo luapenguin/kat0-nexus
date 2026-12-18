@@ -2,13 +2,13 @@
 
 //! Model cache, runtime sessions, MCP tool grants, permission audit, and token metrics tests.
 
-use kat0_nex0_core::mcp::McpToolGrant;
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision};
-use kat0_nex0_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
-use kat0_nex0_core::session::{
+use kat0_nexus_core::mcp::McpToolGrant;
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision};
+use kat0_nexus_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
+use kat0_nexus_core::session::{
     RuntimeId, RuntimeSessionStatus, SessionId, TokenMetricRecord, TokenSavingsBreakdown, TurnId,
 };
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_store::AsyncSqliteStore;
 use tempfile::TempDir;
 
 #[tokio::test]

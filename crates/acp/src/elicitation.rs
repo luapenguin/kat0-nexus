@@ -14,14 +14,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use kat0_nex0_core::capabilities::NegotiatedClientCapabilities;
-use kat0_nex0_core::elicitation::{
+use kat0_nexus_core::capabilities::NegotiatedClientCapabilities;
+use kat0_nexus_core::elicitation::{
     ElicitationMode, redact_elicitation_params, validate_elicitation_request,
 };
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::jsonrpc::build_notification;
-use kat0_nex0_core::redaction::SharedRedactor;
-use kat0_nex0_core::session::SessionId;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::jsonrpc::build_notification;
+use kat0_nexus_core::redaction::SharedRedactor;
+use kat0_nexus_core::session::SessionId;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 
@@ -193,7 +193,7 @@ impl ElicitationBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kat0_nex0_core::redaction::SecretRedactor;
+    use kat0_nexus_core::redaction::SecretRedactor;
 
     #[tokio::test]
     async fn cancelling_url_elicitation_emits_complete_notification_exactly_once()

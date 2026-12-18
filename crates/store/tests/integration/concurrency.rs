@@ -4,12 +4,12 @@
 
 use std::sync::Arc;
 
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, TrustScope};
-use kat0_nex0_core::session::{
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, TrustScope};
+use kat0_nexus_core::session::{
     Checkpoint, ContentHash, Criticality, EventId, EventKind, RuntimeId, SessionId, TurnId,
 };
-use kat0_nex0_core::traits::NewSessionEvent;
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_core::traits::NewSessionEvent;
+use kat0_nexus_store::AsyncSqliteStore;
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
 use tokio::sync::Barrier;
@@ -22,11 +22,11 @@ use super::migrations::{
 async fn wal_fts5_checkpoints_and_isolated_trust_survive_reopen()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = TempDir::new()?;
-    let db_path = dir.path().join("kat0-nex0").join("kat0-nex0.db");
+    let db_path = dir.path().join("kat0-nexus").join("kat0-nexus.db");
 
     let session_id = SessionId::new("shared-session-001")?;
     let codex = RuntimeId::new("codex")?;
-    let root = CanonicalWorkspaceRoot::new("/workspace/kat0-nex0")?;
+    let root = CanonicalWorkspaceRoot::new("/workspace/kat0-nexus")?;
 
     {
         let store = AsyncSqliteStore::open(&db_path).await?;
@@ -136,7 +136,7 @@ async fn async_store_supports_concurrent_multi_instance_wal_access()
             inst_a
                 .set_workspace_trust(root.clone(), TrustScope::Persistent, 3000)
                 .await?;
-            Ok::<(), kat0_nex0_core::error::CoreError>(())
+            Ok::<(), kat0_nexus_core::error::CoreError>(())
         },
         async {
             inst_b
@@ -164,7 +164,7 @@ async fn async_store_supports_concurrent_multi_instance_wal_access()
                     })
                     .await?;
             }
-            Ok::<(), kat0_nex0_core::error::CoreError>(())
+            Ok::<(), kat0_nexus_core::error::CoreError>(())
         }
     );
 
@@ -291,7 +291,7 @@ async fn concurrent_open_migrates_legacy_db_atomically_and_preserves_non_app_par
         let mode = std::fs::metadata(&custom_parent)?.permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);
 
-        let app_dir = dir.path().join("kat0-nex0");
+        let app_dir = dir.path().join("kat0-nexus");
         let app_db = app_dir.join("sessions.db");
         let _ = AsyncSqliteStore::open(&app_db).await?;
         let app_mode = std::fs::metadata(&app_dir)?.permissions().mode() & 0o777;

@@ -1,5 +1,5 @@
 [package]
-name = "kat0-nex0-acp"
+name = "kat0-nexus-acp"
 description = "Frontend Agent Client Protocol (ACP) stdio server for Zed and compatible editors."
 version.workspace = true
 edition.workspace = true
@@ -19,11 +19,11 @@ acp-unstable-v2 = [
 [dependencies]
 agent-client-protocol.workspace = true
 getrandom.workspace = true
-kat0-nex0-context.workspace = true
-kat0-nex0-core.workspace = true
-kat0-nex0-mcp.workspace = true
-kat0-nex0-runtimes.workspace = true
-kat0-nex0-store.workspace = true
+kat0-nexus-context.workspace = true
+kat0-nexus-core.workspace = true
+kat0-nexus-mcp.workspace = true
+kat0-nexus-runtimes.workspace = true
+kat0-nexus-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

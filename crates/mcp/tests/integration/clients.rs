@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use kat0_nex0_core::config::{McpServerConfig, McpServerRole};
-use kat0_nex0_core::redaction::SharedRedactor;
-use kat0_nex0_mcp::{BrokerBindTarget, BrokerCredentialResolver, build_local_upstream_client};
+use kat0_nexus_core::config::{McpServerConfig, McpServerRole};
+use kat0_nexus_core::redaction::SharedRedactor;
+use kat0_nexus_mcp::{BrokerBindTarget, BrokerCredentialResolver, build_local_upstream_client};
 use tempfile::TempDir;
 
 #[tokio::test]

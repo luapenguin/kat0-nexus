@@ -1,22 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `kat0-nex0 doctor` diagnostic command handler.
+//! `kat0-nexus doctor` diagnostic command handler.
 
 use std::path::Path;
 use std::process::ExitCode;
 
-use kat0_nex0_context::{HandoffBuilder, LLMLINGUA2_MULTILINGUAL_SPEC, NoopCompressor};
-use kat0_nex0_core::config::{SUPPORTED_SCHEMA_VERSION, ToolDiscoveryMode};
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::permissions::PermissionDecision;
-use kat0_nex0_core::session::TokenBudget;
-use kat0_nex0_mcp::{
+use kat0_nexus_context::{HandoffBuilder, LLMLINGUA2_MULTILINGUAL_SPEC, NoopCompressor};
+use kat0_nexus_core::config::{SUPPORTED_SCHEMA_VERSION, ToolDiscoveryMode};
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::permissions::PermissionDecision;
+use kat0_nexus_core::session::TokenBudget;
+use kat0_nexus_mcp::{
     BrokerBindTarget, BrokerCredentialResolver, EnvCredentialProvider, McpPolicyEvaluator,
     PROGRESSIVE_CALL_TOOL, PROGRESSIVE_DESCRIBE_TOOL, PROGRESSIVE_SEARCH_TOOL,
     detect_duplicate_mcp_configs,
 };
-use kat0_nex0_runtimes::{RuntimeProbeReport, probe_configured_runtimes};
-use kat0_nex0_store::{AsyncSqliteStore, StoreHealth};
+use kat0_nexus_runtimes::{RuntimeProbeReport, probe_configured_runtimes};
+use kat0_nexus_store::{AsyncSqliteStore, StoreHealth};
 
 use crate::paths::{AppPaths, build_redactor_and_tracer, load_config};
 
@@ -33,7 +33,7 @@ pub(crate) async fn run_doctor_cmd(
 }
 
 async fn run_doctor(paths: &AppPaths, trace_wire: bool) -> Result<bool, CoreError> {
-    println!("kat0-nex0 doctor");
+    println!("kat0-nexus doctor");
     println!("----------------");
 
     let (config, from_file) = load_config(&paths.config_path)?;
@@ -90,7 +90,7 @@ async fn run_doctor(paths: &AppPaths, trace_wire: bool) -> Result<bool, CoreErro
     let reports = probe_configured_runtimes(&config).await;
     let any_enabled_available = print_runtime_reports(&reports);
     println!(
-        "[info] prerequisites: ACP Registry installs 'kat0-nex0' only — external runtimes ('codex', 'agy') must be installed and authenticated separately via their official CLIs ('codex login', 'agy login')."
+        "[info] prerequisites: ACP Registry installs 'kat0-nexus' only — external runtimes ('codex', 'agy') must be installed and authenticated separately via their official CLIs ('codex login', 'agy login')."
     );
     for report in &reports {
         if report.enabled && !report.available {
@@ -104,7 +104,7 @@ async fn run_doctor(paths: &AppPaths, trace_wire: bool) -> Result<bool, CoreErro
     Ok(health.fts5_ready && health.permissions_restricted && any_enabled_available)
 }
 
-fn print_mcp_doctor_summary(config: &kat0_nex0_core::config::Nex0Config) {
+fn print_mcp_doctor_summary(config: &kat0_nexus_core::config::Nex0Config) {
     let broker_bind = BrokerBindTarget::ephemeral_loopback();
     let cred_resolver = BrokerCredentialResolver::default();
     let policy_eval = McpPolicyEvaluator::new(config.permissions.mcp.clone());
@@ -205,7 +205,7 @@ mod tests {
     fn describe_server_credentials_lists_gui_sources_without_leaking_values() {
         use std::collections::BTreeMap;
 
-        use kat0_nex0_core::config::{McpServerConfig, McpServerRole};
+        use kat0_nexus_core::config::{McpServerConfig, McpServerRole};
 
         let server = McpServerConfig {
             enabled: true,
@@ -217,14 +217,14 @@ mod tests {
             env: BTreeMap::new(),
             token_env: Some("MCPHUB_TOKEN".to_owned()),
             token_file: None,
-            keyring_service: Some("kat0-nex0".to_owned()),
+            keyring_service: Some("kat0-nexus".to_owned()),
             keyring_account: Some("mcphub".to_owned()),
             token_command: Some(vec!["pass".to_owned(), "show".to_owned()]),
         };
         let resolver = BrokerCredentialResolver::default();
         let summary = resolver.describe_sources(&server);
         assert!(summary.contains("env:MCPHUB_TOKEN="));
-        assert!(summary.contains("keyring:kat0-nex0/mcphub=configured"));
+        assert!(summary.contains("keyring:kat0-nexus/mcphub=configured"));
         assert!(summary.contains("token_command:pass=configured"));
     }
 }

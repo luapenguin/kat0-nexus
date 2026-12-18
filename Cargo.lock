@@ -1472,17 +1472,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "kat0-nex0"
+name = "kat0-nexus"
 version = "0.1.0"
 dependencies = [
  "clap",
  "directories",
- "kat0-nex0-acp",
- "kat0-nex0-context",
- "kat0-nex0-core",
- "kat0-nex0-mcp",
- "kat0-nex0-runtimes",
- "kat0-nex0-store",
+ "kat0-nexus-acp",
+ "kat0-nexus-context",
+ "kat0-nexus-core",
+ "kat0-nexus-mcp",
+ "kat0-nexus-runtimes",
+ "kat0-nexus-store",
  "secrecy",
  "serde_json",
  "tempfile",
@@ -1492,16 +1492,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "kat0-nex0-acp"
+name = "kat0-nexus-acp"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
  "getrandom 0.4.4",
- "kat0-nex0-context",
- "kat0-nex0-core",
- "kat0-nex0-mcp",
- "kat0-nex0-runtimes",
- "kat0-nex0-store",
+ "kat0-nexus-context",
+ "kat0-nexus-core",
+ "kat0-nexus-mcp",
+ "kat0-nexus-runtimes",
+ "kat0-nexus-store",
  "reqwest",
  "rmcp",
  "secrecy",
@@ -1514,11 +1514,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "kat0-nex0-context"
+name = "kat0-nexus-context"
 version = "0.1.0"
 dependencies = [
  "insta",
- "kat0-nex0-core",
+ "kat0-nexus-core",
  "rustix",
  "serde",
  "serde_json",
@@ -1528,7 +1528,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kat0-nex0-core"
+name = "kat0-nexus-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
@@ -1542,7 +1542,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kat0-nex0-mcp"
+name = "kat0-nexus-mcp"
 version = "0.1.0"
 dependencies = [
  "axum",
@@ -1550,8 +1550,8 @@ dependencies = [
  "constant_time_eq",
  "directories",
  "getrandom 0.4.4",
- "kat0-nex0-core",
- "kat0-nex0-store",
+ "kat0-nexus-core",
+ "kat0-nexus-store",
  "keyring",
  "reqwest",
  "rmcp",
@@ -1570,12 +1570,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "kat0-nex0-runtimes"
+name = "kat0-nexus-runtimes"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
  "cap-std",
- "kat0-nex0-core",
+ "kat0-nexus-core",
  "rustix",
  "secrecy",
  "serde",
@@ -1586,10 +1586,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "kat0-nex0-store"
+name = "kat0-nexus-store"
 version = "0.1.0"
 dependencies = [
- "kat0-nex0-core",
+ "kat0-nexus-core",
  "rusqlite",
  "tempfile",
  "tokio",

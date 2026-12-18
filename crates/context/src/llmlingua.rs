@@ -15,9 +15,9 @@
 //!   → token-classification scoring → budget selection → verified restoration,
 //!   triggering automatic fallback to uncompressed text on any invariant failure.
 
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::session::TokenBudget;
-use kat0_nex0_core::traits::PromptCompressor;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::session::TokenBudget;
+use kat0_nexus_core::traits::PromptCompressor;
 use sha2::{Digest, Sha256};
 
 use crate::chunker::{Chunker512, MAX_MODEL_WINDOW_TOKENS, VerbatimShield, is_verbatim_sentinel};

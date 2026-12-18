@@ -6,20 +6,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::mcp::McpToolGrant;
-use kat0_nex0_core::permissions::{
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::mcp::McpToolGrant;
+use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, PermissionAuditRecord, PermissionDecision, TrustScope,
     WorkspaceTrustRecord,
 };
-use kat0_nex0_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
-use kat0_nex0_core::session::{
+use kat0_nexus_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
+use kat0_nexus_core::session::{
     Checkpoint, ContentHash, Criticality, EventId, EventKind, MAX_LIST_PAGE_SIZE, OpaqueListCursor,
     PayloadBlob, RuntimeId, RuntimeSessionStatus, SessionEvent, SessionId, SessionListPage,
     SessionSummary, SessionTitle, TaskItem, TaskStatus, TokenMetricRecord, TokenSavingsBreakdown,
     TurnId, WorkspaceSnapshot,
 };
-use kat0_nex0_core::traits::{NewSessionEvent, SessionStore};
+use kat0_nexus_core::traits::{NewSessionEvent, SessionStore};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::migrations::apply_migrations;
@@ -40,7 +40,7 @@ pub struct StoreHealth {
     pub permissions_restricted: bool,
 }
 
-/// Thread-safe handle to the local SQLite database (internal to `kat0-nex0-store`;
+/// Thread-safe handle to the local SQLite database (internal to `kat0-nexus-store`;
 /// external callers use [`crate::AsyncSqliteStore`] so Tokio threads never block).
 #[derive(Debug)]
 pub(crate) struct SqliteStore {
@@ -157,7 +157,7 @@ fn should_restrict_parent_dir(parent: &Path, existed_before_open: bool) -> bool 
     parent
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|name| name == "kat0-nex0")
+        .is_some_and(|name| name == "kat0-nexus")
 }
 
 #[cfg(unix)]

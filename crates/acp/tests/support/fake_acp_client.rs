@@ -12,18 +12,18 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use kat0_nex0_acp::AcpServer;
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::mcp::McpServerInjection;
-use kat0_nex0_core::permissions::{
+use kat0_nexus_acp::AcpServer;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::mcp::McpServerInjection;
+use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationKind, PermissionDecision,
 };
-use kat0_nex0_core::runtime::{
+use kat0_nexus_core::runtime::{
     BoxFuture, ConfirmedSessionConfig, ModeOption, ModelDescriptor, NativeSessionHandle,
     PromptInput, PromptResource, ReasoningOption, RuntimeAdapter, RuntimeCapabilities,
     RuntimeCatalog, SessionConfigRequest, TurnEvent, TurnEventSink, TurnOutcome,
 };
-use kat0_nex0_core::session::{RuntimeId, SessionId, TurnState};
+use kat0_nexus_core::session::{RuntimeId, SessionId, TurnState};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::Notify;
@@ -102,9 +102,9 @@ pub type ServerRequestResponder =
 /// Recorded wire frames observed from the client's perspective.
 #[derive(Debug, Default)]
 pub struct RecordedTraffic {
-    /// Frames transmitted from [`FakeAcpClient`] to `kat0-nex0`.
+    /// Frames transmitted from [`FakeAcpClient`] to `kat0-nexus`.
     pub outbound_frames: Vec<Value>,
-    /// Frames received by [`FakeAcpClient`] from `kat0-nex0` (responses,
+    /// Frames received by [`FakeAcpClient`] from `kat0-nexus` (responses,
     /// notifications, and server-initiated requests).
     pub inbound_frames: Vec<Value>,
     /// Server-initiated JSON-RPC requests handled during the session.

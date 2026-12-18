@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Translation between `kat0-nex0`'s [`UnifiedCatalog`] and official ACP v1
+//! Translation between `kat0-nexus`'s [`UnifiedCatalog`] and official ACP v1
 //! `SessionConfigOption` selectors (`model`, `reasoning`, and `mode`).
 
 use std::collections::BTreeMap;
@@ -10,10 +10,10 @@ use agent_client_protocol::v1::schema::{
     SessionConfigSelectGroup, SessionConfigSelectOption, SessionConfigSelectOptions,
     SessionConfigValueId,
 };
-use kat0_nex0_core::capabilities::NegotiatedClientCapabilities;
-use kat0_nex0_core::runtime::{ModeOption, ModelDescriptor, RuntimeCatalog};
-use kat0_nex0_core::session::RuntimeId;
-use kat0_nex0_runtimes::UnifiedCatalog;
+use kat0_nexus_core::capabilities::NegotiatedClientCapabilities;
+use kat0_nexus_core::runtime::{ModeOption, ModelDescriptor, RuntimeCatalog};
+use kat0_nexus_core::session::RuntimeId;
+use kat0_nexus_runtimes::UnifiedCatalog;
 use serde_json::{Value, json};
 
 /// Config option ID used for unified multi-runtime model selection.
@@ -23,9 +23,9 @@ pub(crate) const CONFIG_ID_REASONING: &str = "reasoning";
 /// Config option ID used for native execution/collaboration mode selection.
 pub(crate) const CONFIG_ID_MODE: &str = "mode";
 /// Config option ID toggling local LLMLingua-2 compression for the active session.
-pub(crate) const CONFIG_ID_COMPRESSION: &str = "nex0_compression";
+pub(crate) const CONFIG_ID_COMPRESSION: &str = "nexus_compression";
 /// Config option ID requesting a full clean handoff reconstruction on the next turn.
-pub(crate) const CONFIG_ID_FRESH_HANDOFF: &str = "nex0_fresh_handoff";
+pub(crate) const CONFIG_ID_FRESH_HANDOFF: &str = "nexus_fresh_handoff";
 
 /// Selected runtime/model/reasoning/mode/composer state for a single logical ACP session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,8 +315,8 @@ pub(crate) fn build_config_options(
     options
 }
 
-/// Builds JSON-serialized ACP `configOptions`, appending `kat0-nex0` composer
-/// toggles (`nex0_compression`, `nex0_fresh_handoff`) as native ACP boolean
+/// Builds JSON-serialized ACP `configOptions`, appending `kat0-nexus` composer
+/// toggles (`nexus_compression`, `nexus_fresh_handoff`) as native ACP boolean
 /// options when the client negotiated `session.configOptions.boolean`, or as
 /// two-value `select` fallbacks (`on` / `off`) on older ACP v1 clients.
 #[must_use]
@@ -391,8 +391,8 @@ fn capitalize_runtime(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kat0_nex0_core::runtime::RuntimeCapabilities;
-    use kat0_nex0_runtimes::RuntimeCatalogEntry;
+    use kat0_nexus_core::runtime::RuntimeCapabilities;
+    use kat0_nexus_runtimes::RuntimeCatalogEntry;
 
     fn sample_catalog() -> Result<UnifiedCatalog, Box<dyn std::error::Error>> {
         let agy_rt = RuntimeId::new("antigravity")?;

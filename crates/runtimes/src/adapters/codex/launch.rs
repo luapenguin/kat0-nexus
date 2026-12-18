@@ -3,9 +3,9 @@
 //! Ephemeral CLI argument construction, sandboxing, and `turn/start` payload builders
 //! for the Codex App Server adapter.
 
-use kat0_nex0_core::mcp::McpServerInjection;
-use kat0_nex0_core::permissions::NativeSandboxPolicy;
-use kat0_nex0_core::runtime::PromptInput;
+use kat0_nexus_core::mcp::McpServerInjection;
+use kat0_nexus_core::permissions::NativeSandboxPolicy;
+use kat0_nexus_core::runtime::PromptInput;
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 
@@ -223,7 +223,7 @@ pub(super) fn build_codex_ephemeral_args(
 
 #[cfg(test)]
 mod tests {
-    use kat0_nex0_core::config::PermissionsConfig;
+    use kat0_nexus_core::config::PermissionsConfig;
 
     use super::*;
 

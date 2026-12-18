@@ -6,17 +6,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use kat0_nex0_core::config::Nex0Config;
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
-use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
-use kat0_nex0_core::runtime::{
+use kat0_nexus_core::config::Nex0Config;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
+use kat0_nexus_core::runtime::{
     BoxFuture, CachedCatalogRecord, ModelDescriptor, NativeSessionHandle, PromptInput,
     RuntimeAdapter, RuntimeCapabilities, RuntimeCatalog, TurnEventSink, TurnOutcome,
 };
-use kat0_nex0_core::session::{RuntimeId, SessionId, TurnState};
-use kat0_nex0_core::traits::CatalogCache;
-use kat0_nex0_runtimes::AgentRegistry;
+use kat0_nexus_core::session::{RuntimeId, SessionId, TurnState};
+use kat0_nexus_core::traits::CatalogCache;
+use kat0_nexus_runtimes::AgentRegistry;
 use tokio::sync::Mutex;
 
 #[tokio::test]
@@ -99,8 +99,8 @@ async fn registry_discovers_in_parallel_caches_by_version_and_degrades_on_failur
             _cwd: &CanonicalWorkspaceRoot,
             _model_id: &str,
             _reasoning_effort: Option<&str>,
-            _mcp_servers: &[kat0_nex0_core::mcp::McpServerInjection],
-            _sandbox: &kat0_nex0_core::permissions::NativeSandboxPolicy,
+            _mcp_servers: &[kat0_nexus_core::mcp::McpServerInjection],
+            _sandbox: &kat0_nexus_core::permissions::NativeSandboxPolicy,
         ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
             Box::pin(async move {
                 Ok(NativeSessionHandle {
@@ -196,10 +196,10 @@ async fn registry_discovers_in_parallel_caches_by_version_and_degrades_on_failur
 #[tokio::test]
 async fn codex_and_antigravity_adapters_execute_real_stdio_mock_scripts()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kat0_nex0_core::config::{PermissionsConfig, RuntimeType};
-    use kat0_nex0_core::permissions::NativeSandboxPolicy;
-    use kat0_nex0_core::runtime::TurnEvent;
-    use kat0_nex0_core::session::TurnId;
+    use kat0_nexus_core::config::{PermissionsConfig, RuntimeType};
+    use kat0_nexus_core::permissions::NativeSandboxPolicy;
+    use kat0_nexus_core::runtime::TurnEvent;
+    use kat0_nexus_core::session::TurnId;
     use tempfile::TempDir;
 
     use super::support::{build_adapter, write_executable_script};
@@ -392,9 +392,9 @@ async fn codex_and_antigravity_inject_local_mcp_without_upstream_secret_leak()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::BTreeMap;
 
-    use kat0_nex0_core::config::{PermissionsConfig, RuntimeType};
-    use kat0_nex0_core::mcp::McpServerInjection;
-    use kat0_nex0_core::permissions::NativeSandboxPolicy;
+    use kat0_nexus_core::config::{PermissionsConfig, RuntimeType};
+    use kat0_nexus_core::mcp::McpServerInjection;
+    use kat0_nexus_core::permissions::NativeSandboxPolicy;
     use secrecy::SecretString;
     use tempfile::TempDir;
 
@@ -458,7 +458,7 @@ done
 
     let injections = vec![
         McpServerInjection::LoopbackHttp {
-            name: "kat0-nex0".to_owned(),
+            name: "kat0-nexus".to_owned(),
             url: "http://127.0.0.1:41234/mcp".to_owned(),
             ephemeral_session_token: Some(SecretString::from("ephemeral-tok-123".to_owned())),
         },
@@ -502,11 +502,11 @@ done
     assert!(recorded_codex_args.contains("sandbox_mode=\"workspace-write\""));
     assert!(recorded_codex_args.contains("approval_policy=\"on-request\""));
     assert!(
-        recorded_codex_args.contains("mcp_servers.kat0-nex0.url=\"http://127.0.0.1:41234/mcp\"")
+        recorded_codex_args.contains("mcp_servers.kat0-nexus.url=\"http://127.0.0.1:41234/mcp\"")
     );
     assert!(
         recorded_codex_args
-            .contains("mcp_servers.kat0-nex0.bearer_token_env_var=\"KAT0_NEX0_MCP_SESSION_TOKEN\"")
+            .contains("mcp_servers.kat0-nexus.bearer_token_env_var=\"KAT0_NEX0_MCP_SESSION_TOKEN\"")
     );
     assert!(
         recorded_codex_args
@@ -545,14 +545,14 @@ done
 #[tokio::test]
 async fn bidirectional_proxy_approver_mediates_codex_and_antigravity_callbacks()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kat0_nex0_core::config::{PermissionsConfig, RuntimeType};
-    use kat0_nex0_core::permissions::{
+    use kat0_nexus_core::config::{PermissionsConfig, RuntimeType};
+    use kat0_nexus_core::permissions::{
         NativeSandboxPolicy, OperationKind, PermissionDecision, TrustScope,
         WorkspacePolicyEvaluator,
     };
-    use kat0_nex0_core::runtime::{MediatedCommandOutput, RuntimeHostMediator};
-    use kat0_nex0_core::session::TurnId;
-    use kat0_nex0_runtimes::{DEFAULT_COMMAND_TIMEOUT, WorkspaceSandbox};
+    use kat0_nexus_core::runtime::{MediatedCommandOutput, RuntimeHostMediator};
+    use kat0_nexus_core::session::TurnId;
+    use kat0_nexus_runtimes::{DEFAULT_COMMAND_TIMEOUT, WorkspaceSandbox};
     use tempfile::TempDir;
 
     use super::support::{build_adapter, write_executable_script};
@@ -823,10 +823,10 @@ done
 #[tokio::test]
 async fn codex_and_antigravity_forward_inline_image_blocks_over_stdio()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kat0_nex0_core::config::{PermissionsConfig, RuntimeType};
-    use kat0_nex0_core::permissions::NativeSandboxPolicy;
-    use kat0_nex0_core::runtime::PromptImage;
-    use kat0_nex0_core::session::TurnId;
+    use kat0_nexus_core::config::{PermissionsConfig, RuntimeType};
+    use kat0_nexus_core::permissions::NativeSandboxPolicy;
+    use kat0_nexus_core::runtime::PromptImage;
+    use kat0_nexus_core::session::TurnId;
     use tempfile::TempDir;
 
     use super::support::{build_adapter, write_executable_script};

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Opt-in two-hop traffic inspector (`kat0-nex0 acp --debug-log`).
+//! Opt-in two-hop traffic inspector (`kat0-nexus acp --debug-log`).
 //!
 //! Disabled by default. When enabled, captures both ACP frontend traffic
-//! (`Client ↔ kat0-nex0`) and backend child runtime traffic (`kat0-nex0 ↔ codex/agy`
+//! (`Client ↔ kat0-nexus`) and backend child runtime traffic (`kat0-nexus ↔ codex/agy`
 //! plus child `stderr`) correlated by `session_id` and `traceparent` into:
 //! - a strictly bounded in-memory ring buffer (`MAX_RING_BUFFER_ENTRIES`), and
-//! - bounded rotating JSONL files in `~/.local/share/kat0-nex0/traces/` created
+//! - bounded rotating JSONL files in `~/.local/share/kat0-nexus/traces/` created
 //!   with restrictive owner-only Unix permissions (`0700` dir / `0600` file) and
 //!   written asynchronously by a dedicated background writer thread so Tokio
 //!   worker threads never perform blocking disk I/O.
@@ -14,7 +14,7 @@
 //! Multi-instance safety:
 //! - Each [`TwoHopDebugLog`] instance writes to its own per-process/per-instance
 //!   rotated file series (`trace-<pid>-<instance>-0.jsonl`..`trace-<pid>-<instance>-4.jsonl`),
-//!   eliminating concurrent `rename` races across parallel `kat0-nex0` instances.
+//!   eliminating concurrent `rename` races across parallel `kat0-nexus` instances.
 //! - [`read_session_trace_records`] reads all `trace-*.jsonl` files in the traces
 //!   directory with bounded line length and record caps.
 //!
@@ -32,11 +32,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
 
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::mcp::scrub_inbound_acp_line_for_trace;
-use kat0_nex0_core::redaction::{SecretRedactor, SharedRedactor, WireDirection, WireTraceSink};
-use kat0_nex0_core::session::ContentHash;
-use kat0_nex0_core::time::now_epoch_ms;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::mcp::scrub_inbound_acp_line_for_trace;
+use kat0_nexus_core::redaction::{SecretRedactor, SharedRedactor, WireDirection, WireTraceSink};
+use kat0_nexus_core::session::ContentHash;
+use kat0_nexus_core::time::now_epoch_ms;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -230,7 +230,7 @@ impl TwoHopDebugLog {
             active_file_bytes,
         };
         let handle = std::thread::Builder::new()
-            .name("nex0-debug-log-writer".to_owned())
+            .name("nexus-debug-log-writer".to_owned())
             .spawn(move || writer.run(rx))
             .map_err(|err| {
                 CoreError::Storage(format!(

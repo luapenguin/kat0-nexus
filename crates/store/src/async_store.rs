@@ -6,18 +6,18 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::mcp::McpToolGrant;
-use kat0_nex0_core::permissions::{
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::mcp::McpToolGrant;
+use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, PermissionAuditRecord, TrustScope, WorkspaceTrustRecord,
 };
-use kat0_nex0_core::runtime::{BoxFuture, CachedCatalogRecord, NativeSessionHandle};
-use kat0_nex0_core::session::{
+use kat0_nexus_core::runtime::{BoxFuture, CachedCatalogRecord, NativeSessionHandle};
+use kat0_nexus_core::session::{
     Checkpoint, ContentHash, EventId, OpaqueListCursor, PayloadBlob, RuntimeId,
     RuntimeSessionStatus, SessionEvent, SessionId, SessionListPage, SessionSummary, SessionTitle,
     TaskItem, TokenMetricRecord, WorkspaceSnapshot,
 };
-use kat0_nex0_core::traits::{
+use kat0_nexus_core::traits::{
     CatalogCache, McpGrantStore, NewSessionEvent, SessionRecallStore, SessionStore,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -62,7 +62,7 @@ impl AsyncSqliteStore {
         let (init_tx, init_rx) = oneshot::channel::<Result<(), CoreError>>();
 
         std::thread::Builder::new()
-            .name("nex0-sqlite-worker".to_owned())
+            .name("nexus-sqlite-worker".to_owned())
             .spawn(move || {
                 let store = match path {
                     Some(ref db_path) => SqliteStore::open(db_path),

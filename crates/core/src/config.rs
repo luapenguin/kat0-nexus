@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Strict, versioned configuration schema for `~/.config/kat0-nex0/kat0-nex0.toml`.
+//! Strict, versioned configuration schema for `~/.config/kat0-nexus/kat0-nexus.toml`.
 //!
 //! Every configuration struct uses `#[serde(deny_unknown_fields)]` to fail fast
 //! on typos or unexpected keys.
@@ -26,12 +26,12 @@ const MAX_TRACE_LINE_BYTES_CAP: usize = 1024 * 1024;
 /// Hard upper bound on `limits.max_terminal_stream_bytes` (32 MiB).
 const MAX_TERMINAL_STREAM_BYTES_CAP: usize = 32 * 1024 * 1024;
 
-/// Minimum backward-compatible `kat0-nex0.toml` schema version.
+/// Minimum backward-compatible `kat0-nexus.toml` schema version.
 const MIN_SUPPORTED_SCHEMA_VERSION: u32 = 1;
-/// Latest supported `kat0-nex0.toml` schema version (ADR-0007).
+/// Latest supported `kat0-nexus.toml` schema version (ADR-0007).
 pub const SUPPORTED_SCHEMA_VERSION: u32 = 2;
 
-/// Root configuration loaded from `~/.config/kat0-nex0/kat0-nex0.toml`.
+/// Root configuration loaded from `~/.config/kat0-nexus/kat0-nexus.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Nex0Config {
@@ -85,7 +85,7 @@ impl Default for Nex0Config {
 }
 
 impl Nex0Config {
-    /// Parses and validates a `kat0-nex0.toml` document.
+    /// Parses and validates a `kat0-nexus.toml` document.
     pub fn from_toml_str(input: &str) -> Result<Self, CoreError> {
         let cfg: Self =
             toml::from_str(input).map_err(|err| CoreError::InvalidConfig(err.to_string()))?;
@@ -191,7 +191,7 @@ impl Nex0Config {
         }
         if self.mcp.allow_manual_runtime_config {
             return Err(CoreError::InvalidConfig(
-                "mcp.allow_manual_runtime_config must remain false so kat0-nex0 manages local MCP injection centrally"
+                "mcp.allow_manual_runtime_config must remain false so kat0-nexus manages local MCP injection centrally"
                     .to_owned(),
             ));
         }
@@ -432,18 +432,18 @@ fn default_sqlite() -> String {
     "sqlite".to_owned()
 }
 
-/// Access mode controlling how `kat0-nex0` delivers local MCP servers to runtimes.
+/// Access mode controlling how `kat0-nexus` delivers local MCP servers to runtimes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum McpAccessMode {
-    /// Aggregate all configured local MCPs behind `kat0-nex0`'s hardened local
+    /// Aggregate all configured local MCPs behind `kat0-nexus`'s hardened local
     /// loopback/STDIO broker with centralized policy, progressive discovery,
     /// and credential isolation.
     #[serde(alias = "broker-only")]
     LocalBroker,
     /// Expose each configured local MCP server individually to runtimes while
     /// strictly enforcing local-only transports (STDIO or loopback HTTP) and
-    /// keeping upstream credentials isolated inside `kat0-nex0`.
+    /// keeping upstream credentials isolated inside `kat0-nexus`.
     LocalIndividual,
 }
 
@@ -458,7 +458,7 @@ impl McpAccessMode {
     }
 }
 
-/// Role of a configured local MCP server entry in `kat0-nex0.toml`.
+/// Role of a configured local MCP server entry in `kat0-nexus.toml`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum McpServerRole {
@@ -480,7 +480,7 @@ impl McpServerRole {
     }
 }
 
-/// Policy governing how `kat0-nex0` handles `mcpServers` forwarded by an ACP
+/// Policy governing how `kat0-nexus` handles `mcpServers` forwarded by an ACP
 /// client during `session/new` or `session/load`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -489,11 +489,11 @@ pub enum ClientForwardedMcpPolicy {
     /// persisting them.
     Ignore,
     /// Ignore client-forwarded `mcpServers` and emit a redacted notice listing
-    /// only their server names and how to configure them in `kat0-nex0.toml`.
+    /// only their server names and how to configure them in `kat0-nexus.toml`.
     #[default]
     Notify,
     /// Stage eligible local STDIO servers for explicit user consent before
-    /// importing them under `kat0-nex0`'s local MCP manager (never persists
+    /// importing them under `kat0-nexus`'s local MCP manager (never persists
     /// client `env`/`headers` and never edits editor configuration files).
     ImportWithConsent,
 }
@@ -952,7 +952,7 @@ fn default_acp() -> String {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FsBackend {
-    /// Always execute filesystem operations through `kat0-nex0`'s local
+    /// Always execute filesystem operations through `kat0-nexus`'s local
     /// `cap-std` workspace sandbox (secure default).
     #[default]
     Sandbox,
@@ -1391,7 +1391,7 @@ schema_version = 1
 [mcp.servers.mcphub]
 transport = "streamable-http"
 url = "http://127.0.0.1:3000/mcp"
-keyring_service = "kat0-nex0"
+keyring_service = "kat0-nexus"
 keyring_account = "mcphub"
 token_command = ["pass", "show", "mcphub/token"]
 
@@ -1412,7 +1412,7 @@ schema_version = 1
 [mcp.servers.mcphub]
 transport = "streamable-http"
 url = "http://127.0.0.1:3000/mcp"
-keyring_service = "kat0-nex0"
+keyring_service = "kat0-nexus"
 "#;
         assert!(Nex0Config::from_toml_str(unpaired_keyring).is_err());
 

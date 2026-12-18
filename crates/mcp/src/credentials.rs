@@ -15,11 +15,11 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kat0_nex0_core::config::McpServerConfig;
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::permissions::is_allowed_subprocess_env_key;
-use kat0_nex0_core::redaction::SharedRedactor;
-use kat0_nex0_core::traits::CredentialProvider;
+use kat0_nexus_core::config::McpServerConfig;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::permissions::is_allowed_subprocess_env_key;
+use kat0_nexus_core::redaction::SharedRedactor;
+use kat0_nexus_core::traits::CredentialProvider;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -114,7 +114,7 @@ impl fmt::Debug for ResolvedCredential {
     }
 }
 
-/// Resolves optional upstream MCP credentials strictly inside `kat0-nex0` and
+/// Resolves optional upstream MCP credentials strictly inside `kat0-nexus` and
 /// registers every discovered secret in [`SharedRedactor`].
 #[derive(Clone)]
 pub struct BrokerCredentialResolver {
@@ -475,7 +475,7 @@ async fn run_token_command(argv: &[String]) -> Result<SecretString, CoreError> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use kat0_nex0_core::config::McpServerRole;
+    use kat0_nexus_core::config::McpServerRole;
     use tempfile::TempDir;
 
     use super::*;
@@ -581,13 +581,13 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let mut values = BTreeMap::new();
         values.insert(
-            ("kat0-nex0".to_owned(), "local-hub".to_owned()),
+            ("kat0-nexus".to_owned(), "local-hub".to_owned()),
             "keyring-secret-value".to_owned(),
         );
         let resolver = BrokerCredentialResolver::new(Arc::new(MockKeyring { values }));
 
         let mut cfg = base_http_server();
-        cfg.keyring_service = Some("kat0-nex0".to_owned());
+        cfg.keyring_service = Some("kat0-nexus".to_owned());
         cfg.keyring_account = Some("local-hub".to_owned());
 
         let redactor = SharedRedactor::default();

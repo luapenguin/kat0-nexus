@@ -34,7 +34,7 @@ fn validate_identifier(kind: &'static str, value: &str) -> Result<String, CoreEr
     Ok(value.to_owned())
 }
 
-/// Stable logical session identifier owned by `kat0-nex0`.
+/// Stable logical session identifier owned by `kat0-nexus`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SessionId(String);
 
@@ -593,7 +593,7 @@ pub struct Checkpoint {
 /// # Examples
 ///
 /// ```
-/// use kat0_nex0_core::session::TokenBudget;
+/// use kat0_nexus_core::session::TokenBudget;
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let budget = TokenBudget::new(4_096)?;

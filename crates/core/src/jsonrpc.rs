@@ -2,8 +2,8 @@
 
 //! Pure JSON-RPC 2.0 frame types, error codes, and serialization helpers.
 //!
-//! This module contains zero async or I/O dependencies so both `kat0-nex0-acp`
-//! and `kat0-nex0-runtimes` share a single Layer-0 framing contract without
+//! This module contains zero async or I/O dependencies so both `kat0-nexus-acp`
+//! and `kat0-nexus-runtimes` share a single Layer-0 framing contract without
 //! coupling ACP protocol dispatch to subprocess transport internals.
 
 use serde::{Deserialize, Serialize};

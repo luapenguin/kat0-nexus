@@ -8,11 +8,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kat0_nex0_core::config::{AgentConfig, Nex0Config, RuntimeType};
-use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
-use kat0_nex0_core::runtime::RuntimeAdapter;
-use kat0_nex0_core::session::RuntimeId;
-use kat0_nex0_runtimes::AgentRegistry;
+use kat0_nexus_core::config::{AgentConfig, Nex0Config, RuntimeType};
+use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
+use kat0_nexus_core::runtime::RuntimeAdapter;
+use kat0_nexus_core::session::RuntimeId;
+use kat0_nexus_runtimes::AgentRegistry;
 
 /// Writes an executable shell script and guards against Linux `ETXTBSY` races
 /// when concurrent test threads fork while the file descriptor is closing.

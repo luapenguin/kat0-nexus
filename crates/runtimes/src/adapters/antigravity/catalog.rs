@@ -6,8 +6,8 @@ use agent_client_protocol::v1::schema::{
     InitializeResponse, NewSessionResponse, SessionConfigKind, SessionConfigOption,
     SessionConfigOptionCategory, SessionConfigSelectOptions,
 };
-use kat0_nex0_core::runtime::{ModeOption, ModelDescriptor, ReasoningOption, RuntimeCapabilities};
-use kat0_nex0_core::session::RuntimeId;
+use kat0_nexus_core::runtime::{ModeOption, ModelDescriptor, ReasoningOption, RuntimeCapabilities};
+use kat0_nexus_core::session::RuntimeId;
 use serde_json::Value;
 
 use crate::adapters::common::{extract_context_window, extract_context_window_from_map};

@@ -6,11 +6,11 @@
 use std::path::{Path, PathBuf};
 
 use directories::BaseDirs;
-use kat0_nex0_core::config::Nex0Config;
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
-use kat0_nex0_core::redaction::{SecretRedactor, SharedRedactor, WireTracer};
-use kat0_nex0_core::traits::CredentialProvider;
+use kat0_nexus_core::config::Nex0Config;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nexus_core::redaction::{SecretRedactor, SharedRedactor, WireTracer};
+use kat0_nexus_core::traits::CredentialProvider;
 
 pub(crate) struct AppPaths {
     pub(crate) config_path: PathBuf,
@@ -25,10 +25,10 @@ pub(crate) fn resolve_paths(
     let base = BaseDirs::new()
         .ok_or_else(|| CoreError::InvalidPath("could not resolve user base directories".into()))?;
     let config_path = explicit_config
-        .unwrap_or_else(|| base.config_dir().join("kat0-nex0").join("kat0-nex0.toml"));
+        .unwrap_or_else(|| base.config_dir().join("kat0-nexus").join("kat0-nexus.toml"));
     let db_path =
-        explicit_db.unwrap_or_else(|| base.data_local_dir().join("kat0-nex0").join("kat0-nex0.db"));
-    let traces_dir = base.data_local_dir().join("kat0-nex0").join("traces");
+        explicit_db.unwrap_or_else(|| base.data_local_dir().join("kat0-nexus").join("kat0-nexus.db"));
+    let traces_dir = base.data_local_dir().join("kat0-nexus").join("traces");
     Ok(AppPaths {
         config_path,
         db_path,
@@ -169,8 +169,8 @@ mod tests {
     fn wire_tracer_redacts_configured_mcp_secret() -> Result<(), Box<dyn std::error::Error>> {
         use std::collections::BTreeMap;
 
-        use kat0_nex0_core::config::{McpServerConfig, McpServerRole};
-        use kat0_nex0_core::redaction::WireDirection;
+        use kat0_nexus_core::config::{McpServerConfig, McpServerRole};
+        use kat0_nexus_core::redaction::WireDirection;
 
         let mut cfg = Nex0Config::default();
         cfg.mcp.servers.insert(
@@ -208,11 +208,11 @@ mod tests {
     }
 
     #[test]
-    fn resolve_paths_defaults_to_kat0_nex0_config_and_db() -> Result<(), Box<dyn std::error::Error>>
+    fn resolve_paths_defaults_to_kat0_nexus_config_and_db() -> Result<(), Box<dyn std::error::Error>>
     {
         let paths = resolve_paths(None, None)?;
-        assert!(paths.config_path.ends_with("kat0-nex0/kat0-nex0.toml"));
-        assert!(paths.db_path.ends_with("kat0-nex0/kat0-nex0.db"));
+        assert!(paths.config_path.ends_with("kat0-nexus/kat0-nexus.toml"));
+        assert!(paths.db_path.ends_with("kat0-nexus/kat0-nexus.db"));
         Ok(())
     }
 
@@ -223,7 +223,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = TempDir::new()?;
-        let cfg_path = dir.path().join("kat0-nex0.toml");
+        let cfg_path = dir.path().join("kat0-nexus.toml");
         std::fs::write(
             &cfg_path,
             r#"

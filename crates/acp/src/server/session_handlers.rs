@@ -13,15 +13,15 @@ use agent_client_protocol::v1::schema::{
     LoadSessionRequest, NewSessionRequest, PromptCapabilities, SessionId as AcpSessionId,
     SessionNotification, SessionUpdate, TextContent,
 };
-use kat0_nex0_core::capabilities::{ClientIdentity, NegotiatedClientCapabilities, TraceParent};
-use kat0_nex0_core::config::ClientForwardedMcpPolicy;
-use kat0_nex0_core::jsonrpc::{ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_notification};
-use kat0_nex0_core::mcp::summarize_client_mcp_server_names;
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, WorkspaceRootSet};
-use kat0_nex0_core::runtime::ModelDescriptor;
-use kat0_nex0_core::session::{EventKind, RuntimeSessionStatus, SessionEvent, SessionId};
-use kat0_nex0_core::time::now_epoch_ms;
-use kat0_nex0_runtimes::{UnifiedCatalog, probe_configured_runtimes, resolve_linked_git_worktree};
+use kat0_nexus_core::capabilities::{ClientIdentity, NegotiatedClientCapabilities, TraceParent};
+use kat0_nexus_core::config::ClientForwardedMcpPolicy;
+use kat0_nexus_core::jsonrpc::{ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_notification};
+use kat0_nexus_core::mcp::summarize_client_mcp_server_names;
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, WorkspaceRootSet};
+use kat0_nexus_core::runtime::ModelDescriptor;
+use kat0_nexus_core::session::{EventKind, RuntimeSessionStatus, SessionEvent, SessionId};
+use kat0_nexus_core::time::now_epoch_ms;
+use kat0_nexus_runtimes::{UnifiedCatalog, probe_configured_runtimes, resolve_linked_git_worktree};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -93,7 +93,7 @@ fn log_negotiated_capabilities(
 
 fn build_initialize_response_value(params: &Value) -> Result<Value, JsonRpcError> {
     let mut agent_meta = serde_json::Map::new();
-    agent_meta.insert("nex0".to_owned(), json!({ "workspaceRevoke": 1 }));
+    agent_meta.insert("nexus".to_owned(), json!({ "workspaceRevoke": 1 }));
     let caps = AgentCapabilities::new()
         .load_session(true)
         .prompt_capabilities(PromptCapabilities::new().image(true).embedded_context(true))
@@ -107,7 +107,7 @@ fn build_initialize_response_value(params: &Value) -> Result<Value, JsonRpcError
     };
 
     let resp = InitializeResponse::new(protocol_version)
-        .agent_info(Implementation::new("kat0-nex0", env!("CARGO_PKG_VERSION")))
+        .agent_info(Implementation::new("kat0-nexus", env!("CARGO_PKG_VERSION")))
         .agent_capabilities(caps);
     serde_json::to_value(&resp)
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))
@@ -144,7 +144,7 @@ fn build_terminal_auth_methods(state: &ServerState) -> Vec<Value> {
             "id": method_id,
             "name": label,
             "description": format!(
-                "Run official '{} login' directly in the editor terminal (kat0-nex0 never reads OAuth tokens)",
+                "Run official '{} login' directly in the editor terminal (kat0-nexus never reads OAuth tokens)",
                 cfg.command
             ),
             "type": "terminal",
@@ -320,7 +320,7 @@ pub(super) async fn handle_session_new(
 
     let seq = state.next_session_seq.fetch_add(1, Ordering::Relaxed);
     let nonce = random_session_nonce().map_err(|err| core_to_rpc(&err, &state.redactor))?;
-    let session_id = SessionId::new(format!("nex0-s{seq}-{}-{nonce}", now_epoch_ms()))
+    let session_id = SessionId::new(format!("nexus-s{seq}-{}-{nonce}", now_epoch_ms()))
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
     if let Some(ref tp) = traceparent {
         tracing::debug!(session_id = %session_id, traceparent = %tp, "created ACP session with propagated W3C traceparent");
@@ -510,7 +510,7 @@ pub(crate) async fn process_client_forwarded_mcp_state(
         ClientForwardedMcpPolicy::Notify => {
             let title = "Client-forwarded MCP servers ignored";
             let description = format!(
-                "Ignored client-forwarded MCP server(s): {safe_names}. Configure local MCP servers in ~/.config/kat0-nex0/kat0-nex0.toml under [mcp.servers.*] (or set mcp.client_forwarded = \"import-with-consent\")."
+                "Ignored client-forwarded MCP server(s): {safe_names}. Configure local MCP servers in ~/.config/kat0-nexus/kat0-nexus.toml under [mcp.servers.*] (or set mcp.client_forwarded = \"import-with-consent\")."
             );
             Some(build_ephemeral_notice(
                 caps,

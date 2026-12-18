@@ -7,7 +7,7 @@
 //! MCP brokers/hubs (such as a local MCPHub instance) — without requiring
 //! MCPHub and without ever connecting to remote/non-loopback MCP endpoints.
 //!
-//! Keeps upstream credentials strictly inside `kat0-nex0`, enforces loopback
+//! Keeps upstream credentials strictly inside `kat0-nexus`, enforces loopback
 //! bindings with constant-time per-session authentication, evaluates
 //! centralized tool policies + SQLite `mcp_tool_grants`, escalates `Ask`
 //! decisions to ACP `session/request_permission`, and detects duplicate global
@@ -24,9 +24,9 @@ mod manager;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use kat0_nex0_core::config::McpPermissions;
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::permissions::PermissionDecision;
+use kat0_nexus_core::config::McpPermissions;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::permissions::PermissionDecision;
 
 pub use broker::{
     DenyOnAskPrompter, LocalHttpBroker, McpApprovalOutcome, McpApprovalRequest, McpBrokerService,
@@ -41,11 +41,11 @@ pub use manager::{
 };
 
 /// Reserved intermediary tool names for progressive MCP tool discovery.
-pub const PROGRESSIVE_SEARCH_TOOL: &str = "nex0_search_tools";
+pub const PROGRESSIVE_SEARCH_TOOL: &str = "nexus_search_tools";
 /// Reserved intermediary tool name to describe a single MCP tool schema.
-pub const PROGRESSIVE_DESCRIBE_TOOL: &str = "nex0_describe_tool";
+pub const PROGRESSIVE_DESCRIBE_TOOL: &str = "nexus_describe_tool";
 /// Reserved intermediary tool name to invoke an authorized MCP tool.
-pub const PROGRESSIVE_CALL_TOOL: &str = "nex0_call_tool";
+pub const PROGRESSIVE_CALL_TOOL: &str = "nexus_call_tool";
 /// Built-in read-only local MCP tool to search the active session's FTS5 event history.
 pub(crate) const SESSION_RECALL_TOOL: &str = "session_recall";
 /// Built-in read-only local MCP tool to resolve a `payload_ref:<hash>` belonging to the active session.
@@ -102,7 +102,7 @@ impl McpPolicyEvaluator {
 
     /// Evaluates the effective permission for invoking `target_tool`.
     ///
-    /// Progressive wrappers (`nex0_call_tool`) delegate directly to the
+    /// Progressive wrappers (`nexus_call_tool`) delegate directly to the
     /// underlying target tool and can never convert a denied or unknown tool
     /// into an allowed action.
     #[must_use]

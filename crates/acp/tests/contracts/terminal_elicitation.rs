@@ -5,15 +5,15 @@
 
 use std::sync::Arc;
 
-use kat0_nex0_acp::AcpServer;
-use kat0_nex0_core::config::{AgentConfig, Nex0Config, RuntimeType};
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, TrustScope};
-use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
-use kat0_nex0_core::runtime::{RuntimeAdapter, ToolCallEventKind, ToolCallEventStatus, TurnEvent};
-use kat0_nex0_core::session::SessionId;
-use kat0_nex0_runtimes::AgentRegistry;
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_acp::AcpServer;
+use kat0_nexus_core::config::{AgentConfig, Nex0Config, RuntimeType};
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, TrustScope};
+use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
+use kat0_nexus_core::runtime::{RuntimeAdapter, ToolCallEventKind, ToolCallEventStatus, TurnEvent};
+use kat0_nexus_core::session::SessionId;
+use kat0_nexus_runtimes::AgentRegistry;
+use kat0_nexus_store::AsyncSqliteStore;
 use secrecy::SecretString;
 use serde_json::json;
 use tempfile::TempDir;
@@ -129,7 +129,7 @@ async fn stage2_terminal_auth_methods_auth_status_and_actionable_auth_quota_erro
     Ok(())
 }
 
-/// Stage 3 Item 10: local `/nex0-*` slash commands advertised via
+/// Stage 3 Item 10: local `/nexus-*` slash commands advertised via
 /// `available_commands_update`, execute in 0 LLM tokens, redact secrets,
 /// leave `session_events` and checkpoints untouched, and never hijack native
 /// runtime slash commands such as `/plan`.
@@ -292,7 +292,7 @@ async fn stage4_live_agent_owned_terminal_streaming_redacts_split_secrets_and_bo
             .server_requests
             .iter()
             .any(|req| req["method"] == "terminal/create"),
-        "kat0-nex0 must NEVER delegate command execution to client terminal/create"
+        "kat0-nexus must NEVER delegate command execution to client terminal/create"
     );
 
     client.close_and_join().await?;

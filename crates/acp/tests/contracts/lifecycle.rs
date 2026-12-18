@@ -14,14 +14,14 @@ use agent_client_protocol::v1::schema::{
     EmbeddedResourceResource, InitializeRequest, NewSessionRequest, ResourceLink, SessionUpdate,
     TextResourceContents, ToolCallContent, ToolCallLocation,
 };
-use kat0_nex0_acp::AcpServer;
-use kat0_nex0_core::config::{AgentConfig, Nex0Config, PayloadLimits, RuntimeType};
-use kat0_nex0_core::jsonrpc::ERR_INVALID_PARAMS;
-use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
-use kat0_nex0_core::runtime::{ReasoningOption, RuntimeAdapter};
-use kat0_nex0_core::session::{RuntimeId, SessionId};
-use kat0_nex0_runtimes::AgentRegistry;
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_acp::AcpServer;
+use kat0_nexus_core::config::{AgentConfig, Nex0Config, PayloadLimits, RuntimeType};
+use kat0_nexus_core::jsonrpc::ERR_INVALID_PARAMS;
+use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
+use kat0_nexus_core::runtime::{ReasoningOption, RuntimeAdapter};
+use kat0_nexus_core::session::{RuntimeId, SessionId};
+use kat0_nexus_runtimes::AgentRegistry;
+use kat0_nexus_store::AsyncSqliteStore;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -108,7 +108,7 @@ async fn full_acp_lifecycle_unified_catalog_switch_replay_and_eof_shutdown()
     .await?;
     let init_resp = read_json(&mut client_reader).await?;
     assert_eq!(init_resp["id"], 1);
-    assert_eq!(init_resp["result"]["agentInfo"]["name"], "kat0-nex0");
+    assert_eq!(init_resp["result"]["agentInfo"]["name"], "kat0-nexus");
     assert_eq!(
         init_resp["result"]["agentCapabilities"]["loadSession"],
         true
@@ -146,9 +146,9 @@ async fn full_acp_lifecycle_unified_catalog_switch_replay_and_eof_shutdown()
     assert_eq!(config_options[0]["currentValue"], "codex:gpt-5.3-codex");
     assert_eq!(config_options[1]["id"], "reasoning");
     assert_eq!(config_options[1]["currentValue"], "low");
-    assert_eq!(config_options[2]["id"], "nex0_compression");
+    assert_eq!(config_options[2]["id"], "nexus_compression");
     assert_eq!(config_options[2]["type"], "select");
-    assert_eq!(config_options[3]["id"], "nex0_fresh_handoff");
+    assert_eq!(config_options[3]["id"], "nexus_fresh_handoff");
     assert_eq!(config_options[3]["type"], "select");
 
     // 3. session/prompt on Codex (with secret redaction)
@@ -172,7 +172,7 @@ async fn full_acp_lifecycle_unified_catalog_switch_replay_and_eof_shutdown()
         u["params"]["update"]["sessionUpdate"] == "agent_thought_chunk"
             && u["params"]["update"]["content"]["text"]
                 .as_str()
-                .is_some_and(|t| t.contains("[kat0-nex0] active: codex · gpt-5.3-codex"))
+                .is_some_and(|t| t.contains("[kat0-nexus] active: codex · gpt-5.3-codex"))
     }));
     let text1 = updates1
         .iter()
@@ -257,7 +257,7 @@ async fn full_acp_lifecycle_unified_catalog_switch_replay_and_eof_shutdown()
                 .as_str()
                 .is_some_and(|t| {
                     t.contains(
-                        "[kat0-nex0] handoff: codex/gpt-5.3-codex → antigravity/gemini-3-pro",
+                        "[kat0-nexus] handoff: codex/gpt-5.3-codex → antigravity/gemini-3-pro",
                     )
                 })
     }));
@@ -447,7 +447,7 @@ async fn oversized_frame_is_rejected_without_breaking_connection()
     .await?;
     let ok_resp = read_json(&mut client_reader).await?;
     assert_eq!(ok_resp["id"], 2);
-    assert_eq!(ok_resp["result"]["agentInfo"]["name"], "kat0-nex0");
+    assert_eq!(ok_resp["result"]["agentInfo"]["name"], "kat0-nexus");
 
     drop(client_to_srv);
     server_task.await??;
@@ -458,7 +458,7 @@ async fn oversized_frame_is_rejected_without_breaking_connection()
 async fn session_load_restores_native_sessions_after_server_restart()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = TempDir::new()?;
-    let db_path = dir.path().join("kat0-nex0.db");
+    let db_path = dir.path().join("kat0-nexus.db");
     let workspace_dir = TempDir::new()?;
     let cwd_str = workspace_dir.path().to_str().ok_or("utf8")?.to_owned();
 
@@ -848,7 +848,7 @@ async fn acp_sequence_s3_open_and_close_50_sessions_releases_memory() -> TestRes
         );
     }
 
-    // Open a single probe session and check `/nex0-status` -> active_in_memory=1.
+    // Open a single probe session and check `/nexus-status` -> active_in_memory=1.
     let probe_resp = client.session_new(workspace.path(), json!([])).await?;
     let probe_sid = probe_resp["result"]["sessionId"]
         .as_str()
@@ -859,7 +859,7 @@ async fn acp_sequence_s3_open_and_close_50_sessions_releases_memory() -> TestRes
             "session/prompt",
             json!({
                 "sessionId": probe_sid,
-                "prompt": [{"type": "text", "text": "/nex0-status"}]
+                "prompt": [{"type": "text", "text": "/nexus-status"}]
             }),
         )
         .await?;
@@ -1138,12 +1138,12 @@ fn acp_5_7_schema_surface_empirical_probe() -> TestResult<()> {
 }
 
 /// Stage 1 Item 1: `initialize` negotiates `NegotiatedClientCapabilities`,
-/// advertises `agentCapabilities._meta.nex0.workspaceRevoke = 1`, does NOT
+/// advertises `agentCapabilities._meta.nexus.workspaceRevoke = 1`, does NOT
 /// advertise `mcpCapabilities.http`, and adapts notice emission between
 /// `FullV1` and `MinimalV1` clients.
 
 #[tokio::test]
-async fn stage1_initialize_negotiates_capabilities_and_advertises_nex0_meta() -> TestResult<()> {
+async fn stage1_initialize_negotiates_capabilities_and_advertises_nexus_meta() -> TestResult<()> {
     let forwarded = json!([
         {
             "name": "client-stdio-demo",
@@ -1169,7 +1169,7 @@ async fn stage1_initialize_negotiates_capabilities_and_advertises_nex0_meta() ->
         let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
         let init = client.initialize().await?;
         assert_eq!(
-            init["result"]["agentCapabilities"]["_meta"]["nex0"]["workspaceRevoke"],
+            init["result"]["agentCapabilities"]["_meta"]["nexus"]["workspaceRevoke"],
             1
         );
         assert_ne!(
@@ -1254,7 +1254,7 @@ async fn stage1_initialize_negotiates_capabilities_and_advertises_nex0_meta() ->
     Ok(())
 }
 
-/// Stage 1 Item 2: `_nex0/workspace/revoke` (and deprecated alias), `_meta.traceparent`
+/// Stage 1 Item 2: `_nexus/workspace/revoke` (and deprecated alias), `_meta.traceparent`
 /// extraction without forwarding `_meta.baggage`, and `current_mode_update` emission
 /// alongside `config_option_update`.
 
@@ -1398,7 +1398,7 @@ async fn stage3_local_slash_commands_execute_in_zero_llm_tokens_without_mutating
         .ok_or("missing sessionId")?
         .to_owned();
 
-    // 1. Verify post-response `available_commands_update` announces all 5 `/nex0-*` commands.
+    // 1. Verify post-response `available_commands_update` announces all 5 `/nexus-*` commands.
     let cmds_frame = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
     assert_eq!(
         cmds_frame["params"]["update"]["sessionUpdate"],
@@ -1411,11 +1411,11 @@ async fn stage3_local_slash_commands_execute_in_zero_llm_tokens_without_mutating
         .filter_map(|c| c.get("name").and_then(Value::as_str))
         .collect();
     for expected in [
-        "nex0-status",
-        "nex0-recall",
-        "nex0-handoff",
-        "nex0-mcp",
-        "nex0-trust",
+        "nexus-status",
+        "nexus-recall",
+        "nexus-handoff",
+        "nexus-mcp",
+        "nexus-trust",
     ] {
         assert!(
             cmd_names.contains(&expected),
@@ -1444,15 +1444,15 @@ async fn stage3_local_slash_commands_execute_in_zero_llm_tokens_without_mutating
     let events_before = store.list_events_after(sid.clone(), None).await?;
     let checkpoints_before = store.list_checkpoints(sid.clone()).await?;
 
-    // 3. Execute all local `/nex0-*` commands -> 0 LLM turns, redacted, store untouched.
+    // 3. Execute all local `/nexus-*` commands -> 0 LLM turns, redacted, store untouched.
     for (cmd_text, expected_marker) in [
-        ("/nex0-status", "[kat0-nex0 status]"),
-        ("/nex0-recall sql_fts5_anchor", "[kat0-nex0 recall]"),
-        ("/nex0-handoff", "[kat0-nex0 handoff]"),
-        ("/nex0-handoff fresh", "fresh_handoff=true"),
-        ("/nex0-mcp", "[kat0-nex0 mcp]"),
-        ("/nex0-trust", "[kat0-nex0 trust]"),
-        ("/nex0-unknown", "Unknown local command"),
+        ("/nexus-status", "[kat0-nexus status]"),
+        ("/nexus-recall sql_fts5_anchor", "[kat0-nexus recall]"),
+        ("/nexus-handoff", "[kat0-nexus handoff]"),
+        ("/nexus-handoff fresh", "fresh_handoff=true"),
+        ("/nexus-mcp", "[kat0-nexus mcp]"),
+        ("/nexus-trust", "[kat0-nexus trust]"),
+        ("/nexus-unknown", "Unknown local command"),
     ] {
         let pid = client
             .send_request_raw(
@@ -1483,20 +1483,20 @@ async fn stage3_local_slash_commands_execute_in_zero_llm_tokens_without_mutating
     assert_eq!(
         codex.recorded_prompts().len(),
         1,
-        "local /nex0-* commands must execute in 0 LLM tokens"
+        "local /nexus-* commands must execute in 0 LLM tokens"
     );
     assert_eq!(
         store.list_events_after(sid.clone(), None).await?.len(),
         events_before.len(),
-        "local /nex0-* commands must never write to session_events"
+        "local /nexus-* commands must never write to session_events"
     );
     assert_eq!(
         store.list_checkpoints(sid).await?,
         checkpoints_before,
-        "local /nex0-* commands must never advance checkpoints"
+        "local /nexus-* commands must never advance checkpoints"
     );
 
-    // 4. Non-`/nex0-*` slash commands still pass through to the runtime untouched.
+    // 4. Non-`/nexus-*` slash commands still pass through to the runtime untouched.
     let p_native = client
         .send_request_raw(
             "session/prompt",

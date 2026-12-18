@@ -13,11 +13,11 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use cap_std::fs::Dir;
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::permissions::{
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, targets_git_metadata, targets_personal_credentials,
 };
-use kat0_nex0_core::runtime::MediatedCommandOutput;
+use kat0_nexus_core::runtime::MediatedCommandOutput;
 use tokio::sync::mpsc;
 
 use crate::supervisor::{
@@ -558,7 +558,7 @@ mod tests {
         for line in env_out.output.lines() {
             if let Some((key, _)) = line.split_once('=') {
                 assert!(
-                    kat0_nex0_core::permissions::is_allowed_subprocess_env_key(key)
+                    kat0_nexus_core::permissions::is_allowed_subprocess_env_key(key)
                         || key == "PWD"
                         || key == "SHLVL"
                         || key == "_",

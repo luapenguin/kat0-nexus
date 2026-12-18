@@ -4,9 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use kat0_nex0_core::config::{AgentConfig, Nex0Config, PayloadLimits, RuntimeType};
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_runtimes::{jsonrpc::read_bounded_line, probe_configured_runtimes};
+use kat0_nexus_core::config::{AgentConfig, Nex0Config, PayloadLimits, RuntimeType};
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_runtimes::{jsonrpc::read_bounded_line, probe_configured_runtimes};
 use tokio::io::BufReader;
 
 #[tokio::test]
@@ -17,7 +17,7 @@ async fn missing_binary_reports_unavailable_cleanly() -> Result<(), Box<dyn std:
             AgentConfig {
                 enabled: true,
                 runtime_type: RuntimeType::Acp,
-                command: "kat0-nex0-nonexistent-binary-test".to_owned(),
+                command: "kat0-nexus-nonexistent-binary-test".to_owned(),
                 args: vec!["acp".to_owned()],
                 discover_models: true,
             },
@@ -87,10 +87,10 @@ async fn idle_timeout_resets_on_activity_and_recycles_hung_child_process()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::{Arc, Mutex as StdMutex};
 
-    use kat0_nex0_core::config::PermissionsConfig;
-    use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
-    use kat0_nex0_core::runtime::{PromptInput, TurnEvent};
-    use kat0_nex0_core::session::{SessionId, TurnId, TurnState};
+    use kat0_nexus_core::config::PermissionsConfig;
+    use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+    use kat0_nexus_core::runtime::{PromptInput, TurnEvent};
+    use kat0_nexus_core::session::{SessionId, TurnId, TurnState};
     use tempfile::TempDir;
 
     use super::support::{build_adapter, write_executable_script};

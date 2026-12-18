@@ -11,14 +11,14 @@ use agent_client_protocol::v1::schema::{
     PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, ToolKind,
 };
-use kat0_nex0_core::jsonrpc::{
+use kat0_nexus_core::jsonrpc::{
     ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, JsonRpcError,
 };
-use kat0_nex0_core::permissions::{
+use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, OperationKind, PermissionDecision, has_shell_metacharacters,
 };
-use kat0_nex0_core::runtime::{BoxFuture, MediatedCommandOutput, RuntimeHostMediator};
-use kat0_nex0_core::session::{RuntimeId, SessionId};
+use kat0_nexus_core::runtime::{BoxFuture, MediatedCommandOutput, RuntimeHostMediator};
+use kat0_nexus_core::session::{RuntimeId, SessionId};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -113,7 +113,7 @@ fn select_permission_outcome(
 ) -> RequestPermissionOutcome {
     if decision == PermissionDecision::Allow {
         // Always pick `AllowOnce` so the child runtime never caches a permanent
-        // `AllowAlways` bypass that skips future kat0-nex0 mediation.
+        // `AllowAlways` bypass that skips future kat0-nexus mediation.
         req.options
             .iter()
             .find(|o| matches!(o.kind, PermissionOptionKind::AllowOnce))
@@ -227,13 +227,13 @@ async fn handle_terminal_create_callback(
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
 
     let seq = ctx.next_term_seq.fetch_add(1, Ordering::Relaxed);
-    let term_id = format!("nex0-term-{seq}");
+    let term_id = format!("nexus-term-{seq}");
     let mut guard = ctx.terminals.lock().await;
     if guard.len() >= MAX_CACHED_TERMINALS
         && let Some(oldest_key) = guard
             .keys()
             .min_by_key(|k| {
-                k.strip_prefix("nex0-term-")
+                k.strip_prefix("nexus-term-")
                     .and_then(|n| n.parse::<u64>().ok())
                     .unwrap_or(u64::MAX)
             })
@@ -420,7 +420,7 @@ mod tests {
                 _: RuntimeId,
                 _: OperationKind,
                 _: PermissionDecision,
-            ) -> BoxFuture<'_, Result<PermissionDecision, kat0_nex0_core::error::CoreError>>
+            ) -> BoxFuture<'_, Result<PermissionDecision, kat0_nexus_core::error::CoreError>>
             {
                 Box::pin(async { Ok(PermissionDecision::Allow) })
             }
@@ -430,7 +430,7 @@ mod tests {
                 _: CanonicalWorkspaceRoot,
                 _: RuntimeId,
                 _: String,
-            ) -> BoxFuture<'_, Result<String, kat0_nex0_core::error::CoreError>> {
+            ) -> BoxFuture<'_, Result<String, kat0_nexus_core::error::CoreError>> {
                 Box::pin(async { Ok(String::new()) })
             }
             fn write_file(
@@ -440,7 +440,7 @@ mod tests {
                 _: RuntimeId,
                 _: String,
                 _: String,
-            ) -> BoxFuture<'_, Result<(), kat0_nex0_core::error::CoreError>> {
+            ) -> BoxFuture<'_, Result<(), kat0_nexus_core::error::CoreError>> {
                 Box::pin(async { Ok(()) })
             }
             fn run_command(
@@ -450,7 +450,7 @@ mod tests {
                 _: RuntimeId,
                 _: String,
                 _: Vec<String>,
-            ) -> BoxFuture<'_, Result<MediatedCommandOutput, kat0_nex0_core::error::CoreError>>
+            ) -> BoxFuture<'_, Result<MediatedCommandOutput, kat0_nexus_core::error::CoreError>>
             {
                 Box::pin(async {
                     Ok(MediatedCommandOutput {
@@ -465,7 +465,7 @@ mod tests {
                 _: SessionId,
                 _: RuntimeId,
                 _: Value,
-            ) -> BoxFuture<'_, Result<Value, kat0_nex0_core::error::CoreError>> {
+            ) -> BoxFuture<'_, Result<Value, kat0_nexus_core::error::CoreError>> {
                 Box::pin(async { Ok(json!({})) })
             }
         }

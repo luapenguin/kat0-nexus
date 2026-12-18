@@ -7,17 +7,17 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use kat0_nex0_core::capabilities::TraceParent;
-use kat0_nex0_core::jsonrpc::{ERR_INVALID_PARAMS, JsonRpcError, build_notification};
-use kat0_nex0_core::mcp::summarize_client_mcp_server_names;
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, WorkspaceRootSet};
-use kat0_nex0_core::redaction::SecretRedactor;
-use kat0_nex0_core::session::{
+use kat0_nexus_core::capabilities::TraceParent;
+use kat0_nexus_core::jsonrpc::{ERR_INVALID_PARAMS, JsonRpcError, build_notification};
+use kat0_nexus_core::mcp::summarize_client_mcp_server_names;
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, WorkspaceRootSet};
+use kat0_nexus_core::redaction::SecretRedactor;
+use kat0_nexus_core::session::{
     EventId, MAX_LIST_PAGE_SIZE, OpaqueListCursor, RuntimeSessionStatus, SessionId, SessionTitle,
     format_epoch_ms_iso8601,
 };
-use kat0_nex0_core::time::now_epoch_ms;
-use kat0_nex0_runtimes::UnifiedCatalog;
+use kat0_nexus_core::time::now_epoch_ms;
+use kat0_nexus_runtimes::UnifiedCatalog;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -544,7 +544,7 @@ pub(crate) async fn handle_session_fork(
 
     let seq = state.next_session_seq.fetch_add(1, Ordering::Relaxed);
     let nonce = random_session_nonce().map_err(|err| core_to_rpc(&err, &state.redactor))?;
-    let new_session_id = SessionId::new(format!("nex0-s{seq}-{}-{nonce}", now_epoch_ms()))
+    let new_session_id = SessionId::new(format!("nexus-s{seq}-{}-{nonce}", now_epoch_ms()))
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
     let copied_events = state
