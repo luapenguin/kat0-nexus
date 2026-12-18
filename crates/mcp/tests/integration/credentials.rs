@@ -5,10 +5,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use kat0_nex0_core::config::{McpAccessMode, McpServerConfig, McpServerRole, Nex0Config};
-use kat0_nex0_core::mcp::McpServerInjection;
-use kat0_nex0_core::redaction::SharedRedactor;
-use kat0_nex0_mcp::{
+use kat0_nexus_core::config::{McpAccessMode, McpServerConfig, McpServerRole, NexusConfig};
+use kat0_nexus_core::mcp::McpServerInjection;
+use kat0_nexus_core::redaction::SharedRedactor;
+use kat0_nexus_mcp::{
     BrokerCredentialResolver, DenyOnAskPrompter, LocalMcpManager, LocalMcpStartOptions,
     McpPermissionPrompter, NoopToolEventRecorder, ToolEventRecorder,
 };
@@ -26,7 +26,7 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
     let recorder: Arc<dyn ToolEventRecorder> = Arc::new(NoopToolEventRecorder);
 
     // 1. Default config has zero MCP servers -> zero injections (MCPHub not required).
-    let default_cfg = Nex0Config::default();
+    let default_cfg = NexusConfig::default();
     let redactor = SharedRedactor::default();
     let (none_mgr, none_report) = LocalMcpManager::start(LocalMcpStartOptions {
         config: &default_cfg,
@@ -45,7 +45,7 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
     none_mgr.shutdown().await;
 
     // 2. LocalIndividual mode with an unauthenticated individual STDIO MCP + loopback HTTP MCP.
-    let mut indiv_cfg = Nex0Config::default();
+    let mut indiv_cfg = NexusConfig::default();
     indiv_cfg.mcp.access_mode = McpAccessMode::LocalIndividual;
     indiv_cfg.mcp.auto_discover = false;
     indiv_cfg.mcp.servers.insert(
@@ -107,7 +107,7 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
     indiv_mgr.shutdown().await;
 
     // 3. Wiremock loopback simulating a local authenticated MCPHub broker:
-    // upstream token is sent ONLY by kat0-nex0's client, never placed into injections.
+    // upstream token is sent ONLY by kat0-nexus's client, never placed into injections.
     let mock_hub = MockServer::start().await;
     let hub_secret = "LOCAL_HUB_SECRET_TOKEN_XYZ";
     let dir = TempDir::new()?;
@@ -134,7 +134,7 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
         .mount(&mock_hub)
         .await;
 
-    let mut broker_cfg = Nex0Config::default();
+    let mut broker_cfg = NexusConfig::default();
     broker_cfg.mcp.access_mode = McpAccessMode::LocalBroker;
     broker_cfg.mcp.auto_discover = false;
     broker_cfg.mcp.servers.insert(
@@ -175,7 +175,7 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
             url,
             ephemeral_session_token,
         } => {
-            assert_eq!(name, "kat0-nex0");
+            assert_eq!(name, "kat0-nexus");
             assert!(url.starts_with("http://127.0.0.1:"));
             let session_tok = ephemeral_session_token
                 .as_ref()

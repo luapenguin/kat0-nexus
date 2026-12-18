@@ -21,11 +21,11 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::permissions::filter_allowlisted_env;
-use kat0_nex0_core::redaction::SecretRedactor;
-use kat0_nex0_core::session::TokenBudget;
-use kat0_nex0_core::traits::PromptCompressor;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::permissions::filter_allowlisted_env;
+use kat0_nexus_core::redaction::SecretRedactor;
+use kat0_nexus_core::session::TokenBudget;
+use kat0_nexus_core::traits::PromptCompressor;
 use serde::{Deserialize, Serialize};
 
 use crate::chunker::{Chunker512, VerbatimShield};
@@ -264,7 +264,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let compressor = ReferenceProcessCompressor::new(
             ReferenceProcessConfig {
-                executable: PathBuf::from("/nonexistent/kat0-nex0-llmlingua2-helper"),
+                executable: PathBuf::from("/nonexistent/kat0-nexus-llmlingua2-helper"),
                 args: Vec::new(),
                 timeout: Duration::from_millis(500),
                 target_ratio: 0.5,

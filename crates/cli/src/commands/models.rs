@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `kat0-nex0 models` subcommand handler.
+//! `kat0-nexus models` subcommand handler.
 
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Subcommand;
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_mcp::EnvCredentialProvider;
-use kat0_nex0_runtimes::{AgentRegistry, DiscoveryFailure, RuntimeCatalogEntry};
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_mcp::EnvCredentialProvider;
+use kat0_nexus_runtimes::{AgentRegistry, DiscoveryFailure, RuntimeCatalogEntry};
+use kat0_nexus_store::AsyncSqliteStore;
 
 use crate::paths::{AppPaths, build_redactor_and_tracer, load_config};
 

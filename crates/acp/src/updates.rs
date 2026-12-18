@@ -10,10 +10,10 @@ use agent_client_protocol::v1::schema::{
     ContentBlock, ContentChunk, SessionId as AcpSessionId, SessionNotification, SessionUpdate,
     TextContent,
 };
-use kat0_nex0_core::capabilities::NegotiatedClientCapabilities;
-use kat0_nex0_core::jsonrpc::build_notification;
-use kat0_nex0_core::redaction::SecretRedactor;
-use kat0_nex0_core::session::SessionId;
+use kat0_nexus_core::capabilities::NegotiatedClientCapabilities;
+use kat0_nexus_core::jsonrpc::build_notification;
+use kat0_nexus_core::redaction::SecretRedactor;
+use kat0_nexus_core::session::SessionId;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -163,7 +163,7 @@ pub(crate) fn build_ephemeral_notice(
         let notif = SessionNotification::new(
             AcpSessionId::new(session_id.as_str()),
             SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
-                TextContent::new(format!("[kat0-nex0] {safe_title}: {safe_desc}\n")),
+                TextContent::new(format!("[kat0-nexus] {safe_title}: {safe_desc}\n")),
             ))),
         );
         build_notification(

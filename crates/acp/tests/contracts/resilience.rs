@@ -8,22 +8,22 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use kat0_nex0_acp::AcpServer;
-use kat0_nex0_core::config::{
-    AgentConfig, McpAccessMode, McpServerConfig, McpServerRole, Nex0Config, PayloadLimits,
+use kat0_nexus_acp::AcpServer;
+use kat0_nexus_core::config::{
+    AgentConfig, McpAccessMode, McpServerConfig, McpServerRole, NexusConfig, PayloadLimits,
     RuntimeType,
 };
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::mcp::McpServerInjection;
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
-use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
-use kat0_nex0_core::runtime::{
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::mcp::McpServerInjection;
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
+use kat0_nexus_core::runtime::{
     BoxFuture, ModelDescriptor, NativeSessionHandle, PromptInput, RuntimeAdapter,
     RuntimeCapabilities, RuntimeCatalog, TurnEvent, TurnEventSink, TurnOutcome,
 };
-use kat0_nex0_core::session::{RuntimeId, SessionId, TurnState};
-use kat0_nex0_runtimes::AgentRegistry;
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_core::session::{RuntimeId, SessionId, TurnState};
+use kat0_nexus_runtimes::AgentRegistry;
+use kat0_nexus_store::AsyncSqliteStore;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::BufReader;
@@ -208,13 +208,13 @@ done
 async fn concurrent_acp_instances_share_sqlite_wal_and_isolated_ephemeral_brokers()
 -> Result<(), Box<dyn std::error::Error>> {
     let shared_dir = TempDir::new()?;
-    let db_path = shared_dir.path().join("kat0-nex0.db");
+    let db_path = shared_dir.path().join("kat0-nexus.db");
     let ws_a = TempDir::new()?;
     let ws_b = TempDir::new()?;
     let mock_mcp = write_mock_stdio_mcp_script(&shared_dir, "mock-mcp.sh", false)?;
 
     let make_cfg = || {
-        let mut cfg = Nex0Config::default();
+        let mut cfg = NexusConfig::default();
         cfg.mcp.enabled = true;
         cfg.mcp.access_mode = McpAccessMode::LocalBroker;
         cfg.mcp.broker.transport = "http".to_owned();
@@ -429,7 +429,7 @@ async fn mid_turn_runtime_crash_unlocks_session_preserves_checkpoint_and_allows_
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
     let server = AcpServer::new(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store.clone(),
         registry,
         redactor,
@@ -552,7 +552,7 @@ async fn mid_turn_runtime_crash_unlocks_session_preserves_checkpoint_and_allows_
 #[tokio::test]
 async fn mid_turn_mcp_upstream_crash_degrades_cleanly_without_secret_leak()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kat0_nex0_mcp::PROGRESSIVE_CALL_TOOL;
+    use kat0_nexus_mcp::PROGRESSIVE_CALL_TOOL;
     use rmcp::model::{CallToolRequestParams, ClientConfig, Implementation};
     use rmcp::service::ServiceExt;
     use rmcp::transport::streamable_http_client::{
@@ -696,11 +696,11 @@ async fn mid_turn_mcp_upstream_crash_degrades_cleanly_without_secret_leak()
     let crashing_mcp = write_mock_stdio_mcp_script(&dir, "crash-mcp.sh", true)?;
     let ws = TempDir::new()?;
 
-    let mut cfg = Nex0Config::default();
+    let mut cfg = NexusConfig::default();
     cfg.mcp.enabled = true;
     cfg.mcp.access_mode = McpAccessMode::LocalBroker;
     cfg.mcp.broker.transport = "http".to_owned();
-    cfg.permissions.mcp.unknown_tool = kat0_nex0_core::permissions::PermissionDecision::Allow;
+    cfg.permissions.mcp.unknown_tool = kat0_nexus_core::permissions::PermissionDecision::Allow;
     cfg.mcp.servers.insert(
         "crashing_local".to_owned(),
         McpServerConfig {
@@ -821,7 +821,7 @@ done
     std::fs::write(&script, body)?;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
 
-    let mut cfg = Nex0Config::default();
+    let mut cfg = NexusConfig::default();
     cfg.agents.clear();
     cfg.agents.insert(
         "codex".to_owned(),

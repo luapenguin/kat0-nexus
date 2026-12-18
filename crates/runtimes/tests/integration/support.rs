@@ -8,11 +8,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kat0_nex0_core::config::{AgentConfig, Nex0Config, RuntimeType};
-use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
-use kat0_nex0_core::runtime::RuntimeAdapter;
-use kat0_nex0_core::session::RuntimeId;
-use kat0_nex0_runtimes::AgentRegistry;
+use kat0_nexus_core::config::{AgentConfig, NexusConfig, RuntimeType};
+use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
+use kat0_nexus_core::runtime::RuntimeAdapter;
+use kat0_nexus_core::session::RuntimeId;
+use kat0_nexus_runtimes::AgentRegistry;
 
 /// Writes an executable shell script and guards against Linux `ETXTBSY` races
 /// when concurrent test threads fork while the file descriptor is closing.
@@ -42,7 +42,7 @@ pub(crate) fn build_adapter(
     args: Vec<String>,
     idle_timeout_secs: Option<u64>,
 ) -> Result<Arc<dyn RuntimeAdapter>, Box<dyn std::error::Error>> {
-    let mut cfg = Nex0Config::default();
+    let mut cfg = NexusConfig::default();
     if let Some(secs) = idle_timeout_secs {
         cfg.orchestrator.turn_idle_timeout_secs = secs;
         cfg.orchestrator.turn_max_timeout_secs = secs.saturating_mul(6).max(3);

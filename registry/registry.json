@@ -2,50 +2,50 @@
   "version": "1.0.0",
   "agents": [
     {
-      "id": "kat0-nex0",
-      "name": "kat0-nex0",
+      "id": "kat0-nexus",
+      "name": "kat0-nexus",
       "version": "0.1.0",
       "description": "Session-centric multi-agent ACP orchestrator in Rust sharing sessions, local MCPs, and context optimization across Codex, Antigravity, and compatible native runtimes.",
-      "repository": "https://github.com/luapenguin/kat0-nex0",
+      "repository": "https://github.com/luapenguin/kat0-nexus",
       "authors": [
-        "kat0-nex0 contributors"
+        "kat0-nexus contributors"
       ],
       "license": "AGPL-3.0-only",
-      "license_url": "https://github.com/luapenguin/kat0-nex0/blob/main/LICENSE",
-      "icon": "kat0-nex0/icon.svg",
+      "license_url": "https://github.com/luapenguin/kat0-nexus/blob/main/LICENSE",
+      "icon": "kat0-nexus/icon.svg",
       "distribution": {
         "binary": {
           "darwin-aarch64": {
-            "archive": "https://github.com/luapenguin/kat0-nex0/releases/download/v0.1.0/kat0-nex0-v0.1.0-aarch64-apple-darwin.tar.gz",
-            "cmd": "./kat0-nex0",
+            "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.1.0/kat0-nexus-v0.1.0-aarch64-apple-darwin.tar.gz",
+            "cmd": "./kat0-nexus",
             "args": [
               "acp"
             ]
           },
           "darwin-x86_64": {
-            "archive": "https://github.com/luapenguin/kat0-nex0/releases/download/v0.1.0/kat0-nex0-v0.1.0-x86_64-apple-darwin.tar.gz",
-            "cmd": "./kat0-nex0",
+            "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.1.0/kat0-nexus-v0.1.0-x86_64-apple-darwin.tar.gz",
+            "cmd": "./kat0-nexus",
             "args": [
               "acp"
             ]
           },
           "linux-aarch64": {
-            "archive": "https://github.com/luapenguin/kat0-nex0/releases/download/v0.1.0/kat0-nex0-v0.1.0-aarch64-unknown-linux-gnu.tar.gz",
-            "cmd": "./kat0-nex0",
+            "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.1.0/kat0-nexus-v0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+            "cmd": "./kat0-nexus",
             "args": [
               "acp"
             ]
           },
           "linux-x86_64": {
-            "archive": "https://github.com/luapenguin/kat0-nex0/releases/download/v0.1.0/kat0-nex0-v0.1.0-x86_64-unknown-linux-gnu.tar.gz",
-            "cmd": "./kat0-nex0",
+            "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.1.0/kat0-nexus-v0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+            "cmd": "./kat0-nexus",
             "args": [
               "acp"
             ]
           },
           "windows-x86_64": {
-            "archive": "https://github.com/luapenguin/kat0-nex0/releases/download/v0.1.0/kat0-nex0-v0.1.0-x86_64-pc-windows-msvc.zip",
-            "cmd": "./kat0-nex0.exe",
+            "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.1.0/kat0-nexus-v0.1.0-x86_64-pc-windows-msvc.zip",
+            "cmd": "./kat0-nexus.exe",
             "args": [
               "acp"
             ]

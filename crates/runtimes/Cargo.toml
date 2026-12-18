@@ -1,5 +1,5 @@
 [package]
-name = "kat0-nex0-runtimes"
+name = "kat0-nexus-runtimes"
 description = "Native Runtime Manager: safe subprocess probing, version discovery, and Unix process-group isolation."
 version.workspace = true
 edition.workspace = true
@@ -9,7 +9,7 @@ license.workspace = true
 [dependencies]
 agent-client-protocol.workspace = true
 cap-std.workspace = true
-kat0-nex0-core.workspace = true
+kat0-nexus-core.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -11,8 +11,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, LinkedGitWorktree};
-use kat0_nex0_core::session::{SessionId, TurnId, WorkspaceSnapshot};
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, LinkedGitWorktree};
+use kat0_nexus_core::session::{SessionId, TurnId, WorkspaceSnapshot};
 
 use crate::supervisor::{ChildEnvPolicy, DEFAULT_SHUTDOWN_GRACE, ManagedProcess, ProcessSpawnSpec};
 
@@ -193,7 +193,7 @@ async fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
 mod tests {
     use std::process::Command;
 
-    use kat0_nex0_core::session::{SessionId, TurnId};
+    use kat0_nexus_core::session::{SessionId, TurnId};
     use tempfile::TempDir;
 
     use super::*;

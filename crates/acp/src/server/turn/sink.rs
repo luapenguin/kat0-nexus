@@ -11,16 +11,16 @@ use agent_client_protocol::v1::schema::{
     ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
     ToolKind,
 };
-use kat0_nex0_core::capabilities::NegotiatedClientCapabilities;
-use kat0_nex0_core::config::PayloadLimits;
-use kat0_nex0_core::jsonrpc::build_notification;
-use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
-use kat0_nex0_core::redaction::SecretRedactor;
-use kat0_nex0_core::runtime::{
+use kat0_nexus_core::capabilities::NegotiatedClientCapabilities;
+use kat0_nexus_core::config::PayloadLimits;
+use kat0_nexus_core::jsonrpc::build_notification;
+use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nexus_core::redaction::SecretRedactor;
+use kat0_nexus_core::runtime::{
     PlanStep, PlanStepPriority, ToolCallEventKind, ToolCallEventStatus, ToolDiff, ToolLocation,
     TurnEvent, TurnEventSink,
 };
-use kat0_nex0_core::session::{SessionId, TaskStatus};
+use kat0_nexus_core::session::{SessionId, TaskStatus};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -468,7 +468,7 @@ fn sanitize_tool_diff(
         .saturating_add(safe_new.len());
     if total_bytes > limits.max_tool_output_bytes {
         let summary = format!(
-            "[kat0-nex0] inline diff for '{resolved}' ({total_bytes} bytes) exceeded max_tool_output_bytes ({}); omitted inline diff payload.",
+            "[kat0-nexus] inline diff for '{resolved}' ({total_bytes} bytes) exceeded max_tool_output_bytes ({}); omitted inline diff payload.",
             limits.max_tool_output_bytes
         );
         return Some(ToolCallContent::from(ContentBlock::Text(TextContent::new(

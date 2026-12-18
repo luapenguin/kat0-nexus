@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Deterministic, transactional SQLite schema migrations for `kat0-nex0`.
+//! Deterministic, transactional SQLite schema migrations for `kat0-nexus`.
 
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::time::now_epoch_ms;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::time::now_epoch_ms;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 /// Latest SQLite schema version supported by this build.

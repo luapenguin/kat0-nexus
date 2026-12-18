@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Domain-organized ACP v1/v2 contract and resilience test suite for `kat0-nex0-acp`.
+//! Domain-organized ACP v1/v2 contract and resilience test suite for `kat0-nexus-acp`.
 
 mod support;
 

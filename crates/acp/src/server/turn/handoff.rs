@@ -6,16 +6,16 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use kat0_nex0_context::{HandoffBuilder, HandoffInput, NoopCompressor, count_tokens};
-use kat0_nex0_core::config::{Nex0Config, ToolDiscoveryMode};
-use kat0_nex0_core::jsonrpc::{ERR_INTERNAL, JsonRpcError};
-use kat0_nex0_core::session::{
+use kat0_nexus_context::{HandoffBuilder, HandoffInput, NoopCompressor, count_tokens};
+use kat0_nexus_core::config::{NexusConfig, ToolDiscoveryMode};
+use kat0_nexus_core::jsonrpc::{ERR_INTERNAL, JsonRpcError};
+use kat0_nexus_core::session::{
     ContentHash, Criticality, EventId, EventKind, HandoffPackage, PayloadBlob, RuntimeId,
     SessionEvent, SessionId, TokenBudget, ToolOutputRef, TurnId, WorkspaceSnapshot,
 };
-use kat0_nex0_core::time::now_epoch_ms;
-use kat0_nex0_core::traits::NewSessionEvent;
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_core::time::now_epoch_ms;
+use kat0_nexus_core::traits::NewSessionEvent;
+use kat0_nexus_store::AsyncSqliteStore;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -46,7 +46,7 @@ pub(super) struct HandoffBuildRequest<'a> {
     pub(super) exclude_event_id: Option<EventId>,
 }
 
-pub(super) fn selected_compressor_label(config: &Nex0Config) -> &'static str {
+pub(super) fn selected_compressor_label(config: &NexusConfig) -> &'static str {
     let comp = &config.context.compression;
     if !comp.enabled || comp.backend.eq_ignore_ascii_case("noop") {
         "noop"
@@ -283,7 +283,7 @@ fn compute_mcp_progressive_savings(state: &ServerState) -> usize {
 struct CompactionOutcomeParams<'a> {
     state: &'a ServerState,
     out_tx: &'a mpsc::Sender<Value>,
-    caps: kat0_nex0_core::capabilities::NegotiatedClientCapabilities,
+    caps: kat0_nexus_core::capabilities::NegotiatedClientCapabilities,
     session_id: &'a SessionId,
     runtime_id: &'a RuntimeId,
     compaction_id: &'a str,

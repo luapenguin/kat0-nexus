@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `kat0-nex0 context` subcommand handler (`bench`, `bench-retrieval`).
+//! `kat0-nexus context` subcommand handler (`bench`, `bench-retrieval`).
 
 use std::process::ExitCode;
 
 use clap::Subcommand;
-use kat0_nex0_context::{run_context_benchmark, run_retrieval_benchmark};
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_store::with_in_memory_store;
+use kat0_nexus_context::{run_context_benchmark, run_retrieval_benchmark};
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_store::with_in_memory_store;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ContextAction {

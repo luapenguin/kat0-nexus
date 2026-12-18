@@ -14,14 +14,14 @@ use agent_client_protocol::v1::schema::{
     EmbeddedResourceResource, InitializeRequest, NewSessionRequest, ResourceLink, SessionUpdate,
     TextResourceContents, ToolCallContent, ToolCallLocation,
 };
-use kat0_nex0_acp::AcpServer;
-use kat0_nex0_core::config::{AgentConfig, Nex0Config, PayloadLimits, RuntimeType};
-use kat0_nex0_core::jsonrpc::ERR_INVALID_PARAMS;
-use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
-use kat0_nex0_core::runtime::{ReasoningOption, RuntimeAdapter};
-use kat0_nex0_core::session::{RuntimeId, SessionId};
-use kat0_nex0_runtimes::AgentRegistry;
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_acp::AcpServer;
+use kat0_nexus_core::config::{AgentConfig, NexusConfig, PayloadLimits, RuntimeType};
+use kat0_nexus_core::jsonrpc::ERR_INVALID_PARAMS;
+use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
+use kat0_nexus_core::runtime::{ReasoningOption, RuntimeAdapter};
+use kat0_nexus_core::session::{RuntimeId, SessionId};
+use kat0_nexus_runtimes::AgentRegistry;
+use kat0_nexus_store::AsyncSqliteStore;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -83,7 +83,7 @@ async fn full_acp_lifecycle_unified_catalog_switch_replay_and_eof_shutdown()
     let mut redactor = SecretRedactor::new();
     redactor.register(secrecy::SecretString::from("tok_secret_never_leak"));
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
-    let server = AcpServer::new(Nex0Config::default(), store, registry, redactor, tracer);
+    let server = AcpServer::new(NexusConfig::default(), store, registry, redactor, tracer);
 
     let (mut client_to_srv, srv_from_client) = tokio::io::duplex(64 * 1024);
     let (srv_to_client, client_from_srv) = tokio::io::duplex(64 * 1024);
@@ -108,7 +108,7 @@ async fn full_acp_lifecycle_unified_catalog_switch_replay_and_eof_shutdown()
     .await?;
     let init_resp = read_json(&mut client_reader).await?;
     assert_eq!(init_resp["id"], 1);
-    assert_eq!(init_resp["result"]["agentInfo"]["name"], "kat0-nex0");
+    assert_eq!(init_resp["result"]["agentInfo"]["name"], "kat0-nexus");
     assert_eq!(
         init_resp["result"]["agentCapabilities"]["loadSession"],
         true
@@ -146,9 +146,9 @@ async fn full_acp_lifecycle_unified_catalog_switch_replay_and_eof_shutdown()
     assert_eq!(config_options[0]["currentValue"], "codex:gpt-5.3-codex");
     assert_eq!(config_options[1]["id"], "reasoning");
     assert_eq!(config_options[1]["currentValue"], "low");
-    assert_eq!(config_options[2]["id"], "nex0_compression");
+    assert_eq!(config_options[2]["id"], "nexus_compression");
     assert_eq!(config_options[2]["type"], "select");
-    assert_eq!(config_options[3]["id"], "nex0_fresh_handoff");
+    assert_eq!(config_options[3]["id"], "nexus_fresh_handoff");
     assert_eq!(config_options[3]["type"], "select");
 
     // 3. session/prompt on Codex (with secret redaction)
@@ -172,7 +172,7 @@ async fn full_acp_lifecycle_unified_catalog_switch_replay_and_eof_shutdown()
         u["params"]["update"]["sessionUpdate"] == "agent_thought_chunk"
             && u["params"]["update"]["content"]["text"]
                 .as_str()
-                .is_some_and(|t| t.contains("[kat0-nex0] active: codex · gpt-5.3-codex"))
+                .is_some_and(|t| t.contains("[kat0-nexus] active: codex · gpt-5.3-codex"))
     }));
     let text1 = updates1
         .iter()
@@ -257,7 +257,7 @@ async fn full_acp_lifecycle_unified_catalog_switch_replay_and_eof_shutdown()
                 .as_str()
                 .is_some_and(|t| {
                     t.contains(
-                        "[kat0-nex0] handoff: codex/gpt-5.3-codex → antigravity/gemini-3-pro",
+                        "[kat0-nexus] handoff: codex/gpt-5.3-codex → antigravity/gemini-3-pro",
                     )
                 })
     }));
@@ -326,7 +326,7 @@ async fn session_cancel_propagates_concurrently_to_active_turn()
     );
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
-    let server = AcpServer::new(Nex0Config::default(), store, registry, redactor, tracer);
+    let server = AcpServer::new(NexusConfig::default(), store, registry, redactor, tracer);
 
     let (mut client_to_srv, srv_from_client) = tokio::io::duplex(64 * 1024);
     let (srv_to_client, client_from_srv) = tokio::io::duplex(64 * 1024);
@@ -398,14 +398,14 @@ async fn session_cancel_propagates_concurrently_to_active_turn()
 #[tokio::test]
 async fn oversized_frame_is_rejected_without_breaking_connection()
 -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = Nex0Config {
+    let cfg = NexusConfig {
         limits: PayloadLimits {
             max_message_bytes: 512,
             max_tool_output_bytes: 1024,
             max_trace_line_bytes: 512,
             ..PayloadLimits::default()
         },
-        ..Nex0Config::default()
+        ..NexusConfig::default()
     };
     let store = AsyncSqliteStore::open_in_memory().await?;
     let registry = AgentRegistry::with_adapters(vec![], 300, Some(Arc::new(store.clone())));
@@ -447,7 +447,7 @@ async fn oversized_frame_is_rejected_without_breaking_connection()
     .await?;
     let ok_resp = read_json(&mut client_reader).await?;
     assert_eq!(ok_resp["id"], 2);
-    assert_eq!(ok_resp["result"]["agentInfo"]["name"], "kat0-nex0");
+    assert_eq!(ok_resp["result"]["agentInfo"]["name"], "kat0-nexus");
 
     drop(client_to_srv);
     server_task.await??;
@@ -458,7 +458,7 @@ async fn oversized_frame_is_rejected_without_breaking_connection()
 async fn session_load_restores_native_sessions_after_server_restart()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = TempDir::new()?;
-    let db_path = dir.path().join("kat0-nex0.db");
+    let db_path = dir.path().join("kat0-nexus.db");
     let workspace_dir = TempDir::new()?;
     let cwd_str = workspace_dir.path().to_str().ok_or("utf8")?.to_owned();
 
@@ -480,7 +480,7 @@ async fn session_load_restores_native_sessions_after_server_restart()
         );
         let redactor = SecretRedactor::new();
         let tracer = WireTracer::new(false, 4096, redactor.clone())?;
-        let server = AcpServer::new(Nex0Config::default(), store, registry, redactor, tracer);
+        let server = AcpServer::new(NexusConfig::default(), store, registry, redactor, tracer);
 
         let (mut client_to_srv, srv_from_client) = tokio::io::duplex(64 * 1024);
         let (srv_to_client, client_from_srv) = tokio::io::duplex(64 * 1024);
@@ -545,7 +545,13 @@ async fn session_load_restores_native_sessions_after_server_restart()
     );
     let redactor2 = SecretRedactor::new();
     let tracer2 = WireTracer::new(false, 4096, redactor2.clone())?;
-    let server2 = AcpServer::new(Nex0Config::default(), store2, registry2, redactor2, tracer2);
+    let server2 = AcpServer::new(
+        NexusConfig::default(),
+        store2,
+        registry2,
+        redactor2,
+        tracer2,
+    );
 
     let (mut client_to_srv, srv_from_client) = tokio::io::duplex(64 * 1024);
     let (srv_to_client, client_from_srv) = tokio::io::duplex(64 * 1024);
@@ -606,7 +612,7 @@ async fn acp_sequence_s2_send_now_cancel_followed_immediately_by_prompt() -> Tes
 
         let store = AsyncSqliteStore::open_in_memory().await?;
         let server = build_test_server(
-            Nex0Config::default(),
+            NexusConfig::default(),
             store.clone(),
             vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
             SecretRedactor::new(),
@@ -696,7 +702,7 @@ async fn acp_sequence_s2_send_now_cancel_followed_immediately_by_prompt() -> Tes
         codex.set_block_until_released(true);
         let turn_started = codex.turn_started_notify();
 
-        let mut cfg = Nex0Config::default();
+        let mut cfg = NexusConfig::default();
         cfg.session.max_queued_prompts = 1;
         let store = AsyncSqliteStore::open_in_memory().await?;
         let server = build_test_server(
@@ -792,7 +798,7 @@ async fn acp_sequence_s3_open_and_close_50_sessions_releases_memory() -> TestRes
     let (codex, _agy) = build_multi_runtime_adapters()?;
     let store = AsyncSqliteStore::open_in_memory().await?;
     let server = build_test_server(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store.clone(),
         vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
         SecretRedactor::new(),
@@ -848,7 +854,7 @@ async fn acp_sequence_s3_open_and_close_50_sessions_releases_memory() -> TestRes
         );
     }
 
-    // Open a single probe session and check `/nex0-status` -> active_in_memory=1.
+    // Open a single probe session and check `/nexus-status` -> active_in_memory=1.
     let probe_resp = client.session_new(workspace.path(), json!([])).await?;
     let probe_sid = probe_resp["result"]["sessionId"]
         .as_str()
@@ -859,7 +865,7 @@ async fn acp_sequence_s3_open_and_close_50_sessions_releases_memory() -> TestRes
             "session/prompt",
             json!({
                 "sessionId": probe_sid,
-                "prompt": [{"type": "text", "text": "/nex0-status"}]
+                "prompt": [{"type": "text", "text": "/nexus-status"}]
             }),
         )
         .await?;
@@ -951,7 +957,7 @@ done
         std::fs::set_permissions(&script_path, perms)?;
     }
 
-    let mut cfg = Nex0Config::default();
+    let mut cfg = NexusConfig::default();
     cfg.agents.clear();
     cfg.orchestrator.default_agent = "antigravity".to_owned();
     cfg.agents.insert(
@@ -1138,12 +1144,12 @@ fn acp_5_7_schema_surface_empirical_probe() -> TestResult<()> {
 }
 
 /// Stage 1 Item 1: `initialize` negotiates `NegotiatedClientCapabilities`,
-/// advertises `agentCapabilities._meta.nex0.workspaceRevoke = 1`, does NOT
+/// advertises `agentCapabilities._meta.nexus.workspaceRevoke = 1`, does NOT
 /// advertise `mcpCapabilities.http`, and adapts notice emission between
 /// `FullV1` and `MinimalV1` clients.
 
 #[tokio::test]
-async fn stage1_initialize_negotiates_capabilities_and_advertises_nex0_meta() -> TestResult<()> {
+async fn stage1_initialize_negotiates_capabilities_and_advertises_nexus_meta() -> TestResult<()> {
     let forwarded = json!([
         {
             "name": "client-stdio-demo",
@@ -1158,7 +1164,7 @@ async fn stage1_initialize_negotiates_capabilities_and_advertises_nex0_meta() ->
         let (codex, _agy) = build_multi_runtime_adapters()?;
         let store = AsyncSqliteStore::open_in_memory().await?;
         let server = build_test_server(
-            Nex0Config::default(),
+            NexusConfig::default(),
             store.clone(),
             vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
             SecretRedactor::new(),
@@ -1169,7 +1175,7 @@ async fn stage1_initialize_negotiates_capabilities_and_advertises_nex0_meta() ->
         let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
         let init = client.initialize().await?;
         assert_eq!(
-            init["result"]["agentCapabilities"]["_meta"]["nex0"]["workspaceRevoke"],
+            init["result"]["agentCapabilities"]["_meta"]["nexus"]["workspaceRevoke"],
             1
         );
         assert_ne!(
@@ -1219,7 +1225,7 @@ async fn stage1_initialize_negotiates_capabilities_and_advertises_nex0_meta() ->
         let (codex, _agy) = build_multi_runtime_adapters()?;
         let store = AsyncSqliteStore::open_in_memory().await?;
         let server = build_test_server(
-            Nex0Config::default(),
+            NexusConfig::default(),
             store,
             vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
             SecretRedactor::new(),
@@ -1254,7 +1260,7 @@ async fn stage1_initialize_negotiates_capabilities_and_advertises_nex0_meta() ->
     Ok(())
 }
 
-/// Stage 1 Item 2: `_nex0/workspace/revoke` (and deprecated alias), `_meta.traceparent`
+/// Stage 1 Item 2: `_nexus/workspace/revoke` (and deprecated alias), `_meta.traceparent`
 /// extraction without forwarding `_meta.baggage`, and `current_mode_update` emission
 /// alongside `config_option_update`.
 
@@ -1308,7 +1314,7 @@ done
         std::fs::set_permissions(&script_path, perms)?;
     }
 
-    let mut cfg = Nex0Config::default();
+    let mut cfg = NexusConfig::default();
     cfg.agents.clear();
     cfg.orchestrator.default_agent = "antigravity".to_owned();
     cfg.agents.insert(
@@ -1378,7 +1384,7 @@ async fn stage3_local_slash_commands_execute_in_zero_llm_tokens_without_mutating
     redactor.register(SecretString::from(SLASH_SECRET.to_owned()));
 
     let server = build_test_server(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store.clone(),
         vec![
             Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,
@@ -1398,7 +1404,7 @@ async fn stage3_local_slash_commands_execute_in_zero_llm_tokens_without_mutating
         .ok_or("missing sessionId")?
         .to_owned();
 
-    // 1. Verify post-response `available_commands_update` announces all 5 `/nex0-*` commands.
+    // 1. Verify post-response `available_commands_update` announces all 5 `/nexus-*` commands.
     let cmds_frame = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
     assert_eq!(
         cmds_frame["params"]["update"]["sessionUpdate"],
@@ -1411,11 +1417,11 @@ async fn stage3_local_slash_commands_execute_in_zero_llm_tokens_without_mutating
         .filter_map(|c| c.get("name").and_then(Value::as_str))
         .collect();
     for expected in [
-        "nex0-status",
-        "nex0-recall",
-        "nex0-handoff",
-        "nex0-mcp",
-        "nex0-trust",
+        "nexus-status",
+        "nexus-recall",
+        "nexus-handoff",
+        "nexus-mcp",
+        "nexus-trust",
     ] {
         assert!(
             cmd_names.contains(&expected),
@@ -1444,15 +1450,15 @@ async fn stage3_local_slash_commands_execute_in_zero_llm_tokens_without_mutating
     let events_before = store.list_events_after(sid.clone(), None).await?;
     let checkpoints_before = store.list_checkpoints(sid.clone()).await?;
 
-    // 3. Execute all local `/nex0-*` commands -> 0 LLM turns, redacted, store untouched.
+    // 3. Execute all local `/nexus-*` commands -> 0 LLM turns, redacted, store untouched.
     for (cmd_text, expected_marker) in [
-        ("/nex0-status", "[kat0-nex0 status]"),
-        ("/nex0-recall sql_fts5_anchor", "[kat0-nex0 recall]"),
-        ("/nex0-handoff", "[kat0-nex0 handoff]"),
-        ("/nex0-handoff fresh", "fresh_handoff=true"),
-        ("/nex0-mcp", "[kat0-nex0 mcp]"),
-        ("/nex0-trust", "[kat0-nex0 trust]"),
-        ("/nex0-unknown", "Unknown local command"),
+        ("/nexus-status", "[kat0-nexus status]"),
+        ("/nexus-recall sql_fts5_anchor", "[kat0-nexus recall]"),
+        ("/nexus-handoff", "[kat0-nexus handoff]"),
+        ("/nexus-handoff fresh", "fresh_handoff=true"),
+        ("/nexus-mcp", "[kat0-nexus mcp]"),
+        ("/nexus-trust", "[kat0-nexus trust]"),
+        ("/nexus-unknown", "Unknown local command"),
     ] {
         let pid = client
             .send_request_raw(
@@ -1483,20 +1489,20 @@ async fn stage3_local_slash_commands_execute_in_zero_llm_tokens_without_mutating
     assert_eq!(
         codex.recorded_prompts().len(),
         1,
-        "local /nex0-* commands must execute in 0 LLM tokens"
+        "local /nexus-* commands must execute in 0 LLM tokens"
     );
     assert_eq!(
         store.list_events_after(sid.clone(), None).await?.len(),
         events_before.len(),
-        "local /nex0-* commands must never write to session_events"
+        "local /nexus-* commands must never write to session_events"
     );
     assert_eq!(
         store.list_checkpoints(sid).await?,
         checkpoints_before,
-        "local /nex0-* commands must never advance checkpoints"
+        "local /nexus-* commands must never advance checkpoints"
     );
 
-    // 4. Non-`/nex0-*` slash commands still pass through to the runtime untouched.
+    // 4. Non-`/nexus-*` slash commands still pass through to the runtime untouched.
     let p_native = client
         .send_request_raw(
             "session/prompt",
@@ -1547,7 +1553,7 @@ async fn stage3_session_list_isolation_pagination_titles_and_resume_without_repl
     // 1. First client session: verify sessionCapabilities, auto-title, set_title, and session/list.
     {
         let server = build_test_server(
-            Nex0Config::default(),
+            NexusConfig::default(),
             store.clone(),
             vec![
                 Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,
@@ -1722,7 +1728,7 @@ async fn stage3_session_list_isolation_pagination_titles_and_resume_without_repl
     // 2. Fresh client reconnects over the same SQLite store and invokes `session/resume`.
     {
         let server = build_test_server(
-            Nex0Config::default(),
+            NexusConfig::default(),
             store.clone(),
             vec![
                 Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,
@@ -1799,7 +1805,7 @@ async fn stage5_session_fork_isolates_parent_child_reconstructs_cross_runtime_an
     let (codex, agy) = build_multi_runtime_adapters()?;
     let store = AsyncSqliteStore::open_in_memory().await?;
     let server = build_test_server(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store.clone(),
         vec![
             Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,
@@ -1961,7 +1967,7 @@ async fn stage5_unstable_v2_feature_negotiates_v2_emits_cursor_update_and_forks_
         let (codex, _agy) = build_multi_runtime_adapters()?;
         let store = AsyncSqliteStore::open_in_memory().await?;
         let server = build_test_server(
-            Nex0Config::default(),
+            NexusConfig::default(),
             store,
             vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
             SecretRedactor::new(),
@@ -1978,7 +1984,7 @@ async fn stage5_unstable_v2_feature_negotiates_v2_emits_cursor_update_and_forks_
     let (codex, _agy) = build_multi_runtime_adapters()?;
     let store = AsyncSqliteStore::open_in_memory().await?;
     let server = build_test_server(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store.clone(),
         vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
         SecretRedactor::new(),

@@ -14,18 +14,18 @@ mod launch;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kat0_nex0_core::config::{AgentConfig, PayloadLimits};
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::mcp::McpServerInjection;
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
-use kat0_nex0_core::redaction::WireTracer;
-use kat0_nex0_core::runtime::{
+use kat0_nexus_core::config::{AgentConfig, PayloadLimits};
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::mcp::McpServerInjection;
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+use kat0_nexus_core::redaction::WireTracer;
+use kat0_nexus_core::runtime::{
     BoxFuture, ConfirmedSessionConfig, NativeSessionHandle, PromptInput, RuntimeAdapter,
     RuntimeCapabilities, RuntimeCatalog, SessionConfigRequest, TurnEvent, TurnEventSink,
     TurnOutcome,
 };
-use kat0_nex0_core::session::{RuntimeId, SessionId, TurnState};
-use kat0_nex0_core::time::now_epoch_ms;
+use kat0_nexus_core::session::{RuntimeId, SessionId, TurnState};
+use kat0_nexus_core::time::now_epoch_ms;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -134,7 +134,7 @@ impl CodexAppServerAdapter {
 
         let init_params = json!({
             "clientInfo": {
-                "name": "kat0-nex0",
+                "name": "kat0-nexus",
                 "version": env!("CARGO_PKG_VERSION"),
             },
             "capabilities": {
@@ -149,7 +149,7 @@ impl CodexAppServerAdapter {
             if msg.contains("-32602") || msg.contains("invalid params") {
                 let legacy_init = json!({
                     "clientInfo": {
-                        "name": "kat0-nex0",
+                        "name": "kat0-nexus",
                         "version": env!("CARGO_PKG_VERSION"),
                     }
                 });

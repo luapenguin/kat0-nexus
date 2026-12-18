@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! High-level lifecycle manager for `kat0-nex0`'s strictly local MCP layer.
+//! High-level lifecycle manager for `kat0-nexus`'s strictly local MCP layer.
 //!
 //! Coordinates zero, one, or many local MCP servers (individual local STDIO /
 //! loopback HTTP servers and/or a local centralized broker/hub such as MCPHub)
@@ -10,14 +10,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use kat0_nex0_core::config::{McpAccessMode, McpServerConfig, Nex0Config, ToolDiscoveryMode};
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::mcp::{McpServerInjection, validate_local_http_url};
-use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
-use kat0_nex0_core::redaction::SharedRedactor;
-use kat0_nex0_core::session::SessionId;
-use kat0_nex0_core::time::now_epoch_ms;
-use kat0_nex0_core::traits::McpBrokerStore;
+use kat0_nexus_core::config::{McpAccessMode, McpServerConfig, NexusConfig, ToolDiscoveryMode};
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::mcp::{McpServerInjection, validate_local_http_url};
+use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nexus_core::redaction::SharedRedactor;
+use kat0_nexus_core::session::SessionId;
+use kat0_nexus_core::time::now_epoch_ms;
+use kat0_nexus_core::traits::McpBrokerStore;
 use tokio::sync::Mutex;
 
 use crate::broker::{
@@ -30,8 +30,8 @@ use crate::client::{
 use crate::credentials::BrokerCredentialResolver;
 use crate::{BrokerBindTarget, DuplicateMcpWarning, detect_duplicate_mcp_configs};
 
-/// Logical server name used when `kat0-nex0` exposes its aggregated local broker.
-const LOCAL_BROKER_SERVER_NAME: &str = "kat0-nex0";
+/// Logical server name used when `kat0-nexus` exposes its aggregated local broker.
+const LOCAL_BROKER_SERVER_NAME: &str = "kat0-nexus";
 
 /// Startup summary returned by [`LocalMcpManager::start`].
 #[derive(Debug, Clone, Default)]
@@ -54,7 +54,7 @@ struct ManagedBroker {
 /// Startup parameters for [`LocalMcpManager::start`].
 pub struct LocalMcpStartOptions<'a> {
     /// Validated orchestrator configuration.
-    pub config: &'a Nex0Config,
+    pub config: &'a NexusConfig,
     /// Optional grant/recall persistence store.
     pub store: Option<Arc<dyn McpBrokerStore>>,
     /// Live shared secret redactor populated with resolved upstream credentials.
@@ -65,9 +65,9 @@ pub struct LocalMcpStartOptions<'a> {
     pub prompter: Arc<dyn McpPermissionPrompter>,
     /// Event recorder sink for authorized MCP tool calls and results.
     pub recorder: Arc<dyn ToolEventRecorder>,
-    /// Optional path to the `kat0-nex0` executable (used by the STDIO bridge transport).
+    /// Optional path to the `kat0-nexus` executable (used by the STDIO bridge transport).
     pub self_binary: Option<PathBuf>,
-    /// Optional path to `kat0-nex0.toml` forwarded to the STDIO bridge.
+    /// Optional path to `kat0-nexus.toml` forwarded to the STDIO bridge.
     pub config_path: Option<PathBuf>,
     /// Optional path to the SQLite database forwarded to the STDIO bridge.
     pub db_path: Option<PathBuf>,
@@ -112,7 +112,7 @@ impl LocalMcpManager {
     ///   (MCP / MCPHub is completely optional).
     /// - In [`McpAccessMode::LocalBroker`], aggregates all enabled local MCP
     ///   servers (individual local STDIO/HTTP and/or local hub/broker) behind
-    ///   `kat0-nex0`'s hardened local loopback HTTP broker (or isolated STDIO
+    ///   `kat0-nexus`'s hardened local loopback HTTP broker (or isolated STDIO
     ///   bridge when `broker.transport == "stdio"`).
     /// - In [`McpAccessMode::LocalIndividual`], exposes each enabled local MCP
     ///   server individually (strictly local STDIO or loopback HTTP), wrapping
@@ -207,7 +207,7 @@ impl LocalMcpManager {
                         .or_else(|| std::env::current_exe().ok())
                         .ok_or_else(|| {
                             CoreError::Runtime(
-                                "cannot resolve kat0-nex0 binary path for STDIO MCP bridge"
+                                "cannot resolve kat0-nexus binary path for STDIO MCP bridge"
                                     .to_owned(),
                             )
                         })?;
@@ -275,7 +275,7 @@ impl LocalMcpManager {
                     if server_cfg.has_credential_source() {
                         // Never forward upstream credentials into child runtimes:
                         // wrap credentialed local servers behind a dedicated
-                        // per-server loopback proxy owned by kat0-nex0.
+                        // per-server loopback proxy owned by kat0-nexus.
                         let client = build_local_upstream_client(
                             name,
                             server_cfg,

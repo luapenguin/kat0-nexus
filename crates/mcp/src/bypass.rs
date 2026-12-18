@@ -10,11 +10,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use directories::BaseDirs;
-use kat0_nex0_core::config::McpServerConfig;
+use kat0_nexus_core::config::McpServerConfig;
 use serde_json::Value as JsonValue;
 
 /// Diagnostic warning describing a global MCP entry that overlaps with a local
-/// MCP server managed by `kat0-nex0`.
+/// MCP server managed by `kat0-nexus`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DuplicateMcpWarning {
     /// Human-readable source label (`codex`, `antigravity`, or `zed`).
@@ -23,14 +23,14 @@ pub struct DuplicateMcpWarning {
     pub config_path: PathBuf,
     /// Configured entry name found in the external file.
     pub entry_name: String,
-    /// Matching server name from `kat0-nex0.toml` (or `"mcphub"` if detected heuristically).
+    /// Matching server name from `kat0-nexus.toml` (or `"mcphub"` if detected heuristically).
     pub managed_server: String,
     /// Concise remediation advice without mutating user files.
     pub detail: String,
 }
 
 /// Inspects standard user global config paths (read-only) for MCP entries that
-/// duplicate servers managed by `kat0-nex0.toml`.
+/// duplicate servers managed by `kat0-nexus.toml`.
 #[must_use]
 pub fn detect_duplicate_mcp_configs(
     managed_servers: &BTreeMap<String, McpServerConfig>,
@@ -103,7 +103,7 @@ fn scan_codex_toml(
                 config_path: path.to_path_buf(),
                 entry_name: entry_name.clone(),
                 managed_server: matched,
-                detail: "duplicate global MCP registration may bypass kat0-nex0 local policy; consider isolating or removing the duplicate entry manually".to_owned(),
+                detail: "duplicate global MCP registration may bypass kat0-nexus local policy; consider isolating or removing the duplicate entry manually".to_owned(),
             });
         }
     }
@@ -143,7 +143,7 @@ fn scan_json_mcp_map(
                 config_path: path.to_path_buf(),
                 entry_name: entry_name.clone(),
                 managed_server: matched,
-                detail: "duplicate global MCP registration may bypass kat0-nex0 local policy; kat0-nex0 will not edit global files automatically".to_owned(),
+                detail: "duplicate global MCP registration may bypass kat0-nexus local policy; kat0-nexus will not edit global files automatically".to_owned(),
             });
         }
     }
@@ -181,7 +181,7 @@ fn find_matching_managed(
 
 #[cfg(test)]
 mod tests {
-    use kat0_nex0_core::config::McpServerRole;
+    use kat0_nexus_core::config::McpServerRole;
     use tempfile::TempDir;
 
     use super::*;

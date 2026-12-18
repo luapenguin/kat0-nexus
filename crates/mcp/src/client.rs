@@ -11,13 +11,13 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::mcp::{
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::mcp::{
     McpToolDescriptor, sanitize_mcp_metadata_text, validate_local_http_url, validate_mcp_identifier,
 };
-use kat0_nex0_core::permissions::filter_allowlisted_env;
-use kat0_nex0_core::redaction::SharedRedactor;
-use kat0_nex0_core::runtime::BoxFuture;
+use kat0_nexus_core::permissions::filter_allowlisted_env;
+use kat0_nexus_core::redaction::SharedRedactor;
+use kat0_nexus_core::runtime::BoxFuture;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientConfig, ContentBlock, Implementation, Tool,
 };
@@ -52,7 +52,7 @@ pub struct McpToolInvocationResult {
 /// Dependency-inversion boundary for local upstream MCP servers (loopback
 /// Streamable HTTP, local STDIO subprocesses, and deterministic test upstreams).
 pub trait McpUpstreamClient: Send + Sync {
-    /// Configured logical server name from `kat0-nex0.toml`.
+    /// Configured logical server name from `kat0-nexus.toml`.
     fn server_name(&self) -> &str;
 
     /// Discovers tools exposed by this local upstream server.
@@ -661,7 +661,7 @@ impl ToolRegistry {
 fn build_client_info() -> ClientConfig {
     ClientConfig::new(
         Default::default(),
-        Implementation::new("kat0-nex0-mcp", env!("CARGO_PKG_VERSION")),
+        Implementation::new("kat0-nexus-mcp", env!("CARGO_PKG_VERSION")),
     )
 }
 

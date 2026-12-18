@@ -2,14 +2,14 @@
 
 //! FTS5 search, payload blob isolation, tasks/snapshots, and session fork tests.
 
-use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
-use kat0_nex0_core::runtime::NativeSessionHandle;
-use kat0_nex0_core::session::{
+use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nexus_core::runtime::NativeSessionHandle;
+use kat0_nexus_core::session::{
     Checkpoint, Criticality, EventId, EventKind, PayloadBlob, RuntimeId, RuntimeSessionStatus,
     SessionId, SessionTitle, TaskItem, TaskStatus, TurnId, WorkspaceSnapshot,
 };
-use kat0_nex0_core::traits::NewSessionEvent;
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_core::traits::NewSessionEvent;
+use kat0_nexus_store::AsyncSqliteStore;
 
 #[tokio::test]
 async fn tasks_workspace_snapshots_blobs_and_sanitized_fts5_roundtrip()
@@ -17,7 +17,7 @@ async fn tasks_workspace_snapshots_blobs_and_sanitized_fts5_roundtrip()
     let store = AsyncSqliteStore::open_in_memory().await?;
     let session_id = SessionId::new("sess-stage2")?;
     let codex = RuntimeId::new("codex")?;
-    let root = CanonicalWorkspaceRoot::new("/workspace/kat0-nex0")?;
+    let root = CanonicalWorkspaceRoot::new("/workspace/kat0-nexus")?;
     store
         .ensure_session(session_id.clone(), Some(root.clone()), 1000)
         .await?;
@@ -68,7 +68,7 @@ async fn tasks_workspace_snapshots_blobs_and_sanitized_fts5_roundtrip()
             model_id: None,
             kind: EventKind::UserPrompt,
             criticality: Criticality::Critical,
-            content: "Fix kat0-nex0::session/load (fts5)* query".to_owned(),
+            content: "Fix kat0-nexus::session/load (fts5)* query".to_owned(),
             created_at_ms: 1400,
         })
         .await?;
@@ -77,7 +77,7 @@ async fn tasks_workspace_snapshots_blobs_and_sanitized_fts5_roundtrip()
     let hits = store
         .search_events(
             session_id.clone(),
-            "kat0-nex0::session/load (fts5)* \"unclosed",
+            "kat0-nexus::session/load (fts5)* \"unclosed",
             5,
             None,
         )

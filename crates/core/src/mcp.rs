@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Pure domain types for `kat0-nex0`'s local MCP Manager (Layer 0/1, zero I/O).
+//! Pure domain types for `kat0-nexus`'s local MCP Manager (Layer 0/1, zero I/O).
 //!
 //! Enforces strict local-only MCP invariants: whether configured as individual
 //! local MCP servers (STDIO or loopback HTTP) or as a centralized local MCP
@@ -67,7 +67,7 @@ pub fn validate_local_http_url(raw: &str) -> Result<Url, CoreError> {
 /// Discovered metadata for a single tool exposed by a local MCP upstream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpToolDescriptor {
-    /// Configured logical server name in `kat0-nex0.toml` (e.g. `"rust-code"` or `"mcphub"`).
+    /// Configured logical server name in `kat0-nexus.toml` (e.g. `"rust-code"` or `"mcphub"`).
     pub server_name: String,
     /// Exposed tool name registered in `ToolRegistry` (unique across configured servers).
     pub name: String,
@@ -105,19 +105,19 @@ pub struct McpToolGrant {
 /// credentials).
 #[derive(Clone)]
 pub enum McpServerInjection {
-    /// Strictly loopback Streamable HTTP endpoint (either `kat0-nex0`'s local
+    /// Strictly loopback Streamable HTTP endpoint (either `kat0-nexus`'s local
     /// broker or an individual local loopback server).
     LoopbackHttp {
         /// Logical MCP server name exposed to the runtime.
         name: String,
         /// Validated loopback URL (`http://127.0.0.1:<port>/mcp`).
         url: String,
-        /// Optional ephemeral per-session bearer token (for `kat0-nex0`'s local
+        /// Optional ephemeral per-session bearer token (for `kat0-nexus`'s local
         /// broker authentication, never an upstream secret).
         ephemeral_session_token: Option<SecretString>,
     },
     /// Local STDIO subprocess endpoint (either an individual local MCP binary
-    /// or `kat0-nex0`'s isolated STDIO broker bridge).
+    /// or `kat0-nexus`'s isolated STDIO broker bridge).
     Stdio {
         /// Logical MCP server name exposed to the runtime.
         name: String,
@@ -413,9 +413,9 @@ mod tests {
 
     #[test]
     fn injection_debug_never_exposes_ephemeral_session_token() {
-        let secret_val = "nex0-ephemeral-session-secret-xyz";
+        let secret_val = "nexus-ephemeral-session-secret-xyz";
         let inj = McpServerInjection::LoopbackHttp {
-            name: "kat0-nex0".to_owned(),
+            name: "kat0-nexus".to_owned(),
             url: "http://127.0.0.1:41234/mcp".to_owned(),
             ephemeral_session_token: Some(SecretString::from(secret_val.to_owned())),
         };

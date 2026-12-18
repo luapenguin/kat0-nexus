@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Centralized Workspace Permission Manager (`proxy-approver`) for `kat0-nex0-acp`.
+//! Centralized Workspace Permission Manager (`proxy-approver`) for `kat0-nexus-acp`.
 //!
 //! Enforces explicit per-workspace trust (`Session` / `Persistent` / `Denied`)
 //! with zero parent or sibling inheritance, lazy first-operation trust via ACP
@@ -19,25 +19,25 @@ use agent_client_protocol::v1::schema::{
     RequestPermissionRequest, RequestPermissionResponse, SessionId as AcpSessionId, ToolCallId,
     ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
-use kat0_nex0_core::capabilities::NegotiatedClientCapabilities;
-use kat0_nex0_core::config::{FsBackend, PayloadLimits, PermissionsConfig, WorkspaceConfig};
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::permissions::{
+use kat0_nexus_core::capabilities::NegotiatedClientCapabilities;
+use kat0_nexus_core::config::{FsBackend, PayloadLimits, PermissionsConfig, WorkspaceConfig};
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationCategory, OperationKind,
     PermissionAuditRecord, PermissionDecision, TrustScope, WorkspacePolicyEvaluator,
     WorkspaceRootSet, targets_git_metadata,
 };
-use kat0_nex0_core::redaction::SharedRedactor;
-use kat0_nex0_core::runtime::{BoxFuture, MediatedCommandOutput, RuntimeHostMediator};
-use kat0_nex0_core::session::{RuntimeId, SessionId};
-use kat0_nex0_core::time::now_epoch_ms;
-use kat0_nex0_core::traits::ClientFsDelegate;
-use kat0_nex0_core::unicode::{
+use kat0_nexus_core::redaction::SharedRedactor;
+use kat0_nexus_core::runtime::{BoxFuture, MediatedCommandOutput, RuntimeHostMediator};
+use kat0_nexus_core::session::{RuntimeId, SessionId};
+use kat0_nexus_core::time::now_epoch_ms;
+use kat0_nexus_core::traits::ClientFsDelegate;
+use kat0_nexus_core::unicode::{
     UnicodeAuditReport, audit_segments_for_confusables, audit_text_for_confusables,
     escape_for_prompt_title,
 };
-use kat0_nex0_runtimes::{DEFAULT_COMMAND_TIMEOUT, WorkspaceSandbox};
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_runtimes::{DEFAULT_COMMAND_TIMEOUT, WorkspaceSandbox};
+use kat0_nexus_store::AsyncSqliteStore;
 use serde_json::Value;
 use tokio::sync::{RwLock, mpsc};
 
@@ -893,7 +893,7 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
 
             let seq = self.prompt_seq.fetch_add(1, Ordering::Relaxed);
             let call_id = format!("sandbox-cmd-{seq}");
-            let terminal_id = format!("nex0-term-{seq}");
+            let terminal_id = format!("nexus-term-{seq}");
             let caps = *self.client_capabilities.read().await;
             let redactor = self.redactor.snapshot();
 

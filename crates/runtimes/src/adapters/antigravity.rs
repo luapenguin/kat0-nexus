@@ -23,18 +23,18 @@ use agent_client_protocol::v1::schema::{
     CancelNotification, ClientCapabilities, FileSystemCapabilities, Implementation,
     InitializeRequest, McpServer, NewSessionRequest,
 };
-use kat0_nex0_core::config::{AgentConfig, PayloadLimits};
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::mcp::McpServerInjection;
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
-use kat0_nex0_core::redaction::WireTracer;
-use kat0_nex0_core::runtime::{
+use kat0_nexus_core::config::{AgentConfig, PayloadLimits};
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::mcp::McpServerInjection;
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+use kat0_nexus_core::redaction::WireTracer;
+use kat0_nexus_core::runtime::{
     BoxFuture, ConfirmedSessionConfig, MediatedCommandOutput, NativeSessionHandle, PromptInput,
     RuntimeAdapter, RuntimeCapabilities, RuntimeCatalog, SessionConfigRequest, TurnEventSink,
     TurnOutcome,
 };
-use kat0_nex0_core::session::{RuntimeId, SessionId};
-use kat0_nex0_core::time::now_epoch_ms;
+use kat0_nexus_core::session::{RuntimeId, SessionId};
+use kat0_nexus_core::time::now_epoch_ms;
 use serde_json::json;
 use tokio::sync::Mutex;
 
@@ -148,7 +148,7 @@ impl AntigravityAcpAdapter {
                 .write_text_file(true))
             .terminal(true);
         let init_req = InitializeRequest::new(ProtocolVersion::V1)
-            .client_info(Implementation::new("kat0-nex0", env!("CARGO_PKG_VERSION")))
+            .client_info(Implementation::new("kat0-nexus", env!("CARGO_PKG_VERSION")))
             .client_capabilities(client_caps);
         let init_params = serde_json::to_value(&init_req).map_err(|err| {
             CoreError::Runtime(format!("failed to serialize ACP initialize request: {err}"))

@@ -6,24 +6,24 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use kat0_nex0_core::config::{
+use kat0_nexus_core::config::{
     McpPermissions, McpServerConfig, McpServerRole, PayloadLimits, ToolDiscoveryMode,
 };
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::mcp::{McpToolDescriptor, McpToolGrant};
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision};
-use kat0_nex0_core::redaction::{SecretRedactor, SharedRedactor};
-use kat0_nex0_core::runtime::BoxFuture;
-use kat0_nex0_core::session::{Criticality, EventKind, PayloadBlob, RuntimeId, SessionId, TurnId};
-use kat0_nex0_core::traits::NewSessionEvent;
-use kat0_nex0_mcp::{
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::mcp::{McpToolDescriptor, McpToolGrant};
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision};
+use kat0_nexus_core::redaction::{SecretRedactor, SharedRedactor};
+use kat0_nexus_core::runtime::BoxFuture;
+use kat0_nexus_core::session::{Criticality, EventKind, PayloadBlob, RuntimeId, SessionId, TurnId};
+use kat0_nexus_core::traits::NewSessionEvent;
+use kat0_nexus_mcp::{
     BrokerBindTarget, BrokerCredentialResolver, DenyOnAskPrompter, LocalHttpBroker,
     McpApprovalOutcome, McpApprovalRequest, McpBrokerService, McpBrokerServiceConfig,
     McpPermissionPrompter, McpPolicyEvaluator, McpToolInvocationResult, McpUpstreamClient,
     NoopToolEventRecorder, PROGRESSIVE_CALL_TOOL, PROGRESSIVE_DESCRIBE_TOOL,
     PROGRESSIVE_SEARCH_TOOL, ToolEventRecorder, ToolRegistry, build_local_upstream_client,
 };
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_store::AsyncSqliteStore;
 use rmcp::model::{CallToolRequestParams, ClientConfig, Implementation};
 use rmcp::service::ServiceExt;
 use rmcp::transport::streamable_http_client::{

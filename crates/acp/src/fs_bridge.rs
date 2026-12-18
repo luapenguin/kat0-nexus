@@ -6,7 +6,7 @@
 //!
 //! Security invariants:
 //! 1. Invoked strictly *after* [`crate::permissions::WorkspacePermissionManager`]
-//!    authorizes the operation (`kat0-nex0 ∩ runtime ∩ OS ∩ MCP`).
+//!    authorizes the operation (`kat0-nexus ∩ runtime ∩ OS ∩ MCP`).
 //! 2. Unconditionally blocks writes targeting `.git` metadata.
 //! 3. Canonicalizes target paths and verifies strict containment inside
 //!    `CanonicalWorkspaceRoot` (rejecting `..` traversal and symlink escapes).
@@ -20,14 +20,14 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use kat0_nex0_core::capabilities::NegotiatedClientCapabilities;
-use kat0_nex0_core::config::PayloadLimits;
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, targets_git_metadata};
-use kat0_nex0_core::redaction::SharedRedactor;
-use kat0_nex0_core::runtime::BoxFuture;
-use kat0_nex0_core::session::SessionId;
-use kat0_nex0_core::traits::ClientFsDelegate;
+use kat0_nexus_core::capabilities::NegotiatedClientCapabilities;
+use kat0_nexus_core::config::PayloadLimits;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, targets_git_metadata};
+use kat0_nexus_core::redaction::SharedRedactor;
+use kat0_nexus_core::runtime::BoxFuture;
+use kat0_nexus_core::session::SessionId;
+use kat0_nexus_core::traits::ClientFsDelegate;
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 

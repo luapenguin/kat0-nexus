@@ -9,20 +9,20 @@ use agent_client_protocol::v1::schema::{
     ContentBlock, ContentChunk, SessionId as AcpSessionId, SessionNotification, SessionUpdate,
     TextContent,
 };
-use kat0_nex0_core::capabilities::TraceParent;
-use kat0_nex0_core::config::Nex0Config;
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::jsonrpc::{ERR_INTERNAL, JsonRpcError, build_notification};
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
-use kat0_nex0_core::redaction::SecretRedactor;
-use kat0_nex0_core::runtime::{
+use kat0_nexus_core::capabilities::TraceParent;
+use kat0_nexus_core::config::NexusConfig;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::jsonrpc::{ERR_INTERNAL, JsonRpcError, build_notification};
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+use kat0_nexus_core::redaction::SecretRedactor;
+use kat0_nexus_core::runtime::{
     ModelDescriptor, NativeSessionHandle, PromptImage, PromptInput, PromptResource, RuntimeAdapter,
     RuntimeHostMediator, SessionConfigRequest, TurnOutcome,
 };
-use kat0_nex0_core::session::{
+use kat0_nexus_core::session::{
     EventId, HandoffPackage, RuntimeId, RuntimeSessionStatus, SessionId, TurnId, WorkspaceSnapshot,
 };
-use kat0_nex0_core::time::now_epoch_ms;
+use kat0_nexus_core::time::now_epoch_ms;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -379,13 +379,13 @@ fn format_active_model_banner(
             "incremental"
         };
         return format!(
-            "[kat0-nex0] handoff: {}/{} → {runtime_id}/{model_id} ({handoff_mode}{reasoning_suffix}{mode_suffix}, {status})\n",
+            "[kat0-nexus] handoff: {}/{} → {runtime_id}/{model_id} ({handoff_mode}{reasoning_suffix}{mode_suffix}, {status})\n",
             prev.runtime_id, prev.model_id
         );
     }
 
     format!(
-        "[kat0-nex0] active: {runtime_id} · {model_id} ({status}{reasoning_suffix}{mode_suffix})\n"
+        "[kat0-nexus] active: {runtime_id} · {model_id} ({status}{reasoning_suffix}{mode_suffix})\n"
     )
 }
 
@@ -463,7 +463,7 @@ pub(super) async fn run_turn_with_single_reconstruction(
 
 async fn reconstruct_and_retry_turn(
     req: TurnExecutionRequest<'_>,
-    negotiated_caps: kat0_nex0_core::capabilities::NegotiatedClientCapabilities,
+    negotiated_caps: kat0_nexus_core::capabilities::NegotiatedClientCapabilities,
     host_mediator: Option<Arc<dyn RuntimeHostMediator>>,
     reason: String,
     active_handoff: &mut Option<(HandoffPackage, String)>,
@@ -579,10 +579,10 @@ async fn reconstruct_and_retry_turn(
 }
 
 async fn emit_runtime_turn_error_notice(
-    caps: kat0_nex0_core::capabilities::NegotiatedClientCapabilities,
+    caps: kat0_nexus_core::capabilities::NegotiatedClientCapabilities,
     out_tx: &mpsc::Sender<Value>,
     session_id: &SessionId,
-    config: &Nex0Config,
+    config: &NexusConfig,
     err: &CoreError,
     turn_redactor: &SecretRedactor,
 ) {
@@ -616,7 +616,7 @@ async fn emit_runtime_turn_error_notice(
     }
 }
 
-fn runtime_login_command(config: &Nex0Config, runtime: &str) -> String {
+fn runtime_login_command(config: &NexusConfig, runtime: &str) -> String {
     config
         .agents
         .get(runtime)

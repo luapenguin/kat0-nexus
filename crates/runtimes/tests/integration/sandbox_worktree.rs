@@ -2,9 +2,9 @@
 
 //! Workspace snapshot and Git drift integration tests.
 
-use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
-use kat0_nex0_core::session::{SessionId, TurnId};
-use kat0_nex0_runtimes::capture_workspace_snapshot;
+use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nexus_core::session::{SessionId, TurnId};
+use kat0_nexus_runtimes::capture_workspace_snapshot;
 use tempfile::TempDir;
 
 #[tokio::test]

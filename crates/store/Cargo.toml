@@ -1,13 +1,13 @@
 [package]
-name = "kat0-nex0-store"
-description = "Local SQLite WAL + FTS5 persistence for kat0-nex0 sessions, checkpoints, and isolated workspace policies."
+name = "kat0-nexus-store"
+description = "Local SQLite WAL + FTS5 persistence for kat0-nexus sessions, checkpoints, and isolated workspace policies."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-kat0-nex0-core.workspace = true
+kat0-nexus-core.workspace = true
 rusqlite.workspace = true
 tokio.workspace = true
 

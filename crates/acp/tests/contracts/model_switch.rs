@@ -6,20 +6,20 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use kat0_nex0_acp::AcpServer;
-use kat0_nex0_core::config::Nex0Config;
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::jsonrpc::ERR_INVALID_PARAMS;
-use kat0_nex0_core::mcp::McpServerInjection;
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
-use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
-use kat0_nex0_core::runtime::{
+use kat0_nexus_acp::AcpServer;
+use kat0_nexus_core::config::NexusConfig;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::jsonrpc::ERR_INVALID_PARAMS;
+use kat0_nexus_core::mcp::McpServerInjection;
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
+use kat0_nexus_core::runtime::{
     BoxFuture, ModelDescriptor, NativeSessionHandle, PromptInput, ReasoningOption, RuntimeAdapter,
     RuntimeCapabilities, RuntimeCatalog, TurnEvent, TurnEventSink, TurnOutcome,
 };
-use kat0_nex0_core::session::{EventKind, RuntimeId, SessionId, TurnState};
-use kat0_nex0_runtimes::AgentRegistry;
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_core::session::{EventKind, RuntimeId, SessionId, TurnState};
+use kat0_nexus_runtimes::AgentRegistry;
+use kat0_nexus_store::AsyncSqliteStore;
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::io::BufReader;
@@ -35,7 +35,7 @@ use crate::support::wire::{read_until_response_id, send_json};
 #[tokio::test]
 async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_model_id_and_fails_closed()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kat0_nex0_core::runtime::{ConfirmedSessionConfig, SessionConfigRequest};
+    use kat0_nexus_core::runtime::{ConfirmedSessionConfig, SessionConfigRequest};
 
     struct StatefulModelSwitchAdapter {
         runtime_id: RuntimeId,
@@ -211,7 +211,7 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
 
     let dir = TempDir::new()?;
     let store = AsyncSqliteStore::open(&dir.path().join("stage4-switch.db")).await?;
-    let mut cfg = Nex0Config::default();
+    let mut cfg = NexusConfig::default();
     cfg.orchestrator.default_agent = "antigravity".to_owned();
     assert!(cfg.session.announce_active_model);
 
@@ -276,7 +276,7 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
                 .as_str()
                 .is_some_and(|t| {
                     t.contains(
-                        "[kat0-nex0] active: antigravity · claude-opus-5-5 (confirmed by runtime",
+                        "[kat0-nexus] active: antigravity · claude-opus-5-5 (confirmed by runtime",
                     )
                 })
     }));
@@ -331,7 +331,7 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
                 .as_str()
                 .is_some_and(|t| {
                     t.contains(
-                        "[kat0-nex0] active: antigravity · gemini-4-neon (confirmed by runtime",
+                        "[kat0-nexus] active: antigravity · gemini-4-neon (confirmed by runtime",
                     )
                 })
     }));
@@ -402,7 +402,7 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
     assert!(
         events
             .iter()
-            .all(|e| !e.content.contains("[kat0-nex0] active:")),
+            .all(|e| !e.content.contains("[kat0-nexus] active:")),
         "active-model banner must never pollute session_events"
     );
     let assistant_models: Vec<Option<String>> = events
@@ -439,7 +439,7 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
 #[tokio::test]
 async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kat0_nex0_core::runtime::{ConfirmedSessionConfig, SessionConfigRequest};
+    use kat0_nexus_core::runtime::{ConfirmedSessionConfig, SessionConfigRequest};
 
     struct EphemeralNativeAdapter {
         runtime_id: RuntimeId,
@@ -618,7 +618,7 @@ async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
 
     let dir = TempDir::new()?;
     let store = AsyncSqliteStore::open(&dir.path().join("stale-native-recovery.db")).await?;
-    let mut cfg = Nex0Config::default();
+    let mut cfg = NexusConfig::default();
     cfg.orchestrator.default_agent = "antigravity".to_owned();
 
     let agy = Arc::new(EphemeralNativeAdapter {
@@ -709,7 +709,7 @@ async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
     assert!(
         rt_after_evict.iter().any(|(h, st)| {
             h.native_session_id == "agy-ephemeral-1"
-                && *st == kat0_nex0_core::session::RuntimeSessionStatus::Lost
+                && *st == kat0_nexus_core::session::RuntimeSessionStatus::Lost
         }),
         "expected evicted native session #1 to be marked lost in SQLite"
     );
@@ -779,7 +779,7 @@ async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
     let rt_sessions = store.list_runtime_sessions(sid).await?;
     assert!(rt_sessions.iter().any(|(h, st)| {
         h.native_session_id == "agy-ephemeral-3"
-            && *st == kat0_nex0_core::session::RuntimeSessionStatus::Active
+            && *st == kat0_nexus_core::session::RuntimeSessionStatus::Active
     }));
 
     drop(client_to_srv);
@@ -792,8 +792,8 @@ async fn native_mode_selector_syncs_switches_across_runtimes_supports_set_mode_a
 -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::atomic::AtomicBool;
 
-    use kat0_nex0_core::permissions::{OperationKind, PermissionDecision};
-    use kat0_nex0_core::runtime::{ConfirmedSessionConfig, ModeOption, SessionConfigRequest};
+    use kat0_nexus_core::permissions::{OperationKind, PermissionDecision};
+    use kat0_nexus_core::runtime::{ConfirmedSessionConfig, ModeOption, SessionConfigRequest};
 
     struct ModeAwareAdapter {
         runtime_id: RuntimeId,
@@ -911,7 +911,7 @@ async fn native_mode_selector_syncs_switches_across_runtimes_supports_set_mode_a
             let mode_label = input.mode_id.clone().unwrap_or_else(|| "none".to_owned());
             Box::pin(async move {
                 if let Some((sid, ws, Some(mediator))) = decisions {
-                    // Even under permissive native `auto` mode, kat0-nex0's permission
+                    // Even under permissive native `auto` mode, kat0-nexus's permission
                     // intersection MUST still deny `sudo` / personal credentials.
                     let sudo_decision = mediator
                         .authorize_operation(
@@ -967,7 +967,7 @@ async fn native_mode_selector_syncs_switches_across_runtimes_supports_set_mode_a
 
     let dir = TempDir::new()?;
     let store = AsyncSqliteStore::open(&dir.path().join("mode-selector.db")).await?;
-    let mut cfg = Nex0Config::default();
+    let mut cfg = NexusConfig::default();
     cfg.orchestrator.default_agent = "antigravity".to_owned();
 
     let agy = Arc::new(ModeAwareAdapter {
@@ -1251,7 +1251,7 @@ async fn acp_sequence_s1_default_config_options_burst_after_session_new() -> Tes
     let (codex, agy) = build_multi_runtime_adapters()?;
     let store = AsyncSqliteStore::open_in_memory().await?;
     let server = build_test_server(
-        Nex0Config::default(),
+        NexusConfig::default(),
         store,
         vec![
             Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,

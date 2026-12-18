@@ -1,5 +1,5 @@
 [package]
-name = "kat0-nex0"
+name = "kat0-nexus"
 description = "Session-centric multi-agent orchestrator CLI and ACP server for Zed and compatible clients."
 version.workspace = true
 edition.workspace = true
@@ -7,22 +7,22 @@ rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "kat0-nex0"
+name = "kat0-nexus"
 path = "src/main.rs"
 
 [features]
 default = []
-acp-unstable-v2 = ["kat0-nex0-acp/acp-unstable-v2"]
+acp-unstable-v2 = ["kat0-nexus-acp/acp-unstable-v2"]
 
 [dependencies]
 clap.workspace = true
 directories.workspace = true
-kat0-nex0-acp.workspace = true
-kat0-nex0-context.workspace = true
-kat0-nex0-core.workspace = true
-kat0-nex0-mcp.workspace = true
-kat0-nex0-runtimes.workspace = true
-kat0-nex0-store.workspace = true
+kat0-nexus-acp.workspace = true
+kat0-nexus-context.workspace = true
+kat0-nexus-core.workspace = true
+kat0-nexus-mcp.workspace = true
+kat0-nexus-runtimes.workspace = true
+kat0-nexus-store.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true

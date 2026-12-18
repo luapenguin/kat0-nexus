@@ -7,13 +7,13 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kat0_nex0_core::config::PayloadLimits;
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::jsonrpc::{
+use kat0_nexus_core::config::PayloadLimits;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::jsonrpc::{
     ERR_METHOD_NOT_FOUND, InboundFrame, JsonRpcError, build_notification, build_request,
     build_response_err, build_response_ok, parse_frame,
 };
-use kat0_nex0_core::redaction::{WireDirection, WireTracer};
+use kat0_nexus_core::redaction::{WireDirection, WireTracer};
 use serde_json::{Value, json};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
@@ -372,7 +372,7 @@ impl ChildJsonRpcClient {
             String,
             Value,
         )
-            -> kat0_nex0_core::runtime::BoxFuture<'static, Result<Value, JsonRpcError>>,
+            -> kat0_nexus_core::runtime::BoxFuture<'static, Result<Value, JsonRpcError>>,
     {
         let request_id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
@@ -516,7 +516,7 @@ impl ChildJsonRpcClient {
             String,
             Value,
         )
-            -> kat0_nex0_core::runtime::BoxFuture<'static, Result<Value, JsonRpcError>>,
+            -> kat0_nexus_core::runtime::BoxFuture<'static, Result<Value, JsonRpcError>>,
     {
         let hard_deadline = tokio::time::Instant::now() + timeouts.max_total;
 

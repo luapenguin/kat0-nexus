@@ -2,8 +2,8 @@
 
 //! Model and collaboration-mode catalog parsing for `codex app-server`.
 
-use kat0_nex0_core::runtime::{ModeOption, ModelDescriptor, ReasoningOption};
-use kat0_nex0_core::session::RuntimeId;
+use kat0_nexus_core::runtime::{ModeOption, ModelDescriptor, ReasoningOption};
+use kat0_nexus_core::session::RuntimeId;
 use serde_json::Value;
 
 use crate::adapters::common::{extract_context_window, extract_string_field};

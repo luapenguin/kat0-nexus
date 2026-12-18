@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use kat0_nex0_core::permissions::filter_allowlisted_env;
+use kat0_nexus_core::permissions::filter_allowlisted_env;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;

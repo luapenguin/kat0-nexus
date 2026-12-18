@@ -2,13 +2,13 @@
 
 //! Schema migration integration tests (`v1..=v8`, future rejection, backfill, pagination).
 
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, TrustScope};
-use kat0_nex0_core::session::{
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, TrustScope};
+use kat0_nexus_core::session::{
     ContentHash, Criticality, EventKind, RuntimeId, SessionId, SessionTitle, TokenMetricRecord,
     TokenSavingsBreakdown, TurnId,
 };
-use kat0_nex0_core::traits::NewSessionEvent;
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nexus_core::traits::NewSessionEvent;
+use kat0_nexus_store::AsyncSqliteStore;
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
 

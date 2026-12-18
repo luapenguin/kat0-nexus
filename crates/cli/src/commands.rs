@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Subcommand handlers for the `kat0-nex0` CLI.
+//! Subcommand handlers for the `kat0-nexus` CLI.
 
 pub(crate) mod acp;
 pub(crate) mod agents;

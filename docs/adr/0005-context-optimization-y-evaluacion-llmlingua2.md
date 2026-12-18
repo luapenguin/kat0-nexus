@@ -6,7 +6,7 @@
 
 ## Contexto
 
-`kat0-nex0` transfiere contexto entre runtimes heterogéneos (`codex app-server`, `agy acp`, futuros runtimes ACP) dentro de una única sesión lógica en Zed. El riesgo 5 del plan de trabajo consiste en validar si la optimización de contexto —y en particular la compresión local basada en `LLMLingua-2` (`microsoft/llmlingua-2-bert-base-multilingual-cased-meetingbank`)— produce ahorro real medible frente a un *baseline* sin optimización, sin degradar instrucciones críticas, código, diffs Git ni errores del compilador, y sin comprometer la portabilidad de un binario Rust nativo autocontenido ni las restricciones de seguridad (`#![forbid(unsafe_code)]`, `deny.toml` con `all-features = true`, cero APIs generativas remotas).
+`kat0-nexus` transfiere contexto entre runtimes heterogéneos (`codex app-server`, `agy acp`, futuros runtimes ACP) dentro de una única sesión lógica en Zed. El riesgo 5 del plan de trabajo consiste en validar si la optimización de contexto —y en particular la compresión local basada en `LLMLingua-2` (`microsoft/llmlingua-2-bert-base-multilingual-cased-meetingbank`)— produce ahorro real medible frente a un *baseline* sin optimización, sin degradar instrucciones críticas, código, diffs Git ni errores del compilador, y sin comprometer la portabilidad de un binario Rust nativo autocontenido ni las restricciones de seguridad (`#![forbid(unsafe_code)]`, `deny.toml` con `all-features = true`, cero APIs generativas remotas).
 
 ## Decisión
 
@@ -15,9 +15,9 @@
      - Métricas estimadas del handoff (`estimated_original_bytes`, `estimated_final_bytes`, `estimated_original_tokens`, `estimated_final_tokens`, `compression_ms`, `peak_rss_kb`, `used_fallback`, `compressor_backend`).
      - Atribución disjunta de ahorro (`checkpoint_saved_tokens`, `dedup_saved_tokens`, `fts5_and_ref_saved_tokens`, `mcp_progressive_saved_tokens`, `compression_saved_tokens`) acotada estrictamente a `baseline_full_history_tokens` para impedir doble conteo.
      - Uso real reportado por cada runtime (`real_input_tokens`, `real_output_tokens`) separado de las estimaciones locales y nunca confundido con cuotas de suscripción.
-   - Ejecutar `HandoffBuilder::build` y la compresión dentro de `tokio::task::spawn_blocking` en `kat0-nex0-acp` para no bloquear el reactor Tokio.
+   - Ejecutar `HandoffBuilder::build` y la compresión dentro de `tokio::task::spawn_blocking` en `kat0-nexus-acp` para no bloquear el reactor Tokio.
 
-2. **Pipeline local LLMLingua-2 de 512 tokens con blindaje verbatim y fallback automático (`kat0-nex0-context`):**
+2. **Pipeline local LLMLingua-2 de 512 tokens con blindaje verbatim y fallback automático (`kat0-nexus-context`):**
    - Implementar `VerbatimShield` (protege bloques de código con *fences*, diffs unificados, errores `error[E...]`, código inline y comandos CLI exactos mediante sentinels verificados en la restauración; cualquier pérdida dispara fallback automático a `uncompressed`).
    - Implementar `Chunker512` (`MAX_MODEL_WINDOW_TOKENS = 512`, `MAX_CONTENT_TOKENS = 510` reservando `[CLS]`/`[SEP]`).
    - Implementar el *trait* `TokenClassifier` con `Llmlingua2Compressor<C>` y `LexicalTokenClassifier` (clasificador local multilingüe ES/EN + anclas técnicas, cero red, cero `unsafe`, cero descarga de pesos).
@@ -28,7 +28,7 @@
    - Mantener en `v0.1.0` la **optimización estructural** (checkpoints + `blake3` + FTS5/`payload_ref` + MCP progresivo) junto con el pipeline local puro Rust **`Llmlingua2Compressor<LexicalTokenClassifier>`** como backend por defecto.
    - **No** integrar un runtime neuronal C++/FFI obligatorio (`ort` + pesos de ~710 MiB / ~950 MiB RAM) en el binario base de `v0.1.0`; diferir un backend neuronal nativo opcional (`ort` o `candle`/`tract`) a `v0.2+` en un crate o *feature flag* aislado con pesos cuantizados INT8 verificados por SHA-256.
 
-## Resultados medidos (`kat0-nex0 context bench --iterations 10`)
+## Resultados medidos (`kat0-nexus context bench --iterations 10`)
 
 Medición reproducible sobre corpus multilingüe (español, inglés, código Rust, diff Git unificado, `error[E0382]`, logs volcados a `payload_blobs` y descubrimiento MCP progresivo; perfil `debug` en Linux x86_64):
 
@@ -54,9 +54,9 @@ Medición reproducible sobre corpus multilingüe (español, inglés, código Rus
 ## Consecuencias
 
 - **Positivas:**
-  - `kat0-nex0` mantiene un único binario Rust nativo sin Node.js, Python ni descargas obligatorias de modelos en `v0.1.0`.
+  - `kat0-nexus` mantiene un único binario Rust nativo sin Node.js, Python ni descargas obligatorias de modelos en `v0.1.0`.
   - `cargo deny --locked check` (`all-features = true` sobre 5 targets) y `#![forbid(unsafe_code)]` permanecen 100 % en verde.
-  - Los usuarios pueden inspeccionar telemetría real vs estimada por sesión (`kat0-nex0 session show <id>`) y reproducir el benchmark en cualquier máquina (`kat0-nex0 context bench [--iterations N] [--json]`).
+  - Los usuarios pueden inspeccionar telemetría real vs estimada por sesión (`kat0-nexus session show <id>`) y reproducir el benchmark en cualquier máquina (`kat0-nexus context bench [--iterations N] [--json]`).
   - La frontera `TokenClassifier` permite incorporar `ort` o `candle` en `v0.2+` sin refactorizar `HandoffBuilder`, `Chunker512`, `VerbatimShield` ni `token_metrics`.
 - **Compromisos:**
   - En `v0.1.0`, la compresión semántica neuronal con pesos BERT/XLM-RoBERTa queda opt-in (vía proceso local auxiliar `llmlingua-reference`), confiando el ahorro principal al motor estructural + clasificador léxico local.

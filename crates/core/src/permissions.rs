@@ -88,7 +88,7 @@ impl PermissionDecision {
     }
 
     /// Computes the security-preserving intersection of two layers:
-    /// `kat0-nex0 ∩ runtime ∩ OS ∩ MCP`.
+    /// `kat0-nexus ∩ runtime ∩ OS ∩ MCP`.
     ///
     /// A `Deny` from any layer can never be turned into `Ask` or `Allow`,
     /// and an `Ask` can never be weakened into `Allow`.
@@ -107,7 +107,7 @@ impl PermissionDecision {
 /// # Examples
 ///
 /// ```
-/// use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
+/// use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let root = CanonicalWorkspaceRoot::new("/workspace/project/")?;
@@ -379,7 +379,7 @@ pub struct NativeSandboxPolicy {
 }
 
 impl NativeSandboxPolicy {
-    /// Builds a [`NativeSandboxPolicy`] from validated `kat0-nex0.toml` permission defaults.
+    /// Builds a [`NativeSandboxPolicy`] from validated `kat0-nexus.toml` permission defaults.
     #[must_use]
     pub fn from_config(config: &PermissionsConfig, workspace_trusted: bool) -> Self {
         Self {
@@ -502,14 +502,14 @@ pub struct PolicyEvaluation {
 /// Pure, deterministic policy evaluator for the Workspace Permission Manager.
 ///
 /// Immutable with respect to agent responses, MCP tool outputs, or compressed
-/// prompt context; always applies `kat0-nex0 ∩ runtime` intersection.
+/// prompt context; always applies `kat0-nexus ∩ runtime` intersection.
 #[derive(Debug, Clone)]
 pub struct WorkspacePolicyEvaluator {
     config: PermissionsConfig,
 }
 
 impl WorkspacePolicyEvaluator {
-    /// Creates an evaluator backed by validated `kat0-nex0.toml` permission defaults.
+    /// Creates an evaluator backed by validated `kat0-nexus.toml` permission defaults.
     #[must_use]
     pub fn new(config: PermissionsConfig) -> Self {
         Self { config }
@@ -1039,7 +1039,7 @@ impl WorkspacePolicyEvaluator {
 
 /// Returns `true` when `raw` references well-known personal credential paths
 /// (`~/.ssh`, `~/.gnupg`, `~/.codex`, `~/.gemini`, `~/.aws`, `~/.kube`,
-/// `~/.netrc`, `/etc/shadow`, `~/.config/kat0-nex0`, etc.).
+/// `~/.netrc`, `/etc/shadow`, `~/.config/kat0-nexus`, etc.).
 #[must_use]
 pub fn targets_personal_credentials(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
@@ -1066,10 +1066,10 @@ pub fn targets_personal_credentials(raw: &str) -> bool {
         "~/.netrc",
         "/etc/shadow",
         "/etc/sudoers",
-        "/.config/kat0-nex0",
-        "~/.config/kat0-nex0",
-        "/.local/share/kat0-nex0",
-        "~/.local/share/kat0-nex0",
+        "/.config/kat0-nexus",
+        "~/.config/kat0-nexus",
+        "/.local/share/kat0-nexus",
+        "~/.local/share/kat0-nexus",
     ];
     PROTECTED_SEGMENTS.iter().any(|pat| lower.contains(pat))
 }
@@ -1275,14 +1275,14 @@ mod tests {
     fn policy_evaluator_enforces_trust_classification_credentials_sudo_and_intersection()
     -> Result<(), Box<dyn std::error::Error>> {
         let eval = WorkspacePolicyEvaluator::new(PermissionsConfig::default());
-        let root = CanonicalWorkspaceRoot::new("/workspace/kat0-nex0")?;
+        let root = CanonicalWorkspaceRoot::new("/workspace/kat0-nexus")?;
 
         // Untrusted workspace: cwd alone never allows operations.
         let untrusted_read = eval.evaluate(
             &root,
             None,
             &OperationKind::FilesystemRead {
-                path: "/workspace/kat0-nex0/src/lib.rs".to_owned(),
+                path: "/workspace/kat0-nexus/src/lib.rs".to_owned(),
             },
             PermissionDecision::Allow,
         );
@@ -1343,8 +1343,8 @@ mod tests {
             "/home/user/.ssh/id_ed25519",
             "/home/user/.codex/config.toml",
             "/home/user/.gemini/config/mcp_config.json",
-            "/home/user/.config/kat0-nex0/kat0-nex0.toml",
-            "/home/user/.local/share/kat0-nex0/kat0-nex0.db",
+            "/home/user/.config/kat0-nexus/kat0-nexus.toml",
+            "/home/user/.local/share/kat0-nexus/kat0-nexus.db",
         ] {
             let cred = eval.evaluate(
                 &root,
@@ -1450,7 +1450,7 @@ mod tests {
     #[test]
     fn stage1_shell_metachars_explicit_paths_outside_flags_and_allow_never_overrides_deny()
     -> Result<(), Box<dyn std::error::Error>> {
-        let root = CanonicalWorkspaceRoot::new("/workspace/kat0-nex0")?;
+        let root = CanonicalWorkspaceRoot::new("/workspace/kat0-nexus")?;
         let default_eval = WorkspacePolicyEvaluator::new(PermissionsConfig::default());
 
         // S-H2: newline, background `&`, and redirection `>` must never be auto-allowed.
@@ -1476,7 +1476,7 @@ mod tests {
         }
 
         // S-M4: explicit binary paths must not be auto-allowed by basename.
-        for cmd in ["./cargo", "/tmp/evil/cargo", "/workspace/kat0-nex0/git"] {
+        for cmd in ["./cargo", "/tmp/evil/cargo", "/workspace/kat0-nexus/git"] {
             let res = default_eval.evaluate(
                 &root,
                 Some(TrustScope::Persistent),

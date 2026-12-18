@@ -4,25 +4,25 @@
 
 use std::collections::BTreeMap;
 
-use kat0_nex0_core::config::{AgentConfig, Nex0Config, PayloadLimits, RuntimeType};
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_runtimes::{jsonrpc::read_bounded_line, probe_configured_runtimes};
+use kat0_nexus_core::config::{AgentConfig, NexusConfig, PayloadLimits, RuntimeType};
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_runtimes::{jsonrpc::read_bounded_line, probe_configured_runtimes};
 use tokio::io::BufReader;
 
 #[tokio::test]
 async fn missing_binary_reports_unavailable_cleanly() -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = Nex0Config {
+    let cfg = NexusConfig {
         agents: BTreeMap::from([(
             "missing".to_owned(),
             AgentConfig {
                 enabled: true,
                 runtime_type: RuntimeType::Acp,
-                command: "kat0-nex0-nonexistent-binary-test".to_owned(),
+                command: "kat0-nexus-nonexistent-binary-test".to_owned(),
                 args: vec!["acp".to_owned()],
                 discover_models: true,
             },
         )]),
-        ..Nex0Config::default()
+        ..NexusConfig::default()
     };
     let reports = probe_configured_runtimes(&cfg).await;
     assert_eq!(reports.len(), 1);
@@ -33,7 +33,7 @@ async fn missing_binary_reports_unavailable_cleanly() -> Result<(), Box<dyn std:
 
 #[tokio::test]
 async fn disabled_runtime_skips_execution() -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = Nex0Config {
+    let cfg = NexusConfig {
         agents: BTreeMap::from([(
             "opencode".to_owned(),
             AgentConfig {
@@ -44,7 +44,7 @@ async fn disabled_runtime_skips_execution() -> Result<(), Box<dyn std::error::Er
                 discover_models: true,
             },
         )]),
-        ..Nex0Config::default()
+        ..NexusConfig::default()
     };
     let reports = probe_configured_runtimes(&cfg).await;
     assert_eq!(reports.len(), 1);
@@ -87,10 +87,10 @@ async fn idle_timeout_resets_on_activity_and_recycles_hung_child_process()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::{Arc, Mutex as StdMutex};
 
-    use kat0_nex0_core::config::PermissionsConfig;
-    use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
-    use kat0_nex0_core::runtime::{PromptInput, TurnEvent};
-    use kat0_nex0_core::session::{SessionId, TurnId, TurnState};
+    use kat0_nexus_core::config::PermissionsConfig;
+    use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+    use kat0_nexus_core::runtime::{PromptInput, TurnEvent};
+    use kat0_nexus_core::session::{SessionId, TurnId, TurnState};
     use tempfile::TempDir;
 
     use super::support::{build_adapter, write_executable_script};

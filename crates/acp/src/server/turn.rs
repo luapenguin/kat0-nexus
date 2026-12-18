@@ -14,12 +14,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use agent_client_protocol::v1::schema::{PromptRequest, PromptResponse, StopReason};
-use kat0_nex0_core::capabilities::TraceParent;
-use kat0_nex0_core::jsonrpc::{
+use kat0_nexus_core::capabilities::TraceParent;
+use kat0_nexus_core::jsonrpc::{
     ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_response_err, build_response_ok,
 };
-use kat0_nex0_core::runtime::{PromptImage, PromptResource};
-use kat0_nex0_core::session::{SessionId, TurnId, TurnState};
+use kat0_nexus_core::runtime::{PromptImage, PromptResource};
+use kat0_nexus_core::session::{SessionId, TurnId, TurnState};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -106,7 +106,7 @@ async fn execute_session_prompt(
         .check_message_bytes(total_prompt_bytes)
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
 
-    // Intercept local `/nex0-*` slash commands in 0 LLM tokens without touching
+    // Intercept local `/nexus-*` slash commands in 0 LLM tokens without touching
     // `session_events`, checkpoints, or external runtime adapters.
     if prompt_images.is_empty()
         && prompt_resources.is_empty()
@@ -378,13 +378,13 @@ async fn execute_reserved_prompt(
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
-    use kat0_nex0_core::config::Nex0Config;
-    use kat0_nex0_core::error::CoreError;
-    use kat0_nex0_core::redaction::{SharedRedactor, WireTracer};
-    use kat0_nex0_core::session::{Criticality, EventKind, RuntimeId, TokenBudget};
-    use kat0_nex0_core::traits::{NewSessionEvent, PromptCompressor};
-    use kat0_nex0_runtimes::AgentRegistry;
-    use kat0_nex0_store::AsyncSqliteStore;
+    use kat0_nexus_core::config::NexusConfig;
+    use kat0_nexus_core::error::CoreError;
+    use kat0_nexus_core::redaction::{SharedRedactor, WireTracer};
+    use kat0_nexus_core::session::{Criticality, EventKind, RuntimeId, TokenBudget};
+    use kat0_nexus_core::traits::{NewSessionEvent, PromptCompressor};
+    use kat0_nexus_runtimes::AgentRegistry;
+    use kat0_nexus_store::AsyncSqliteStore;
 
     use crate::AcpServer;
 
@@ -410,7 +410,7 @@ mod tests {
         let tracer = WireTracer::new(false, 2048, redactor.clone())?;
         let calls = Arc::new(AtomicUsize::new(0));
         let server = AcpServer::new(
-            Nex0Config::default(),
+            NexusConfig::default(),
             store.clone(),
             registry,
             redactor,

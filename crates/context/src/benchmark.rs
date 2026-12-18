@@ -15,8 +15,8 @@
 
 use std::time::Instant;
 
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::session::{
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::session::{
     Checkpoint, ContentHash, EventId, EventKind, RuntimeId, SessionEvent, SessionId, TaskItem,
     TaskStatus, TokenBudget, TokenSavingsBreakdown, ToolOutputRef, TurnId, WorkspaceSnapshot,
 };
@@ -62,12 +62,12 @@ pub struct ContextBenchmarkReport {
 }
 
 impl ContextBenchmarkReport {
-    /// Formats a human-readable summary table for `kat0-nex0 context bench`.
+    /// Formats a human-readable summary table for `kat0-nexus context bench`.
     #[must_use]
     pub fn render_text(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!(
-            "kat0-nex0 context bench ({} corpus cases x {} iterations)\n",
+            "kat0-nexus context bench ({} corpus cases x {} iterations)\n",
             self.corpus_cases, self.iterations
         ));
         out.push_str(&format!(
@@ -234,7 +234,7 @@ fn evaluate_builder(
     scenarios: &[CorpusScenario],
     iterations: usize,
     budget: TokenBudget,
-    compressor: &dyn kat0_nex0_core::traits::PromptCompressor,
+    compressor: &dyn kat0_nexus_core::traits::PromptCompressor,
 ) -> StrategyBenchmarkResult {
     let builder = HandoffBuilder::new(budget, true);
     let mut latencies_ms = Vec::with_capacity(scenarios.len() * iterations);
@@ -447,7 +447,7 @@ fn build_corpus() -> Result<Vec<CorpusScenario>, CoreError> {
             &s2,
             &agy,
             EventKind::UserPrompt,
-            "CRITICAL: enforce effective permission intersection (kat0-nex0 ∩ runtime ∩ OS ∩ MCP).",
+            "CRITICAL: enforce effective permission intersection (kat0-nexus ∩ runtime ∩ OS ∩ MCP).",
         )?,
         make_event(
             2,

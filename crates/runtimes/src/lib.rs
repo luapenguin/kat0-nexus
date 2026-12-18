@@ -23,7 +23,7 @@ pub use workspace::{capture_workspace_snapshot, resolve_linked_git_worktree};
 use std::process::Stdio;
 use std::time::Duration;
 
-use kat0_nex0_core::config::{AgentConfig, Nex0Config, RuntimeType};
+use kat0_nexus_core::config::{AgentConfig, NexusConfig, RuntimeType};
 use tokio::task::JoinSet;
 
 use crate::supervisor::{
@@ -44,7 +44,7 @@ pub struct RuntimeProbeReport {
     pub command: String,
     /// Configured startup arguments.
     pub args: Vec<String>,
-    /// Whether this runtime is enabled in `kat0-nex0.toml`.
+    /// Whether this runtime is enabled in `kat0-nexus.toml`.
     pub enabled: bool,
     /// Whether the binary executed `--version` cleanly within timeout.
     pub available: bool,
@@ -168,7 +168,7 @@ pub(crate) async fn probe_runtime_with_timeout(
 }
 
 /// Probes all configured runtimes in parallel and returns reports sorted by name.
-pub async fn probe_configured_runtimes(config: &Nex0Config) -> Vec<RuntimeProbeReport> {
+pub async fn probe_configured_runtimes(config: &NexusConfig) -> Vec<RuntimeProbeReport> {
     let blocked_env_vars = config.configured_secret_env_vars();
     let mut set = JoinSet::new();
     for (name, cfg) in &config.agents {

@@ -1,5 +1,5 @@
 [package]
-name = "kat0-nex0-context"
+name = "kat0-nexus-context"
 description = "Context Optimization Engine: incremental delta selection, blake3 deduplication, and safe handoff assembly."
 version.workspace = true
 edition.workspace = true
@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-kat0-nex0-core.workspace = true
+kat0-nexus-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

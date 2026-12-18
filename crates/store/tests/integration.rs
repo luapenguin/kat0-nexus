@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Integration test harness for `kat0-nex0-store`.
+//! Integration test harness for `kat0-nexus-store`.
 
 mod integration {
     pub(crate) mod concurrency;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Pure domain model, validated configuration, policies, redaction, and traits
-//! for `kat0-nex0`.
+//! for `kat0-nexus`.
 //!
 //! This crate sits at Layer 0/1: it performs no filesystem, network, or
 //! subprocess I/O so all core invariants remain deterministic and fast to test.

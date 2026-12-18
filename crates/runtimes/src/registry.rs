@@ -6,15 +6,15 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kat0_nex0_core::config::{Nex0Config, RuntimeType};
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::redaction::WireTracer;
-use kat0_nex0_core::runtime::{
+use kat0_nexus_core::config::{NexusConfig, RuntimeType};
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::redaction::WireTracer;
+use kat0_nexus_core::runtime::{
     CachedCatalogRecord, ModelDescriptor, RuntimeAdapter, RuntimeCatalog,
 };
-use kat0_nex0_core::session::RuntimeId;
-use kat0_nex0_core::time::now_epoch_ms;
-use kat0_nex0_core::traits::CatalogCache;
+use kat0_nexus_core::session::RuntimeId;
+use kat0_nexus_core::time::now_epoch_ms;
+use kat0_nexus_core::traits::CatalogCache;
 use tokio::task::JoinSet;
 
 use crate::adapters::antigravity::AntigravityAcpAdapter;
@@ -91,9 +91,9 @@ impl std::fmt::Debug for AgentRegistry {
 }
 
 impl AgentRegistry {
-    /// Builds an [`AgentRegistry`] from validated `kat0-nex0.toml` configuration.
+    /// Builds an [`AgentRegistry`] from validated `kat0-nexus.toml` configuration.
     pub fn from_config(
-        config: &Nex0Config,
+        config: &NexusConfig,
         tracer: WireTracer,
         cache: Option<Arc<dyn CatalogCache>>,
     ) -> Result<Self, CoreError> {

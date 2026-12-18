@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Typed domain errors for `kat0-nex0`.
+//! Typed domain errors for `kat0-nexus`.
 
 use thiserror::Error;
 

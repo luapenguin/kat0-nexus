@@ -1,6 +1,6 @@
 [package]
-name = "kat0-nex0-core"
-description = "Pure domain types, validated configuration, policies, and traits for kat0-nex0."
+name = "kat0-nexus-core"
+description = "Pure domain types, validated configuration, policies, and traits for kat0-nexus."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

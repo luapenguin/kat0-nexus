@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `kat0-nex0 agents` subcommand handler.
+//! `kat0-nexus agents` subcommand handler.
 
 use std::process::ExitCode;
 
 use clap::Subcommand;
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_runtimes::probe_configured_runtimes;
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_runtimes::probe_configured_runtimes;
 
 use crate::paths::{AppPaths, load_config};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum AgentsAction {
-    /// List configured runtimes from kat0-nex0.toml.
+    /// List configured runtimes from kat0-nexus.toml.
     List,
     /// Probe enabled runtimes in parallel for binary availability and versions.
     Discover,

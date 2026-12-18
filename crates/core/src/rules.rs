@@ -3,7 +3,7 @@
 //! Declarative, immutable permission rules (`[permissions.rules]`) evaluated in
 //! strict `deny > confirm > allow` precedence (Layer 0, zero I/O).
 //!
-//! Rules are loaded once from `~/.config/kat0-nex0/kat0-nex0.toml`, validated
+//! Rules are loaded once from `~/.config/kat0-nexus/kat0-nexus.toml`, validated
 //! strictly at startup, and can never be mutated by agent output, MCP results,
 //! or compressed context. `Exec` rules evaluate tokenized `argv` vectors only
 //! (never regexes over unparsed shell strings) and `allow` rules refuse shell
@@ -205,17 +205,17 @@ pub struct RuleMatch {
 }
 
 /// Immutable declarative rule set loaded from `[permissions.rules]` in
-/// `kat0-nex0.toml`.
+/// `kat0-nexus.toml`.
 ///
 /// Precedence is strictly **`deny > confirm > allow`** regardless of declaration order.
 ///
 /// # Examples
 ///
 /// ```
-/// use kat0_nex0_core::permissions::{
+/// use kat0_nexus_core::permissions::{
 ///     CanonicalWorkspaceRoot, OperationKind, PermissionDecision,
 /// };
-/// use kat0_nex0_core::rules::{PermissionRule, PermissionRuleSet};
+/// use kat0_nexus_core::rules::{PermissionRule, PermissionRuleSet};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let root = CanonicalWorkspaceRoot::new("/workspace/repo")?;

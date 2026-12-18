@@ -20,7 +20,7 @@ use crate::permissions::{
 use crate::session::{RuntimeId, SessionId, TaskStatus, TurnId, TurnState};
 
 /// Boxed `Send` future alias keeping [`RuntimeAdapter`] dyn-compatible without
-/// requiring `async-trait` or Tokio inside `kat0-nex0-core`.
+/// requiring `async-trait` or Tokio inside `kat0-nexus-core`.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Streaming callback receiving observable [`TurnEvent`] updates during a turn.
@@ -200,7 +200,7 @@ pub struct MediatedCommandOutput {
 /// runtime adapters during turns so `codex app-server` (`requestApproval`) and
 /// ACP runtimes (`session/request_permission`, `fs/*`, `terminal/*`) enforce
 /// the exact same centralized workspace policy, `cap-std` containment, and
-/// `kat0-nex0 ∩ runtime` intersection.
+/// `kat0-nexus ∩ runtime` intersection.
 pub trait RuntimeHostMediator: Send + Sync {
     /// Authorizes `operation` within `workspace_root`, escalating to the user
     /// when effective policy evaluates to `Ask` and never weakening `Deny`.
@@ -607,11 +607,11 @@ pub fn classify_runtime_error(runtime: &str, detail: String) -> CoreError {
 /// Request payload passed to [`RuntimeAdapter::run_turn`].
 #[derive(Clone)]
 pub struct PromptInput {
-    /// Logical session identifier owned by `kat0-nex0`.
+    /// Logical session identifier owned by `kat0-nexus`.
     pub session_id: SessionId,
     /// Canonical workspace root bound to this turn.
     pub workspace_root: CanonicalWorkspaceRoot,
-    /// Turn identifier assigned by `kat0-nex0`.
+    /// Turn identifier assigned by `kat0-nexus`.
     pub turn_id: TurnId,
     /// Native session/thread handle on the target runtime.
     pub native_session: NativeSessionHandle,
@@ -884,7 +884,7 @@ pub trait RuntimeAdapter: Send + Sync {
 
     /// Starts or resumes a native runtime session bound to `cwd`, optionally
     /// injecting strictly local MCP servers and native sandbox policy managed
-    /// by `kat0-nex0`.
+    /// by `kat0-nexus`.
     fn start_session(
         &self,
         logical_session_id: &SessionId,

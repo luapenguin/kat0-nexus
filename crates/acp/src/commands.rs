@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Local zero-LLM-token slash commands (`/nex0-*`) for `kat0-nex0-acp`.
+//! Local zero-LLM-token slash commands (`/nexus-*`) for `kat0-nexus-acp`.
 //!
-//! Commands live exclusively under the `/nex0-*` prefix so they never collide
+//! Commands live exclusively under the `/nexus-*` prefix so they never collide
 //! with native slash commands owned by external runtimes (`codex`, `agy`).
 //! Executing a local command emits a redacted `agent_message_chunk`, returns
 //! `StopReason::EndTurn`, and NEVER writes to SQLite `session_events` or
@@ -15,73 +15,75 @@ use agent_client_protocol::v1::schema::{
     PromptResponse, SessionId as AcpSessionId, SessionNotification, SessionUpdate, StopReason,
     TextContent, UnstructuredCommandInput,
 };
-use kat0_nex0_context::count_tokens;
-use kat0_nex0_core::config::FsBackend;
-use kat0_nex0_core::jsonrpc::{ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_notification};
-use kat0_nex0_core::mcp::McpServerInjection;
-use kat0_nex0_core::permissions::TrustScope;
-use kat0_nex0_core::session::{EventKind, SessionId};
+use kat0_nexus_context::count_tokens;
+use kat0_nexus_core::config::FsBackend;
+use kat0_nexus_core::jsonrpc::{
+    ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_notification,
+};
+use kat0_nexus_core::mcp::McpServerInjection;
+use kat0_nexus_core::permissions::TrustScope;
+use kat0_nexus_core::session::{EventKind, SessionId};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::errors::core_to_rpc;
 use crate::server::ServerState;
 
-/// Maximum number of FTS5 matches returned by `/nex0-recall`.
+/// Maximum number of FTS5 matches returned by `/nexus-recall`.
 const RECALL_MAX_RESULTS: usize = 5;
-/// Maximum excerpt bytes per match returned by `/nex0-recall`.
+/// Maximum excerpt bytes per match returned by `/nexus-recall`.
 const RECALL_EXCERPT_BYTES: usize = 240;
 
-/// Parsed local `/nex0-*` slash command.
+/// Parsed local `/nexus-*` slash command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LocalCommand<'a> {
-    /// `/nex0-status`: active runtime, model, mode, checkpoints, and token metrics.
+    /// `/nexus-status`: active runtime, model, mode, checkpoints, and token metrics.
     Status,
-    /// `/nex0-recall <query>`: bounded local FTS5 search over persisted events.
+    /// `/nexus-recall <query>`: bounded local FTS5 search over persisted events.
     Recall(&'a str),
-    /// `/nex0-handoff [fresh]`: inspect pending handoff delta or arm fresh rebuild.
+    /// `/nexus-handoff [fresh]`: inspect pending handoff delta or arm fresh rebuild.
     Handoff {
         /// Whether the user requested forcing a conservative fresh handoff on next switch.
         mark_fresh: bool,
     },
-    /// `/nex0-mcp`: summarize active local MCP servers and forwarding policy.
+    /// `/nexus-mcp`: summarize active local MCP servers and forwarding policy.
     Mcp,
-    /// `/nex0-trust`: display workspace trust status, profile, and `fs_backend`.
+    /// `/nexus-trust`: display workspace trust status, profile, and `fs_backend`.
     Trust,
-    /// Unrecognized `/nex0-*` subcommand.
+    /// Unrecognized `/nexus-*` subcommand.
     Unknown(&'a str),
 }
 
 /// Builds the ACP `available_commands_update` notification announcing all
-/// local `/nex0-*` slash commands after `session/new`, `session/load`, or
+/// local `/nexus-*` slash commands after `session/new`, `session/load`, or
 /// `session/resume`.
 #[must_use]
 pub(crate) fn build_available_commands_notification(session_id: &SessionId) -> Value {
     let commands = vec![
         AvailableCommand::new(
-            "nex0-status",
+            "nexus-status",
             "Show active runtime, model, mode, checkpoints, and token metrics (0 LLM tokens)",
         ),
         AvailableCommand::new(
-            "nex0-recall",
+            "nexus-recall",
             "Search persisted session history via local SQLite FTS5 (0 LLM tokens)",
         )
         .input(AvailableCommandInput::Unstructured(
             UnstructuredCommandInput::new("search query"),
         )),
         AvailableCommand::new(
-            "nex0-handoff",
+            "nexus-handoff",
             "Inspect pending cross-runtime handoff delta or pass 'fresh' to force clean rebuild",
         )
         .input(AvailableCommandInput::Unstructured(
             UnstructuredCommandInput::new("optional: fresh"),
         )),
         AvailableCommand::new(
-            "nex0-mcp",
+            "nexus-mcp",
             "List active local MCP servers/brokers and client-forwarded MCP policy (0 LLM tokens)",
         ),
         AvailableCommand::new(
-            "nex0-trust",
+            "nexus-trust",
             "Inspect workspace trust scope, permission profile, and fs_backend (0 LLM tokens)",
         ),
     ];
@@ -94,14 +96,14 @@ pub(crate) fn build_available_commands_notification(session_id: &SessionId) -> V
     build_notification("session/update", payload)
 }
 
-/// Attempts to parse `prompt_text` as a local `/nex0-*` slash command.
+/// Attempts to parse `prompt_text` as a local `/nexus-*` slash command.
 ///
-/// Returns `None` for normal prompts and for non-`/nex0-*` slash commands so
+/// Returns `None` for normal prompts and for non-`/nexus-*` slash commands so
 /// native runtime slash commands pass straight through untouched.
 #[must_use]
 pub(crate) fn parse_local_command(prompt_text: &str) -> Option<LocalCommand<'_>> {
     let trimmed = prompt_text.trim();
-    if !trimmed.starts_with("/nex0-") {
+    if !trimmed.starts_with("/nexus-") {
         return None;
     }
 
@@ -111,22 +113,22 @@ pub(crate) fn parse_local_command(prompt_text: &str) -> Option<LocalCommand<'_>>
     };
 
     Some(match cmd {
-        "/nex0-status" => LocalCommand::Status,
-        "/nex0-recall" => LocalCommand::Recall(rest),
-        "/nex0-handoff" => {
+        "/nexus-status" => LocalCommand::Status,
+        "/nexus-recall" => LocalCommand::Recall(rest),
+        "/nexus-handoff" => {
             let mark_fresh = matches!(
                 rest.to_ascii_lowercase().as_str(),
                 "fresh" | "reset" | "rebuild"
             );
             LocalCommand::Handoff { mark_fresh }
         }
-        "/nex0-mcp" => LocalCommand::Mcp,
-        "/nex0-trust" => LocalCommand::Trust,
+        "/nexus-mcp" => LocalCommand::Mcp,
+        "/nexus-trust" => LocalCommand::Trust,
         other => LocalCommand::Unknown(other),
     })
 }
 
-/// Executes a local `/nex0-*` slash command without invoking any runtime adapter,
+/// Executes a local `/nexus-*` slash command without invoking any runtime adapter,
 /// without appending to `session_events`, and without advancing checkpoints.
 pub(crate) async fn execute_local_command(
     state: &Arc<ServerState>,
@@ -143,12 +145,12 @@ pub(crate) async fn execute_local_command(
         LocalCommand::Mcp => render_mcp(state).await,
         LocalCommand::Trust => render_trust(state, session_id).await?,
         LocalCommand::Unknown(name) => format!(
-            "Unknown local command '{name}'. Available kat0-nex0 commands:\n\
-             - /nex0-status\n\
-             - /nex0-recall <query>\n\
-             - /nex0-handoff [fresh]\n\
-             - /nex0-mcp\n\
-             - /nex0-trust\n"
+            "Unknown local command '{name}'. Available kat0-nexus commands:\n\
+             - /nexus-status\n\
+             - /nexus-recall <query>\n\
+             - /nexus-handoff [fresh]\n\
+             - /nexus-mcp\n\
+             - /nexus-trust\n"
         ),
     };
 
@@ -227,7 +229,7 @@ async fn render_status(
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
     let mut out = format!(
-        "[kat0-nex0 status]\n\
+        "[kat0-nexus status]\n\
          - session: {session_id} (active_in_memory={active_sessions})\n\
          - workspace: {cwd}\n\
          - active runtime/model: {runtime_label}:{model_label} (reasoning={reasoning}, mode={mode})\n\
@@ -279,7 +281,7 @@ async fn render_recall(
     query: &str,
 ) -> Result<String, JsonRpcError> {
     if query.trim().is_empty() {
-        return Ok("Usage: /nex0-recall <search query>\n".to_owned());
+        return Ok("Usage: /nexus-recall <search query>\n".to_owned());
     }
 
     let hits = state
@@ -295,12 +297,12 @@ async fn render_recall(
 
     if hits.is_empty() {
         return Ok(format!(
-            "[kat0-nex0 recall] No persisted session events matched '{query}'.\n"
+            "[kat0-nexus recall] No persisted session events matched '{query}'.\n"
         ));
     }
 
     let mut out = format!(
-        "[kat0-nex0 recall] {} match(es) for '{query}':\n",
+        "[kat0-nexus recall] {} match(es) for '{query}':\n",
         hits.len()
     );
     for ev in hits {
@@ -383,7 +385,7 @@ async fn render_handoff(
     .await
     .unwrap_or(0);
 
-    let mut out = String::from("[kat0-nex0 handoff]\n");
+    let mut out = String::from("[kat0-nexus handoff]\n");
     if mark_fresh {
         out.push_str(
             "- action: armed fresh_handoff=true (next runtime switch will rebuild conservatively)\n",
@@ -411,7 +413,7 @@ async fn render_mcp(state: &Arc<ServerState>) -> String {
     let broker_transport = state.config.mcp.broker.transport.as_str();
 
     let mut out = format!(
-        "[kat0-nex0 mcp]\n\
+        "[kat0-nexus mcp]\n\
          - configured local servers: {configured_count} (tool_discovery={discovery_mode}, broker_transport={broker_transport})\n\
          - client_forwarded policy: {forwarding_policy}\n"
     );
@@ -479,7 +481,7 @@ async fn render_trust(
     };
 
     Ok(format!(
-        "[kat0-nex0 trust]\n\
+        "[kat0-nexus trust]\n\
          - workspace: {}\n\
          - trust scope: {scope_label}\n\
          - permission profile: {} (approval={})\n\
@@ -507,35 +509,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_local_command_matches_only_nex0_prefix() {
+    fn parse_local_command_matches_only_nexus_prefix() {
         assert_eq!(
-            parse_local_command("/nex0-status"),
+            parse_local_command("/nexus-status"),
             Some(LocalCommand::Status)
         );
         assert_eq!(
-            parse_local_command("  /nex0-recall sqlite fts5  "),
+            parse_local_command("  /nexus-recall sqlite fts5  "),
             Some(LocalCommand::Recall("sqlite fts5"))
         );
         assert_eq!(
-            parse_local_command("/nex0-handoff"),
+            parse_local_command("/nexus-handoff"),
             Some(LocalCommand::Handoff { mark_fresh: false })
         );
         assert_eq!(
-            parse_local_command("/nex0-handoff fresh"),
+            parse_local_command("/nexus-handoff fresh"),
             Some(LocalCommand::Handoff { mark_fresh: true })
         );
-        assert_eq!(parse_local_command("/nex0-mcp"), Some(LocalCommand::Mcp));
+        assert_eq!(parse_local_command("/nexus-mcp"), Some(LocalCommand::Mcp));
         assert_eq!(
-            parse_local_command("/nex0-trust"),
+            parse_local_command("/nexus-trust"),
             Some(LocalCommand::Trust)
         );
         assert_eq!(
-            parse_local_command("/nex0-unknown arg"),
-            Some(LocalCommand::Unknown("/nex0-unknown"))
+            parse_local_command("/nexus-unknown arg"),
+            Some(LocalCommand::Unknown("/nexus-unknown"))
         );
         // Must never hijack native runtime slash commands or normal prompts.
         assert_eq!(parse_local_command("/compact"), None);
         assert_eq!(parse_local_command("/plan"), None);
-        assert_eq!(parse_local_command("Explain /nex0-status"), None);
+        assert_eq!(parse_local_command("Explain /nexus-status"), None);
     }
 }

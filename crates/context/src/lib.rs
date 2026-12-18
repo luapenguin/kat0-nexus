@@ -14,13 +14,13 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::session::{
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::session::{
     Checkpoint, ContentHash, Criticality, EventId, EventKind, HandoffPackage, RuntimeId,
     SessionEvent, SessionId, TaskItem, TokenBudget, TokenSavingsBreakdown, ToolOutputRef,
     WorkspaceSnapshot,
 };
-use kat0_nex0_core::traits::PromptCompressor;
+use kat0_nexus_core::traits::PromptCompressor;
 
 mod benchmark;
 mod chunker;
@@ -268,7 +268,7 @@ impl HandoffBuilder {
         };
 
         let mut rendered = String::new();
-        rendered.push_str(&format!("<nex0_handoff mode=\"{mode}\">\n"));
+        rendered.push_str(&format!("<nexus_handoff mode=\"{mode}\">\n"));
 
         rendered.push_str("<user_directives protected=\"verbatim\">\n");
         for line in &directive_lines {
@@ -311,7 +311,7 @@ impl HandoffBuilder {
             rendered.push_str("</tool_output_refs>\n");
         }
 
-        rendered.push_str("</nex0_handoff>");
+        rendered.push_str("</nexus_handoff>");
 
         let estimated_final_bytes = rendered.len();
         let estimated_final_tokens = count_tokens(&rendered);
@@ -442,7 +442,7 @@ fn collect_tool_and_fts_refs(
 #[cfg(test)]
 mod tests {
     use insta::assert_snapshot;
-    use kat0_nex0_core::session::{EventId, TaskStatus, TurnId};
+    use kat0_nexus_core::session::{EventId, TaskStatus, TurnId};
 
     use super::*;
 
@@ -552,7 +552,7 @@ mod tests {
         assert!(!pkg.rendered.contains("grant /workspace"));
 
         assert_snapshot!(pkg.rendered, @r#"
-        <nex0_handoff mode="incremental">
+        <nexus_handoff mode="incremental">
         <user_directives protected="verbatim">
         [#4 user_prompt @ codex] Keep Rust edition 2024
         </user_directives>
@@ -573,7 +573,7 @@ mod tests {
         - [payload_ref:9132e78bb684a96c099fbb3868242a288fbe621469c7ec31290c70ca3f33d7d4] (100000 bytes): cargo test output truncated...
         - [fts_hit #1 assistant_message @ codex] Earlier SQLite WAL note
         </tool_output_refs>
-        </nex0_handoff>
+        </nexus_handoff>
         "#);
         Ok(())
     }
@@ -607,7 +607,7 @@ mod tests {
         assert!(pkg.reconstructed);
         assert!(pkg.used_fallback);
         assert_snapshot!(pkg.rendered, @r#"
-        <nex0_handoff mode="reconstructed">
+        <nexus_handoff mode="reconstructed">
         <user_directives protected="verbatim">
         [#1 user_prompt @ codex] Implement doctor command
         </user_directives>
@@ -615,7 +615,7 @@ mod tests {
         [#2 assistant_message @ codex]
         Detailed reasoning trace
         </recent_events_delta>
-        </nex0_handoff>
+        </nexus_handoff>
         "#);
         Ok(())
     }

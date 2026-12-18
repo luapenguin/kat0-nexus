@@ -5,19 +5,19 @@
 
 use std::sync::Arc;
 
-use kat0_nex0_context::read_peak_rss_kb;
-use kat0_nex0_core::jsonrpc::JsonRpcError;
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, TrustScope};
-use kat0_nex0_core::redaction::SecretRedactor;
-use kat0_nex0_core::runtime::{ModelDescriptor, TurnOutcome};
-use kat0_nex0_core::session::{
+use kat0_nexus_context::read_peak_rss_kb;
+use kat0_nexus_core::jsonrpc::JsonRpcError;
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, TrustScope};
+use kat0_nexus_core::redaction::SecretRedactor;
+use kat0_nexus_core::runtime::{ModelDescriptor, TurnOutcome};
+use kat0_nexus_core::session::{
     Checkpoint, Criticality, EventKind, HandoffPackage, PayloadBlob, RuntimeId, SessionEvent,
     SessionId, TaskItem, TaskStatus, TokenMetricRecord, TokenSavingsBreakdown, TurnId, TurnState,
     WorkspaceSnapshot,
 };
-use kat0_nex0_core::time::now_epoch_ms;
-use kat0_nex0_core::traits::NewSessionEvent;
-use kat0_nex0_runtimes::capture_workspace_snapshot;
+use kat0_nexus_core::time::now_epoch_ms;
+use kat0_nexus_core::traits::NewSessionEvent;
+use kat0_nexus_runtimes::capture_workspace_snapshot;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -292,7 +292,7 @@ async fn persist_plan_or_blocked_task(
     turn_id: &TurnId,
     user_prompt_event: &SessionEvent,
     turn_state: TurnState,
-    latest_plan: Option<Vec<kat0_nex0_core::runtime::PlanStep>>,
+    latest_plan: Option<Vec<kat0_nexus_core::runtime::PlanStep>>,
     turn_redactor: &SecretRedactor,
 ) {
     let task_ts = now_epoch_ms();

@@ -2,11 +2,11 @@
 
 //! Streaming notification parsers for `codex app-server`.
 
-use kat0_nex0_core::runtime::{
+use kat0_nexus_core::runtime::{
     PlanStep, PlanStepPriority, ToolCallEventKind, ToolCallEventStatus, ToolDiff, ToolLocation,
     TurnEvent,
 };
-use kat0_nex0_core::session::{TaskStatus, TurnState};
+use kat0_nexus_core::session::{TaskStatus, TurnState};
 use serde_json::Value;
 
 use crate::adapters::common::extract_string_field;
