@@ -505,8 +505,9 @@ done
         recorded_codex_args.contains("mcp_servers.kat0-nexus.url=\"http://127.0.0.1:41234/mcp\"")
     );
     assert!(
-        recorded_codex_args
-            .contains("mcp_servers.kat0-nexus.bearer_token_env_var=\"KAT0_NEX0_MCP_SESSION_TOKEN\"")
+        recorded_codex_args.contains(
+            "mcp_servers.kat0-nexus.bearer_token_env_var=\"KAT0_NEX0_MCP_SESSION_TOKEN\""
+        )
     );
     assert!(
         recorded_codex_args

@@ -26,8 +26,11 @@ pub(crate) fn resolve_paths(
         .ok_or_else(|| CoreError::InvalidPath("could not resolve user base directories".into()))?;
     let config_path = explicit_config
         .unwrap_or_else(|| base.config_dir().join("kat0-nexus").join("kat0-nexus.toml"));
-    let db_path =
-        explicit_db.unwrap_or_else(|| base.data_local_dir().join("kat0-nexus").join("kat0-nexus.db"));
+    let db_path = explicit_db.unwrap_or_else(|| {
+        base.data_local_dir()
+            .join("kat0-nexus")
+            .join("kat0-nexus.db")
+    });
     let traces_dir = base.data_local_dir().join("kat0-nexus").join("traces");
     Ok(AppPaths {
         config_path,

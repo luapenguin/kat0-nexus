@@ -17,7 +17,9 @@ use agent_client_protocol::v1::schema::{
 };
 use kat0_nexus_context::count_tokens;
 use kat0_nexus_core::config::FsBackend;
-use kat0_nexus_core::jsonrpc::{ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_notification};
+use kat0_nexus_core::jsonrpc::{
+    ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_notification,
+};
 use kat0_nexus_core::mcp::McpServerInjection;
 use kat0_nexus_core::permissions::TrustScope;
 use kat0_nexus_core::session::{EventKind, SessionId};

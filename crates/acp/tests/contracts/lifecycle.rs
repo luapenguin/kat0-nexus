@@ -545,7 +545,13 @@ async fn session_load_restores_native_sessions_after_server_restart()
     );
     let redactor2 = SecretRedactor::new();
     let tracer2 = WireTracer::new(false, 4096, redactor2.clone())?;
-    let server2 = AcpServer::new(NexusConfig::default(), store2, registry2, redactor2, tracer2);
+    let server2 = AcpServer::new(
+        NexusConfig::default(),
+        store2,
+        registry2,
+        redactor2,
+        tracer2,
+    );
 
     let (mut client_to_srv, srv_from_client) = tokio::io::duplex(64 * 1024);
     let (srv_to_client, client_from_srv) = tokio::io::duplex(64 * 1024);

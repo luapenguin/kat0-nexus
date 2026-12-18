@@ -11,7 +11,9 @@ use agent_client_protocol::v1::schema::{
     SessionUpdate,
 };
 use kat0_nexus_core::error::CoreError;
-use kat0_nexus_core::jsonrpc::{ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_notification};
+use kat0_nexus_core::jsonrpc::{
+    ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_notification,
+};
 use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
 use kat0_nexus_core::runtime::{NativeSessionHandle, SessionConfigRequest};
 use kat0_nexus_core::session::{RuntimeId, RuntimeSessionStatus, SessionId};

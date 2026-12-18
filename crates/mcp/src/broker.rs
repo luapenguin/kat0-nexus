@@ -609,7 +609,8 @@ impl McpBrokerService {
                 "external_resource": false,
             }))
             .unwrap_or_else(|_| "{}".to_owned());
-            let framed = format_untrusted_mcp_output("kat0-nexus", PROGRESSIVE_DESCRIBE_TOOL, &body);
+            let framed =
+                format_untrusted_mcp_output("kat0-nexus", PROGRESSIVE_DESCRIBE_TOOL, &body);
             return Ok(CallToolResponse::Complete(CallToolResult::success(vec![
                 ContentBlock::text(framed),
             ])));

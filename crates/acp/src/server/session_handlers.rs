@@ -15,7 +15,9 @@ use agent_client_protocol::v1::schema::{
 };
 use kat0_nexus_core::capabilities::{ClientIdentity, NegotiatedClientCapabilities, TraceParent};
 use kat0_nexus_core::config::ClientForwardedMcpPolicy;
-use kat0_nexus_core::jsonrpc::{ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_notification};
+use kat0_nexus_core::jsonrpc::{
+    ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_notification,
+};
 use kat0_nexus_core::mcp::summarize_client_mcp_server_names;
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, WorkspaceRootSet};
 use kat0_nexus_core::runtime::ModelDescriptor;
