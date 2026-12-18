@@ -292,7 +292,7 @@ mod tests {
         // and non-allowlisted parent env vars (like CARGO_PKG_NAME) are stripped (S-H1).
         std::fs::write(
             &script,
-            "#!/bin/sh\nif [ -n \"${CARGO_PKG_NAME:-}\" ]; then exit 43; fi\nINPUT=$(cat)\nif echo \"$INPUT\" | grep -q \"SUPER_SECRET_TOKEN\"; then exit 42; fi\nprintf '{\"compressed_chunks\":[\"%s\"]}\n' \"__NEX0_VERBATIM_0__ ok\"\n",
+            "#!/bin/sh\nif [ -n \"${CARGO_PKG_NAME:-}\" ]; then exit 43; fi\nINPUT=$(cat)\nif echo \"$INPUT\" | grep -q \"SUPER_SECRET_TOKEN\"; then exit 42; fi\nprintf '{\"compressed_chunks\":[\"%s\"]}\n' \"__NEXUS_VERBATIM_0__ ok\"\n",
         )?;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
 
@@ -348,7 +348,7 @@ mod tests {
         let large_script = dir.path().join("large-llmlingua.sh");
         std::fs::write(
             &large_script,
-            "#!/bin/sh\ncat >/dev/null\nprintf '{\"compressed_chunks\":[\"__NEX0_VERBATIM_0__ '\nawk 'BEGIN { for (i = 0; i < 4096; i++) printf \"abcdefghijklmnopqrstuvwxyz0123456789 \" }'\nprintf '\"]}\\n'\n",
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"compressed_chunks\":[\"__NEXUS_VERBATIM_0__ '\nawk 'BEGIN { for (i = 0; i < 4096; i++) printf \"abcdefghijklmnopqrstuvwxyz0123456789 \" }'\nprintf '\"]}\\n'\n",
         )?;
         std::fs::set_permissions(&large_script, std::fs::Permissions::from_mode(0o700))?;
 

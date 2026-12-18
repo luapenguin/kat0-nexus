@@ -25,7 +25,7 @@ pub(crate) const MAX_MODEL_WINDOW_TOKENS: usize = 512;
 /// Maximum content tokens per chunk, reserving 2 slots for `[CLS]` and `[SEP]`.
 pub(crate) const MAX_CONTENT_TOKENS: usize = MAX_MODEL_WINDOW_TOKENS - 2;
 
-const SENTINEL_PREFIX: &str = "__NEX0_VERBATIM_";
+const SENTINEL_PREFIX: &str = "__NEXUS_VERBATIM_";
 const SENTINEL_SUFFIX: &str = "__";
 
 /// Extracted verbatim spans replaced by unbreakable sentinel tokens during
@@ -353,7 +353,7 @@ mod tests {
         // Dropping a sentinel must return Err to trigger safe fallback.
         let corrupted = shield
             .shielded_text()
-            .replace("__NEX0_VERBATIM_0__", "dropped");
+            .replace("__NEXUS_VERBATIM_0__", "dropped");
         assert!(shield.restore(&corrupted).is_err());
         Ok(())
     }
@@ -361,12 +361,12 @@ mod tests {
     #[test]
     fn verbatim_shield_avoids_sentinel_collision_with_literal_sentinel_in_user_text()
     -> Result<(), Box<dyn std::error::Error>> {
-        let sample = "El usuario escribió literalmente __NEX0_VERBATIM_0__ en su mensaje.\n```rust\nfn keep_me() {}\n```\nY ejecutó `cargo test --locked`.";
+        let sample = "El usuario escribió literalmente __NEXUS_VERBATIM_0__ en su mensaje.\n```rust\nfn keep_me() {}\n```\nY ejecutó `cargo test --locked`.";
         let shield = VerbatimShield::shield(sample);
         assert_eq!(shield.span_count(), 2);
         // Literal text from the user must remain untouched while real spans use a nonced prefix.
-        assert!(shield.shielded_text().contains("__NEX0_VERBATIM_0__"));
-        assert!(shield.shielded_text().contains("__NEX0_VERBATIM_N1_0__"));
+        assert!(shield.shielded_text().contains("__NEXUS_VERBATIM_0__"));
+        assert!(shield.shielded_text().contains("__NEXUS_VERBATIM_N1_0__"));
         assert!(!shield.shielded_text().contains("fn keep_me()"));
 
         let restored = shield.restore(shield.shielded_text())?;

@@ -506,14 +506,14 @@ done
     );
     assert!(
         recorded_codex_args.contains(
-            "mcp_servers.kat0-nexus.bearer_token_env_var=\"KAT0_NEX0_MCP_SESSION_TOKEN\""
+            "mcp_servers.kat0-nexus.bearer_token_env_var=\"KAT0_NEXUS_MCP_SESSION_TOKEN\""
         )
     );
     assert!(
         recorded_codex_args
             .contains("mcp_servers.local-rust-mcp.command=\"/usr/local/bin/local-mcp\"")
     );
-    assert!(recorded_codex_env.contains("KAT0_NEX0_MCP_SESSION_TOKEN=ephemeral-tok-123"));
+    assert!(recorded_codex_env.contains("KAT0_NEXUS_MCP_SESSION_TOKEN=ephemeral-tok-123"));
     assert!(!recorded_codex_args.contains("ephemeral-tok-123"));
 
     let agy = build_adapter(

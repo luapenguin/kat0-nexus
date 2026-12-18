@@ -20,7 +20,7 @@
 
 3. **Inyección efímera por runtime sin tocar configuraciones globales:**
    - **Antigravity (`agy acp`):** inyección mediante `NewSessionRequest.mcp_servers` (esquema oficial ACP v1 `McpServer::Http` y `McpServer::Stdio`), sin modificar `~/.gemini/config/mcp_config.json`.
-   - **Codex (`codex app-server`):** inyección mediante overrides efímeros `-c mcp_servers.<nombre>.*` en argumentos separados y variable de entorno efímera de sesión (`KAT0_NEX0_MCP_SESSION_TOKEN*`, conteniendo solo el token de sesión del broker local, nunca la credencial upstream), sin modificar `~/.codex/config.toml`.
+   - **Codex (`codex app-server`):** inyección mediante overrides efímeros `-c mcp_servers.<nombre>.*` en argumentos separados y variable de entorno efímera de sesión (`KAT0_NEXUS_MCP_SESSION_TOKEN*`, conteniendo solo el token de sesión del broker local, nunca la credencial upstream), sin modificar `~/.codex/config.toml`.
    - **Detección de bypass en solo lectura:** `detect_duplicate_mcp_configs` inspecciona `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json` y `context_servers` de Zed para emitir advertencias en `kat0-nexus doctor` y arranque ACP sin editar archivos globales.
 
 ## Consecuencias

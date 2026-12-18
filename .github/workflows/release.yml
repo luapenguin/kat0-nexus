@@ -1,4 +1,4 @@
-name: Release kat0-nex0
+name: Release kat0-nexus
 
 on:
   push:
@@ -131,35 +131,35 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Build kat0-nex0 release binary
+      - name: Build kat0-nexus release binary
         shell: bash
-        run: cargo build --release --locked --package kat0-nex0 --bin kat0-nex0 --target "${TARGET}"
+        run: cargo build --release --locked --package kat0-nexus --bin kat0-nexus --target "${TARGET}"
 
       - name: Smoke test and package (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          bin="target/${TARGET}/release/kat0-nex0"
+          bin="target/${TARGET}/release/kat0-nexus"
           "${bin}" --version
           "${bin}" acp --help
           mkdir -p out dist
           cp "${bin}" LICENSE README.md dist/
-          tar -C dist -czf "out/kat0-nex0-${TAG}-${TARGET}.tar.gz" kat0-nex0 LICENSE README.md
+          tar -C dist -czf "out/kat0-nexus-${TAG}-${TARGET}.tar.gz" kat0-nexus LICENSE README.md
 
       - name: Smoke test and package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $bin = "target/${env:TARGET}/release/kat0-nex0.exe"
+          $bin = "target/${env:TARGET}/release/kat0-nexus.exe"
           & $bin --version
-          if ($LASTEXITCODE -ne 0) { throw 'kat0-nex0 --version failed' }
+          if ($LASTEXITCODE -ne 0) { throw 'kat0-nexus --version failed' }
           & $bin acp --help
-          if ($LASTEXITCODE -ne 0) { throw 'kat0-nex0 acp --help failed' }
+          if ($LASTEXITCODE -ne 0) { throw 'kat0-nexus acp --help failed' }
           New-Item -ItemType Directory -Force -Path out, dist | Out-Null
           Copy-Item -Path $bin, LICENSE, README.md -Destination dist
-          Compress-Archive -Path dist/kat0-nex0.exe, dist/LICENSE, dist/README.md -DestinationPath "out/kat0-nex0-${env:TAG}-${env:TARGET}.zip"
+          Compress-Archive -Path dist/kat0-nexus.exe, dist/LICENSE, dist/README.md -DestinationPath "out/kat0-nexus-${env:TAG}-${env:TARGET}.zip"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -186,11 +186,11 @@ jobs:
         run: |
           set -euo pipefail
           assets=(
-            "kat0-nex0-${TAG}-aarch64-apple-darwin.tar.gz"
-            "kat0-nex0-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
-            "kat0-nex0-${TAG}-x86_64-apple-darwin.tar.gz"
-            "kat0-nex0-${TAG}-x86_64-pc-windows-msvc.zip"
-            "kat0-nex0-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+            "kat0-nexus-${TAG}-aarch64-apple-darwin.tar.gz"
+            "kat0-nexus-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+            "kat0-nexus-${TAG}-x86_64-apple-darwin.tar.gz"
+            "kat0-nexus-${TAG}-x86_64-pc-windows-msvc.zip"
+            "kat0-nexus-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
           )
           for asset in "${assets[@]}"; do
             if [[ ! -s "${asset}" ]]; then
@@ -243,6 +243,6 @@ jobs:
           mapfile -t assets < <(cut -c 67- SHA256SUMS.txt)
           gh release create "${TAG}" "${assets[@]}" SHA256SUMS.txt \
             --verify-tag \
-            --title "kat0-nex0 ${TAG}" \
+            --title "kat0-nexus ${TAG}" \
             "${prerelease_flag[@]}" \
             --notes-file ../notes/release-notes.md

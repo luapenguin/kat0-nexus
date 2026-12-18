@@ -119,7 +119,7 @@ impl ManagedProcess {
                     cmd.env_remove(key);
                 }
                 for (key, _) in std::env::vars() {
-                    if key.starts_with("KAT0_NEX0_MCP_SESSION_TOKEN") {
+                    if key.starts_with("KAT0_NEXUS_MCP_SESSION_TOKEN") {
                         cmd.env_remove(key);
                     }
                 }

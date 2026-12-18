@@ -172,9 +172,9 @@ pub(super) fn build_codex_ephemeral_args(
 
                 if let Some(tok) = ephemeral_session_token {
                     let env_name = if idx == 0 {
-                        "KAT0_NEX0_MCP_SESSION_TOKEN".to_owned()
+                        "KAT0_NEXUS_MCP_SESSION_TOKEN".to_owned()
                     } else {
-                        format!("KAT0_NEX0_MCP_SESSION_TOKEN_{idx}")
+                        format!("KAT0_NEXUS_MCP_SESSION_TOKEN_{idx}")
                     };
                     args.push("-c".to_owned());
                     args.push(format!(
