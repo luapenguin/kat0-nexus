@@ -80,7 +80,7 @@ jobs:
       - name: Install kat0-pipeline (SHA-256 verified)
         shell: bash
         env:
-          KAT0_VERSION: '0.17.2'
+          KAT0_VERSION: '0.24.0'
         run: |
           set -euo pipefail
           archive="kat0-pipeline-v${KAT0_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
