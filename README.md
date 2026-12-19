@@ -121,19 +121,19 @@ kat0-pipeline check --strict-portable kat0-pipeline.toml
 kat0-pipeline exec --history-db .kat0/history.db kat0-pipeline.toml
 ```
 
-The generated workflow at `.github/workflows/kat0-pipeline.yml` runs the same checks on Linux for pull requests targeting `main` (`opened`, `synchronize`, `reopened`, `ready_for_review`) with `cancel-in-progress` concurrency and manual runs (`workflow_dispatch`). It uploads HTML, JSON, and JUnit reports. The `kat0-pipeline` 0.24.1 exporter pins checkout v5 by commit SHA. This repository uses Git SHA-256 and requires [checkout v6.0.3](https://github.com/actions/checkout/releases/tag/v6.0.3) to initialize the checkout correctly. Apply the checkout override after export.
+The generated workflow at `.github/workflows/kat0-pipeline.yml` runs the same checks on Linux for pull requests targeting `main` (`opened`, `synchronize`, `reopened`, `ready_for_review`) with `cancel-in-progress` concurrency and manual runs (`workflow_dispatch`). It uploads HTML, JSON, and JUnit reports. Because this repository uses Git SHA-256, `kat0-pipeline.toml` and `release.toml` pin [checkout v6.0.3](https://github.com/actions/checkout/releases/tag/v6.0.3) via `[ci.github.action_pins]`. Regenerate and verify both workflows with `kat0-pipeline`:
 
 ```bash
 kat0-pipeline export-ci --github --check-portable --version 0.24.1 \
-  --sha256 31a688ee4ef94252c35c60d340c0621f0cdb06873c73dc40a469b0d45e1423a8
-sed -i \
-  -e '2c\# Source: kat0-pipeline.toml | See README.md for the SHA-256 checkout override.' \
-  -e 's|actions/checkout@[^ ]* # v5$|actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3|' \
-  .github/workflows/kat0-pipeline.yml
-git diff -- .github/workflows/kat0-pipeline.yml
+  --sha256 31a688ee4ef94252c35c60d340c0621f0cdb06873c73dc40a469b0d45e1423a8 --force
+kat0-pipeline export-ci --github --check-portable --version 0.24.1 \
+  --sha256 31a688ee4ef94252c35c60d340c0621f0cdb06873c73dc40a469b0d45e1423a8 --check
+
+kat0-pipeline export-release --github --force
+kat0-pipeline export-release --github --check
 ```
 
-The [release workflow](.github/workflows/release.yml) publishes when a pushed tag matches the workspace version in `Cargo.toml` (for example, `v0.1.0`). Before pushing the tag, run the workflow manually on the intended release ref. It verifies and packages that ref without publishing and uploads `verified-release-assets`, containing all four archives and `SHA256SUMS.txt`. Once that run passes, push the matching tag from the same commit. Maintain release notes only in [CHANGELOG.md](CHANGELOG.md), under a version heading such as `## [0.1.0] - YYYY-MM-DD`. The workflow publishes that section and fails verification if it is missing, empty, or duplicated. The workflow runs `kat0-pipeline` before building locked binaries for Linux and macOS (x86-64 and ARM64). Every archive includes the binary, `LICENSE`, and `README.md`. Download the archives and `SHA256SUMS.txt` from the same release and run `sha256sum -c SHA256SUMS.txt --ignore-missing` to verify the archives you downloaded.
+The [release workflow](.github/workflows/release.yml) (exported from `release.toml` and `workflows/`) publishes when a pushed tag matches the workspace version in `Cargo.toml` (for example, `v0.1.3`). Before pushing the tag, run the workflow manually on the intended release ref. It verifies and packages that ref without publishing and uploads `release-bundle`, containing all four archives, `SHA256SUMS.txt`, and `release-notes.md`. Once that run passes, push the matching tag from the same commit. Keep `Cargo.toml`, `CHANGELOG.md` (under a version heading such as `## [0.1.3] - YYYY-MM-DD`), `registry/kat0-nexus/agent.json`, `registry/registry.json`, and the tag in sync. The workflow runs verification before building locked binaries for Linux and macOS (x86-64 and ARM64). Every archive includes the binary, `LICENSE`, and `README.md`. Download the archives and `SHA256SUMS.txt` from the same release and run `sha256sum -c SHA256SUMS.txt --ignore-missing` to verify the archives you downloaded.
 
 Real-runtime end-to-end discovery tests (requiring installed and authenticated `codex` / `agy` binaries) are marked `#[ignore]`:
 
