@@ -980,6 +980,7 @@ done
     Ok(())
 }
 
+// Entry point for the opt-in protocol in docs/real-runtime-validation.md.
 #[tokio::test]
 #[ignore = "requires real local codex/agy binaries and active user authentication"]
 async fn real_installed_runtimes_discover_models() -> Result<(), Box<dyn std::error::Error>> {
@@ -992,11 +993,15 @@ async fn real_installed_runtimes_discover_models() -> Result<(), Box<dyn std::er
     let registry = AgentRegistry::from_config(&cfg, tracer, None)?;
     let catalog = registry.discover_all(true).await;
     registry.shutdown_all().await;
-    assert!(
-        !catalog.runtimes.is_empty(),
-        "expected at least one local runtime to respond; failures: {:?}",
-        catalog.failures
-    );
+    for runtime in ["codex", "antigravity"] {
+        assert!(
+            catalog.runtimes.iter().any(|entry| {
+                entry.catalog.runtime_id.as_str() == runtime && !entry.catalog.models.is_empty()
+            }),
+            "expected a model catalog from {runtime}; failures: {:?}",
+            catalog.failures
+        );
+    }
     Ok(())
 }
 

@@ -279,6 +279,87 @@ async fn codex_to_antigravity_to_codex_incremental_handoff_and_checkpoints()
 }
 
 #[tokio::test]
+#[ignore = "requires authenticated local codex and agy; see docs/real-runtime-validation.md"]
+async fn real_codex_antigravity_round_trip() -> TestResult<()> {
+    let codex = std::env::var("KAT0_TEST_CODEX_MODEL")?;
+    let agy = std::env::var("KAT0_TEST_AGY_MODEL")?;
+    assert_eq!(
+        ModelDescriptor::parse_qualified_id(&codex)?.0.as_str(),
+        "codex"
+    );
+    assert_eq!(
+        ModelDescriptor::parse_qualified_id(&agy)?.0.as_str(),
+        "antigravity"
+    );
+
+    let config = NexusConfig::default();
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let redactor = SecretRedactor::new();
+    let tracer = WireTracer::new(false, config.limits.max_trace_line_bytes, redactor.clone())?;
+    let registry =
+        AgentRegistry::from_config(&config, tracer.clone(), Some(Arc::new(store.clone())))?;
+    let server = AcpServer::new(config, store.clone(), registry, redactor, tracer);
+    let workspace = TempDir::new()?;
+    let mut client = FakeAcpClient::connect(server, ClientProfile::MinimalV1)
+        .with_server_request_responder(Box::new(|method, _| match method {
+            "session/request_permission" => Ok(json!({"outcome": {"outcome": "cancelled"}})),
+            _ => Err((-32601, "unsupported by live test client".to_owned())),
+        }));
+    let live_timeout = std::time::Duration::from_secs(120);
+    let result = async {
+        assert!(client.initialize().await?["error"].is_null());
+        let workspace_path = workspace
+            .path()
+            .to_str()
+            .ok_or("workspace path is not valid UTF-8")?;
+        let new_id = client
+            .send_request_raw(
+                "session/new",
+                json!({
+                    "cwd": workspace_path,
+                    "mcpServers": [],
+                }),
+            )
+            .await?;
+        let (response, _) = client.read_until_response(new_id, live_timeout).await?;
+        let session = response["result"]["sessionId"]
+            .as_str()
+            .ok_or("missing sessionId")?;
+        for model in [&codex, &agy, &codex] {
+            let sel_id = client
+                .send_request_raw(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session,
+                        "configId": "model",
+                        "value": model,
+                    }),
+                )
+                .await?;
+            let (selection, _) = client.read_until_response(sel_id, live_timeout).await?;
+            assert!(selection["error"].is_null(), "could not select {model}");
+            let id = client.send_request_raw("session/prompt", json!({
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": "Reply briefly with a greeting. Do not use tools or read files."}]
+            })).await?;
+            let (turn, _) = client.read_until_response(id, live_timeout).await?;
+            assert_eq!(turn["result"]["stopReason"], "end_turn", "turn on {model}");
+        }
+        let id = SessionId::new(session)?;
+        let events = store.list_events_after(id.clone(), None).await?;
+        assert_eq!(events.iter().filter(|event| event.kind == EventKind::Handoff).count(), 2);
+        let codex_checkpoint = store.get_checkpoint(id.clone(), RuntimeId::new("codex")?)
+            .await?.ok_or("missing Codex checkpoint")?;
+        let agy_checkpoint = store.get_checkpoint(id, RuntimeId::new("antigravity")?)
+            .await?.ok_or("missing Antigravity checkpoint")?;
+        assert!(codex_checkpoint.last_confirmed_event_id.0 > agy_checkpoint.last_confirmed_event_id.0);
+        Ok(())
+    }.await;
+    let shutdown = client.close_and_join().await;
+    result.and(shutdown)
+}
+
+#[tokio::test]
 async fn native_session_loss_triggers_conservative_reconstruction()
 -> Result<(), Box<dyn std::error::Error>> {
     let codex = Arc::new(MockRuntimeAdapter::new(
