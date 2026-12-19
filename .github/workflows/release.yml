@@ -24,12 +24,13 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
       is_prerelease: ${{ steps.version.outputs.is_prerelease }}
     steps:
-      - uses: actions/checkout@v6.0.3
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Validate release version
@@ -71,7 +72,7 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: changelog-notes
           path: release-notes.md
@@ -81,6 +82,7 @@ jobs:
         shell: bash
         env:
           KAT0_VERSION: '0.24.0'
+          KAT0_SHA256: '541cc740f65ebb0ba60a7f6be1af740fcaa3cdd26eaa67f375fb64f8822bd8c1'
         run: |
           set -euo pipefail
           archive="kat0-pipeline-v${KAT0_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
@@ -89,8 +91,7 @@ jobs:
           trap 'rm -rf "${tmpdir}"' EXIT
           cd "${tmpdir}"
           curl -fsSL "${base_url}/${archive}" -o "${archive}"
-          curl -fsSL "${base_url}/SHA256SUMS.txt" -o SHA256SUMS.txt
-          awk -v archive="${archive}" '$2 == archive' SHA256SUMS.txt | sha256sum -c -
+          printf '%s  %s\n' "${KAT0_SHA256}" "${archive}" | sha256sum --check --strict -
           tar -xzf "${archive}" kat0-pipeline
           install -m 0755 kat0-pipeline "${RUNNER_TEMP}/kat0-pipeline"
           echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
@@ -121,13 +122,18 @@ jobs:
       TAG: ${{ needs.verify.outputs.tag }}
       TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v6.0.3
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
+
+      - name: Run macOS workspace tests
+        if: runner.os == 'macOS'
+        run: cargo test --workspace --locked
 
       - name: Build kat0-nexus release binary
         shell: bash
@@ -144,7 +150,7 @@ jobs:
           cp "${bin}" LICENSE README.md dist/
           tar -C dist -czf "out/kat0-nexus-${TAG}-${TARGET}.tar.gz" kat0-nexus LICENSE README.md
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-${{ matrix.target }}
           path: out/
@@ -155,7 +161,7 @@ jobs:
     needs: [verify, build]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-*
           merge-multiple: true
@@ -181,8 +187,9 @@ jobs:
             fi
           done
           sha256sum -- "${assets[@]}" > SHA256SUMS.txt
+          sha256sum --check --strict SHA256SUMS.txt
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: verified-release-assets
           path: release-assets/
@@ -195,16 +202,29 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: changelog-notes
           path: notes
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: verified-release-assets
           path: release-assets
+
+      - name: Verify downloaded release checksums
+        working-directory: release-assets
+        run: sha256sum --check --strict SHA256SUMS.txt
+
+      - name: Attest release assets
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-path: |
+            release-assets/kat0-nexus-*.tar.gz
+            release-assets/SHA256SUMS.txt
 
       - name: Create GitHub Release
         working-directory: release-assets
@@ -221,7 +241,6 @@ jobs:
             prerelease_flag=(--prerelease)
           fi
 
-          sha256sum --check SHA256SUMS.txt
           mapfile -t assets < <(cut -c 67- SHA256SUMS.txt)
           gh release create "${TAG}" "${assets[@]}" SHA256SUMS.txt \
             --verify-tag \

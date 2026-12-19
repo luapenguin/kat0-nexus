@@ -46,7 +46,7 @@ Tras completar la Etapa 5 (reglas declarativas `[permissions.rules]`, `session/c
 
 ### 4. Distribución vía ACP Registry y diagnóstico de prerequisitos
 - Incorporamos los manifiestos verificables del ACP Registry en `registry/`:
-  - `registry/kat0-nexus/agent.json`: entrada oficial con `id: "kat0-nexus"`, `license: "AGPL-3.0-only"`, `icon: "icon.svg"`, y `distribution.binary` cubriendo `darwin-aarch64`, `darwin-x86_64`, `linux-aarch64`, `linux-x86_64` y `windows-x86_64` (cero `npx` ni `uvx`), con metadatos de verificación `sha256` alineados con `SHA256SUMS.txt`.
+  - `registry/kat0-nexus/agent.json`: entrada oficial con `id: "kat0-nexus"`, `license: "AGPL-3.0-only"`, `icon: "icon.svg"`, y `distribution.binary` cubriendo `darwin-aarch64`, `darwin-x86_64`, `linux-aarch64` y `linux-x86_64` (cero `npx` ni `uvx`). Cada `sha256` corresponde al archivo comprimido publicado, no al binario extraído.
   - `registry/kat0-nexus/icon.svg`: icono SVG monocromático `16x16` con `currentColor`.
   - `registry/registry.json`: agregado compatible con el esquema `version: "1.0.0"` del ACP Registry.
 - `kat0-nexus doctor` amplía su diagnóstico de runtimes para mostrar requisitos de instalación/autenticación de `codex` y `agy`, aclarando explícitamente que el ACP Registry instala `kat0-nexus` pero no los CLIs de terceros.
@@ -54,4 +54,5 @@ Tras completar la Etapa 5 (reglas declarativas `[permissions.rules]`, `session/c
 ## Consecuencias
 
 - **Positivas:** Cero dependencias nuevas en el grafo de crates; `kat0-nexus-core` permanece 100 % puro (0 aristas salientes); la migración `v6 → v7` es aditiva y retrocompatible; la seguridad multi-raíz y de subagentes queda garantizada por tipos y por intersección algebraica.
-- **Compromisos:** La distribución binaria en el ACP Registry requiere compilar y publicar archivos para darwin, linux y windows en cada release oficial; en el repositorio local se valida el esquema y la coherencia del hash `linux-x86_64` contra `SHA256SUMS.txt`.
+- **Publicación y verificación:** `release.yml` genera `SHA256SUMS.txt` a partir de los cuatro archivos empaquetados para Linux y macOS. El job de publicación vuelve a verificar las sumas tras descargar los artefactos y atestigua los cuatro archivos y `SHA256SUMS.txt` antes de crear el release. La ejecución manual empaqueta y comprueba las sumas, sin publicar ni emitir atestaciones.
+- **Sincronización del Registry:** los manifiestos del repositorio no se reescriben en CI. Para una nueva versión, contrastar los `sha256` de ambos manifiestos con `SHA256SUMS.txt` de los artefactos definitivos, no con binarios locales ni con una corrida previa. No distribuir una entrada actualizada del Registry hasta comprobar sus cuatro descargas. Para un release atestiguado, verificar también cada archivo y `SHA256SUMS.txt` con `gh attestation verify <archivo> --repo luapenguin/kat0-nexus`.
