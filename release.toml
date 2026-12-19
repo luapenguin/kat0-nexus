@@ -9,6 +9,9 @@ workers = 2
 fail_fast = true
 default_timeout_ms = 900000
 
+[ci.github.action_pins]
+"actions/checkout" = "df4cb1c069e1874edd31b4311f1884172cec0e10"
+
 [ci.release]
 provider_environment = "release"
 kat0_from = "release"
