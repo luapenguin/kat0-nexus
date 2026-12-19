@@ -343,14 +343,12 @@ async fn builtin_session_recall_and_resolve_payload_ref_enforce_isolation_and_re
     let blob_a_content = format!("FULL_DIAGNOSTIC_LOG_A secret={secret} tail=END_OF_A");
     let blob_a = PayloadBlob::from_bytes(blob_a_content.into_bytes(), 1001);
     let hash_a = blob_a.blob_hash.clone();
-    store.put_payload_blob(blob_a).await?;
 
     let blob_b = PayloadBlob::from_bytes(b"CONFIDENTIAL_OTHER_SESSION_PAYLOAD_B".to_vec(), 1002);
     let hash_b = blob_b.blob_hash.clone();
-    store.put_payload_blob(blob_b).await?;
 
     store
-        .append_event(NewSessionEvent {
+        .append_event_with_blobs(NewSessionEvent {
             session_id: sid_a.clone(),
             turn_id: turn.clone(),
             runtime_id: rt.clone(),
@@ -362,22 +360,39 @@ async fn builtin_session_recall_and_resolve_payload_ref_enforce_isolation_and_re
                 hash_a.as_str()
             ),
             created_at_ms: 1003,
-        })
+        }, vec![blob_a])
         .await?;
 
     store
+        .append_event_with_blobs(
+            NewSessionEvent {
+                session_id: sid_b.clone(),
+                turn_id: turn,
+                runtime_id: rt,
+                model_id: None,
+                kind: EventKind::AssistantMessage,
+                criticality: Criticality::Critical,
+                content: format!(
+                    "Autenticación privada de otra sesión E0382 en payload_ref:{}",
+                    hash_b.as_str()
+                ),
+                created_at_ms: 1004,
+            },
+            vec![blob_b],
+        )
+        .await?;
+
+    // Citing the hash of another session in plain text must not grant access to it.
+    store
         .append_event(NewSessionEvent {
-            session_id: sid_b.clone(),
-            turn_id: turn,
-            runtime_id: rt,
+            session_id: sid_a.clone(),
+            turn_id: TurnId::new("turn_2")?,
+            runtime_id: RuntimeId::new("codex")?,
             model_id: None,
-            kind: EventKind::AssistantMessage,
+            kind: EventKind::UserPrompt,
             criticality: Criticality::Critical,
-            content: format!(
-                "Autenticación privada de otra sesión E0382 en payload_ref:{}",
-                hash_b.as_str()
-            ),
-            created_at_ms: 1004,
+            content: format!("forged citation [payload_ref:{}]", hash_b.as_str()),
+            created_at_ms: 1005,
         })
         .await?;
 

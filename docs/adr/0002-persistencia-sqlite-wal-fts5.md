@@ -13,7 +13,7 @@
 2. Configurar siempre `PRAGMA foreign_keys = ON`, `busy_timeout = 5000ms` y, en bases en disco, `journal_mode = WAL` + `synchronous = NORMAL` para concurrencia segura entre múltiples instancias locales.
 3. Aplicar permisos restrictivos en Unix al directorio de datos (`0700`) y al archivo de base de datos (`0600`).
 4. Aislar estrictamente las tablas de políticas y auditoría (`workspace_policies`, `mcp_tool_grants`, `permission_audit`) de las tablas de contexto entregadas a los modelos (`session_events`, `session_events_fts`, `payload_blobs`).
-5. Versionar el esquema mediante migraciones deterministas y transaccionales (`schema_migrations`: v1 núcleo de sesiones/checkpoints/trust; v2 `runtime_sessions`, `task_state`, `workspace_snapshots`, `payload_blobs`, `mcp_tool_grants`, `token_metrics`, `model_cache`).
+5. Versionar el esquema mediante migraciones deterministas y transaccionales (`schema_migrations`: v1 núcleo de sesiones/checkpoints/trust; v2 `runtime_sessions`, `task_state`, `workspace_snapshots`, `payload_blobs`, `mcp_tool_grants`, `token_metrics`, `model_cache`; v9 `session_blob_links`, que registra qué sesión posee cada payload, y `plan_snapshots`, que conserva el plan vigente en cada evento para los forks). La migración preserva los eventos y blobs históricos. La resolución de un payload exige un vínculo de propiedad registrado al persistir el blob o heredado de un fork. V8 carecía de ese registro.
 6. Exponer `AsyncSqliteStore` respaldado por un hilo dedicado con canal acotado (`tokio::sync::mpsc::channel`) para nunca bloquear los hilos del reactor Tokio ni sostener bloqueos a través de `.await`.
 
 ## Consecuencias

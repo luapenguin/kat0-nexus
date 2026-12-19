@@ -12,16 +12,17 @@ mod reserve;
 mod sink;
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use agent_client_protocol::v1::schema::{PromptRequest, PromptResponse, StopReason};
 use kat0_nexus_core::capabilities::TraceParent;
+use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::jsonrpc::{
     ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_response_err, build_response_ok,
 };
 use kat0_nexus_core::permissions::WorkspaceRootSet;
 use kat0_nexus_core::runtime::{PromptImage, PromptResource};
 use kat0_nexus_core::session::{SessionId, TurnId, TurnState};
+use kat0_nexus_core::time::now_epoch_ms;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -30,7 +31,7 @@ use crate::errors::core_to_rpc;
 use crate::session_lifecycle::maybe_auto_title_session;
 use crate::updates::emit_state_update;
 
-use super::prompt_content::extract_prompt_content;
+use super::prompt_content::{extract_prompt_content, random_id_nonce};
 use super::state::ServerState;
 
 use self::handoff::{HandoffBuildRequest, build_handoff_if_needed, persist_handoff_event};
@@ -117,9 +118,7 @@ async fn execute_session_prompt(
         return execute_local_command(state, out_tx, &session_id, local_cmd).await;
     }
 
-    let turn_seq = state.next_turn_seq.fetch_add(1, Ordering::Relaxed);
-    let turn_id = TurnId::new(format!("turn-{turn_seq}"))
-        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
+    let turn_id = new_turn_id().map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
     let reserved = reserve_turn_slot(state, &session_id, &turn_id).await?;
     let negotiated_caps = *state.client_capabilities.read().await;
@@ -143,6 +142,12 @@ async fn execute_session_prompt(
     release_turn_slot(state, &session_id).await;
     emit_state_update(negotiated_caps, out_tx, &session_id, "idle").await;
     result
+}
+
+/// Creates a turn identifier that stays unique across restarts and processes
+/// sharing the store.
+fn new_turn_id() -> Result<TurnId, CoreError> {
+    TurnId::new(format!("turn-{}-{}", now_epoch_ms(), random_id_nonce()?))
 }
 
 async fn execute_reserved_prompt(
@@ -369,7 +374,7 @@ async fn execute_reserved_prompt(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use kat0_nexus_core::config::{CompressionBackend, NexusConfig};
     use kat0_nexus_core::error::CoreError;

@@ -2,8 +2,8 @@
 
 //! Lightweight workspace drift detector invoked at turn boundaries.
 //!
-//! Captures Git `HEAD`, `git status --porcelain=v1`, and `git diff --stat`
-//! using bounded, shell-free subprocesses so manual user edits in Zed between
+//! Captures Git `HEAD`, `git status --porcelain=v1`, `git diff --stat`, and a
+//! content fingerprint using bounded, shell-free subprocesses so manual user edits in Zed between
 //! turns of different agents are automatically surfaced in handoffs.
 
 use std::io::Read;
@@ -13,6 +13,8 @@ use std::time::Duration;
 
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, LinkedGitWorktree};
 use kat0_nexus_core::session::{SessionId, TurnId, WorkspaceSnapshot};
+
+mod fingerprint;
 
 use crate::supervisor::{ChildEnvPolicy, DEFAULT_SHUTDOWN_GRACE, ManagedProcess, ProcessSpawnSpec};
 
@@ -116,10 +118,11 @@ pub async fn capture_workspace_snapshot(
         );
     }
 
-    let (head, status, diff_stat) = tokio::join!(
+    let (head, status, diff_stat, fingerprint) = tokio::join!(
         run_git(dir, &["rev-parse", "--short", "HEAD"]),
         run_git(dir, &["status", "--porcelain=v1"]),
         run_git(dir, &["diff", "--no-ext-diff", "--no-textconv", "--stat"]),
+        fingerprint::fingerprint_changes(cwd),
     );
 
     let git_head = head.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
@@ -134,9 +137,21 @@ pub async fn capture_workspace_snapshot(
         diff_stat,
         recorded_at_ms,
     )
+    .with_content_fingerprint(&fingerprint.digest, fingerprint.truncated)
+}
+
+/// Standard output of a successful Git probe, cut at the requested size.
+struct GitOutput {
+    bytes: Vec<u8>,
+    truncated: bool,
 }
 
 async fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
+    let output = run_git_bounded(dir, args, GIT_MAX_OUTPUT_BYTES).await?;
+    Some(String::from_utf8_lossy(&output.bytes).into_owned())
+}
+
+async fn run_git_bounded(dir: &Path, args: &[&str], max_bytes: usize) -> Option<GitOutput> {
     // Harden Git probes against malicious repository `.git/config` directives
     // (`core.fsmonitor`, `core.hooksPath`, `diff.external`, `core.sshCommand`)
     // and avoid creating `.git/index.lock` writes on read-only status queries.
@@ -177,7 +192,8 @@ async fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
         .wait_with_output_timeout(
             GIT_PROBE_TIMEOUT,
             DEFAULT_SHUTDOWN_GRACE,
-            GIT_MAX_OUTPUT_BYTES,
+            // One byte over the cap tells a cut output from one that just fits.
+            max_bytes.saturating_add(1),
         )
         .await
         .ok()?;
@@ -186,7 +202,10 @@ async fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
         return None;
     }
 
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    let mut bytes = output.stdout;
+    let truncated = bytes.len() > max_bytes;
+    bytes.truncate(max_bytes);
+    Some(GitOutput { bytes, truncated })
 }
 
 #[cfg(test)]
@@ -310,6 +329,59 @@ mod tests {
         )?;
         assert!(resolve_linked_git_worktree(&fake_canon).is_none());
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn same_length_edits_produce_distinct_fingerprints()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let git = |cwd: &Path, args: &[&str]| -> std::io::Result<bool> {
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .map(|out| out.status.success())
+        };
+        let tmp = TempDir::new()?;
+        let repo = std::fs::canonicalize(tmp.path())?;
+        if !git(&repo, &["init", "-q"]).unwrap_or(false) {
+            return Ok(());
+        }
+        std::fs::write(repo.join("tracked.txt"), "aaaa\n")?;
+        assert!(git(&repo, &["add", "tracked.txt"])?);
+        assert!(git(&repo, &["commit", "-q", "-m", "init"])?);
+
+        let root = CanonicalWorkspaceRoot::new(repo.to_str().ok_or("utf8")?)?;
+        let capture = async || -> Result<WorkspaceSnapshot, Box<dyn std::error::Error>> {
+            let (session, turn) = (SessionId::new("fp-sess")?, TurnId::new("fp-turn")?);
+            Ok(capture_workspace_snapshot(session, turn, &root, 1_000).await)
+        };
+
+        // Unstaged, staged, and untracked edits that keep status and line counts.
+        std::fs::write(repo.join("tracked.txt"), "secret-b\n")?;
+        std::fs::write(repo.join("untracked.txt"), "1111\n")?;
+        let first = capture().await?;
+        assert_eq!(first.content_hash, capture().await?.content_hash);
+        std::fs::write(repo.join("tracked.txt"), "secret-c\n")?;
+        let second = capture().await?;
+        assert_eq!(first.diff_stat, second.diff_stat);
+        assert_ne!(first.content_hash, second.content_hash);
+        std::fs::write(repo.join("untracked.txt"), "2222\n")?;
+        let third = capture().await?;
+        assert_eq!(second.git_status_summary, third.git_status_summary);
+        assert_ne!(second.content_hash, third.content_hash);
+
+        assert!(git(&repo, &["add", "tracked.txt"])?);
+        let staged = capture().await?;
+        std::fs::write(repo.join("tracked.txt"), "secret-d\n")?;
+        assert!(git(&repo, &["add", "tracked.txt"])?);
+        let restaged = capture().await?;
+        assert_eq!(staged.git_status_summary, restaged.git_status_summary);
+        assert_ne!(staged.content_hash, restaged.content_hash);
+
+        assert!(!restaged.snapshot_truncated);
+        assert!(!restaged.render_summary().contains("secret"));
         Ok(())
     }
 

@@ -2,6 +2,10 @@
 
 //! Synchronous SQLite WAL + FTS5 store with restrictive Unix file permissions.
 
+mod events;
+mod fork;
+mod tasks;
+
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -12,12 +16,12 @@ use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, PermissionAuditRecord, PermissionDecision, TrustScope,
     WorkspaceTrustRecord,
 };
-use kat0_nexus_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
+use kat0_nexus_core::runtime::{CachedCatalogRecord, NativeSessionHandle, PlanStep};
 use kat0_nexus_core::session::{
     Checkpoint, ContentHash, Criticality, EventId, EventKind, MAX_LIST_PAGE_SIZE, OpaqueListCursor,
     PayloadBlob, RuntimeId, RuntimeSessionStatus, SessionEvent, SessionId, SessionListPage,
-    SessionSummary, SessionTitle, TaskItem, TaskStatus, TokenMetricRecord, TokenSavingsBreakdown,
-    TurnId, WorkspaceSnapshot,
+    SessionSummary, SessionTitle, TaskItem, TokenMetricRecord, TokenSavingsBreakdown, TurnId,
+    WorkspaceSnapshot,
 };
 use kat0_nexus_core::traits::{NewSessionEvent, SessionStore};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -25,7 +29,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::migrations::apply_migrations;
 
 const BUSY_TIMEOUT_MS: u64 = 5_000;
-const MAX_LIST_EVENTS_LIMIT: i64 = 10_000;
 
 /// Health snapshot reported by [`crate::AsyncSqliteStore::health_check`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,12 +232,21 @@ fn is_file_owner_only(_path: &Path) -> Result<bool, CoreError> {
     Ok(true)
 }
 
+fn event_id_to_sql(event_id: EventId) -> Result<i64, CoreError> {
+    i64::try_from(event_id.0).map_err(|_| CoreError::Storage("event_id overflow".to_owned()))
+}
+
+fn event_id_from_sql(raw: i64) -> Result<EventId, CoreError> {
+    u64::try_from(raw)
+        .map(EventId)
+        .map_err(|_| CoreError::Storage("negative event_id in database".to_owned()))
+}
+
 fn map_event_row(row: &rusqlite::Row<'_>) -> Result<SessionEvent, CoreError> {
     let raw_id: i64 = row
         .get(0)
         .map_err(|err| CoreError::Storage(err.to_string()))?;
-    let event_id = u64::try_from(raw_id)
-        .map_err(|_| CoreError::Storage("negative event_id in database".to_owned()))?;
+    let event_id = event_id_from_sql(raw_id)?;
     let session_id: String = row
         .get(1)
         .map_err(|err| CoreError::Storage(err.to_string()))?;
@@ -264,7 +276,7 @@ fn map_event_row(row: &rusqlite::Row<'_>) -> Result<SessionEvent, CoreError> {
         .map_err(|err| CoreError::Storage(err.to_string()))?;
 
     Ok(SessionEvent {
-        event_id: EventId(event_id),
+        event_id,
         session_id: SessionId::new(session_id)?,
         turn_id: TurnId::new(turn_id)?,
         runtime_id: RuntimeId::new(runtime_id)?,
@@ -546,91 +558,14 @@ impl SessionStore for SqliteStore {
         new_workspace_root: Option<&CanonicalWorkspaceRoot>,
         created_at_ms: i64,
     ) -> Result<usize, CoreError> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn.transaction().map_err(|err| {
-            CoreError::Storage(format!("failed to begin fork transaction: {err}"))
-        })?;
-
-        let source_row: Option<(Option<String>, Option<String>)> = tx
-            .query_row(
-                "SELECT workspace_root, title FROM sessions WHERE session_id = ?1",
-                params![source_session_id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(|err| CoreError::Storage(format!("failed to lookup source session: {err}")))?;
-
-        let Some((source_ws, source_title)) = source_row else {
-            return Err(CoreError::InvalidIdentifier {
-                kind: "SessionId",
-                reason: "source session does not exist",
-            });
-        };
-
-        let target_ws = new_workspace_root
-            .map(|r| r.as_str().to_owned())
-            .or(source_ws);
-        let fork_title = source_title
-            .as_deref()
-            .and_then(|t| SessionTitle::from_prompt(&format!("Fork: {t}")))
-            .map(|t| t.as_str().to_owned());
-
-        tx.execute(
-            "INSERT INTO sessions (session_id, workspace_root, title, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?4)",
-            params![
-                new_session_id.as_str(),
-                target_ws.as_deref(),
-                fork_title.as_deref(),
-                created_at_ms,
-            ],
+        fork::fork(
+            &mut *self.lock_conn()?,
+            source_session_id,
+            new_session_id,
+            up_to_event_id,
+            new_workspace_root,
+            created_at_ms,
         )
-        .map_err(|err| CoreError::Storage(format!("failed to insert forked session: {err}")))?;
-
-        let copied_events = match up_to_event_id {
-            Some(max_id) => {
-                let bound = i64::try_from(max_id.0)
-                    .map_err(|_| CoreError::Storage("up_to_event_id overflow".to_owned()))?;
-                tx.execute(
-                    "INSERT INTO session_events
-                        (session_id, turn_id, runtime_id, model_id, kind, criticality, content_hash, content, created_at_ms)
-                     SELECT ?1, turn_id, runtime_id, model_id, kind, criticality, content_hash, content, created_at_ms
-                     FROM session_events
-                     WHERE session_id = ?2 AND event_id <= ?3
-                     ORDER BY event_id ASC",
-                    params![new_session_id.as_str(), source_session_id.as_str(), bound],
-                )
-                .map_err(|err| CoreError::Storage(format!("failed to copy forked events: {err}")))?
-            }
-            None => tx
-                .execute(
-                    "INSERT INTO session_events
-                        (session_id, turn_id, runtime_id, model_id, kind, criticality, content_hash, content, created_at_ms)
-                     SELECT ?1, turn_id, runtime_id, model_id, kind, criticality, content_hash, content, created_at_ms
-                     FROM session_events
-                     WHERE session_id = ?2
-                     ORDER BY event_id ASC",
-                    params![new_session_id.as_str(), source_session_id.as_str()],
-                )
-                .map_err(|err| CoreError::Storage(format!("failed to copy forked events: {err}")))?,
-        };
-
-        // Copy structured `task_state` while intentionally NOT cloning
-        // `runtime_sessions` or `checkpoints` (clean conservative handoff).
-        tx.execute(
-            "INSERT INTO task_state (task_id, session_id, title, status, updated_at_ms)
-             SELECT task_id, ?1, title, status, updated_at_ms
-             FROM task_state
-             WHERE session_id = ?2",
-            params![new_session_id.as_str(), source_session_id.as_str()],
-        )
-        .map_err(|err| CoreError::Storage(format!("failed to copy forked task_state: {err}")))?;
-
-        tx.commit().map_err(|err| {
-            CoreError::Storage(format!("failed to commit fork transaction: {err}"))
-        })?;
-
-        Ok(copied_events)
     }
 
     fn set_session_parent(
@@ -686,88 +621,47 @@ impl SessionStore for SqliteStore {
     }
 
     fn append_event(&self, event: &NewSessionEvent) -> Result<SessionEvent, CoreError> {
-        let conn = self.lock_conn()?;
-        let content_hash = ContentHash::from_bytes(event.content.as_bytes());
-        conn.execute(
-            "INSERT INTO session_events
-                (session_id, turn_id, runtime_id, model_id, kind, criticality, content_hash, content, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                event.session_id.as_str(),
-                event.turn_id.as_str(),
-                event.runtime_id.as_str(),
-                event.model_id.as_deref(),
-                event.kind.as_str(),
-                event.criticality.as_str(),
-                content_hash.as_str(),
-                &event.content,
-                event.created_at_ms,
-            ],
-        )
-        .map_err(|err| CoreError::Storage(format!("failed to append event: {err}")))?;
-
-        let raw_id = conn.last_insert_rowid();
-        let event_id = u64::try_from(raw_id)
-            .map_err(|_| CoreError::Storage("negative last_insert_rowid".to_owned()))?;
-
-        conn.execute(
-            "UPDATE sessions
-             SET updated_at_ms = CASE WHEN updated_at_ms < ?2 THEN ?2 ELSE updated_at_ms END
-             WHERE session_id = ?1",
-            params![event.session_id.as_str(), event.created_at_ms],
-        )
-        .map_err(|err| CoreError::Storage(format!("failed to update session timestamp: {err}")))?;
-
-        Ok(SessionEvent {
-            event_id: EventId(event_id),
-            session_id: event.session_id.clone(),
-            turn_id: event.turn_id.clone(),
-            runtime_id: event.runtime_id.clone(),
-            model_id: event.model_id.clone(),
-            kind: event.kind,
-            criticality: event.criticality,
-            content_hash,
-            content: event.content.clone(),
-            created_at_ms: event.created_at_ms,
-        })
+        self.append_event_with_blobs(event, &[])
     }
 
-    fn list_events_after(
+    fn append_event_with_blobs(
+        &self,
+        event: &NewSessionEvent,
+        blobs: &[PayloadBlob],
+    ) -> Result<SessionEvent, CoreError> {
+        events::append(&mut *self.lock_conn()?, event, blobs)
+    }
+
+    fn list_events_page(
         &self,
         session_id: &SessionId,
         after_event_id: Option<EventId>,
+        max_event_id: EventId,
+        limit: usize,
     ) -> Result<Vec<SessionEvent>, CoreError> {
-        let conn = self.lock_conn()?;
-        let threshold = i64::try_from(after_event_id.map(|id| id.0).unwrap_or(0))
-            .map_err(|_| CoreError::Storage("event_id overflow".to_owned()))?;
+        events::page(
+            &*self.lock_conn()?,
+            session_id,
+            after_event_id,
+            max_event_id,
+            limit,
+        )
+    }
 
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT event_id, session_id, turn_id, runtime_id, kind, criticality,
-                        content_hash, content, created_at_ms, model_id
-                 FROM session_events
-                 WHERE session_id = ?1 AND event_id > ?2
-                 ORDER BY event_id ASC
-                 LIMIT ?3",
-            )
-            .map_err(|err| CoreError::Storage(err.to_string()))?;
+    fn count_events(&self, session_id: &SessionId) -> Result<u64, CoreError> {
+        events::count(&*self.lock_conn()?, session_id)
+    }
 
-        let mut rows = stmt
-            .query(params![
-                session_id.as_str(),
-                threshold,
-                MAX_LIST_EVENTS_LIMIT
-            ])
-            .map_err(|err| CoreError::Storage(err.to_string()))?;
+    fn latest_event_id(&self, session_id: &SessionId) -> Result<Option<EventId>, CoreError> {
+        events::latest_id(&*self.lock_conn()?, session_id)
+    }
 
-        let mut out = Vec::new();
-        while let Some(row) = rows
-            .next()
-            .map_err(|err| CoreError::Storage(err.to_string()))?
-        {
-            out.push(map_event_row(row)?);
-        }
-        Ok(out)
+    fn history_bytes_up_to(
+        &self,
+        session_id: &SessionId,
+        max_event_id: EventId,
+    ) -> Result<u64, CoreError> {
+        events::history_bytes_up_to(&*self.lock_conn()?, session_id, max_event_id)
     }
 
     fn search_events(
@@ -849,20 +743,7 @@ impl SessionStore for SqliteStore {
         session_id: &SessionId,
         blob_hash: &ContentHash,
     ) -> Result<bool, CoreError> {
-        let conn = self.lock_conn()?;
-        let marker = format!("payload_ref:{}", blob_hash.as_str());
-        let found: Option<i64> = conn
-            .query_row(
-                "SELECT 1
-                 FROM session_events
-                 WHERE session_id = ?1 AND instr(content, ?2) > 0
-                 LIMIT 1",
-                params![session_id.as_str(), marker],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|err| CoreError::Storage(err.to_string()))?;
-        Ok(found.is_some())
+        events::owns_blob(&*self.lock_conn()?, session_id, blob_hash)
     }
 
     fn get_checkpoint(
@@ -906,7 +787,8 @@ impl SessionStore for SqliteStore {
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(session_id, runtime_id) DO UPDATE SET
                  last_confirmed_event_id = excluded.last_confirmed_event_id,
-                 updated_at_ms = excluded.updated_at_ms",
+                 updated_at_ms = excluded.updated_at_ms
+             WHERE excluded.last_confirmed_event_id >= checkpoints.last_confirmed_event_id",
             params![
                 checkpoint.session_id.as_str(),
                 checkpoint.runtime_id.as_str(),
@@ -916,6 +798,21 @@ impl SessionStore for SqliteStore {
         )
         .map_err(|err| CoreError::Storage(format!("failed to persist checkpoint: {err}")))?;
         Ok(())
+    }
+
+    fn reset_checkpoint(
+        &self,
+        session_id: &SessionId,
+        runtime_id: &RuntimeId,
+    ) -> Result<bool, CoreError> {
+        let conn = self.lock_conn()?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM checkpoints WHERE session_id = ?1 AND runtime_id = ?2",
+                params![session_id.as_str(), runtime_id.as_str()],
+            )
+            .map_err(|err| CoreError::storage("failed to reset checkpoint", err))?;
+        Ok(deleted > 0)
     }
 
     fn set_workspace_trust(
@@ -1240,59 +1137,32 @@ impl SessionStore for SqliteStore {
         }
     }
 
-    fn upsert_task(&self, task: &TaskItem) -> Result<(), CoreError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO task_state (task_id, session_id, title, status, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(session_id, task_id) DO UPDATE SET
-                 title = excluded.title,
-                 status = excluded.status,
-                 updated_at_ms = excluded.updated_at_ms",
-            params![
-                &task.task_id,
-                task.session_id.as_str(),
-                &task.title,
-                task.status.as_str(),
-                task.updated_at_ms,
-            ],
+    fn replace_plan(
+        &self,
+        session_id: &SessionId,
+        source_event_id: EventId,
+        steps: &[PlanStep],
+        updated_at_ms: i64,
+    ) -> Result<(), CoreError> {
+        tasks::replace_plan(
+            &mut *self.lock_conn()?,
+            session_id,
+            source_event_id,
+            steps,
+            updated_at_ms,
         )
-        .map_err(|err| CoreError::Storage(format!("failed to upsert task_state: {err}")))?;
-        Ok(())
+    }
+
+    fn record_blocked_task(
+        &self,
+        task: &TaskItem,
+        source_event_id: EventId,
+    ) -> Result<(), CoreError> {
+        tasks::record_blocked(&*self.lock_conn()?, task, source_event_id)
     }
 
     fn list_tasks(&self, session_id: &SessionId) -> Result<Vec<TaskItem>, CoreError> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT task_id, title, status, updated_at_ms
-                 FROM task_state
-                 WHERE session_id = ?1
-                 ORDER BY updated_at_ms ASC, task_id ASC",
-            )
-            .map_err(|err| CoreError::Storage(err.to_string()))?;
-        let mut rows = stmt
-            .query(params![session_id.as_str()])
-            .map_err(|err| CoreError::Storage(err.to_string()))?;
-
-        let mut out = Vec::new();
-        while let Some(row) = rows
-            .next()
-            .map_err(|err| CoreError::Storage(err.to_string()))?
-        {
-            let task_id: String = row.get(0).map_err(|e| CoreError::Storage(e.to_string()))?;
-            let title: String = row.get(1).map_err(|e| CoreError::Storage(e.to_string()))?;
-            let status_raw: String = row.get(2).map_err(|e| CoreError::Storage(e.to_string()))?;
-            let updated_at_ms: i64 = row.get(3).map_err(|e| CoreError::Storage(e.to_string()))?;
-            out.push(TaskItem {
-                task_id,
-                session_id: session_id.clone(),
-                title,
-                status: TaskStatus::parse(&status_raw)?,
-                updated_at_ms,
-            });
-        }
-        Ok(out)
+        tasks::list(&*self.lock_conn()?, session_id)
     }
 
     fn record_workspace_snapshot(
@@ -1302,8 +1172,8 @@ impl SessionStore for SqliteStore {
         let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO workspace_snapshots
-                (session_id, turn_id, git_head, git_status_summary, diff_stat, content_hash, recorded_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                (session_id, turn_id, git_head, git_status_summary, diff_stat, content_hash, recorded_at_ms, snapshot_truncated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 snapshot.session_id.as_str(),
                 snapshot.turn_id.as_str(),
@@ -1312,6 +1182,7 @@ impl SessionStore for SqliteStore {
                 &snapshot.diff_stat,
                 snapshot.content_hash.as_str(),
                 snapshot.recorded_at_ms,
+                snapshot.snapshot_truncated,
             ],
         )
         .map_err(|err| CoreError::Storage(format!("failed to record workspace_snapshot: {err}")))?;
@@ -1329,10 +1200,19 @@ impl SessionStore for SqliteStore {
         session_id: &SessionId,
     ) -> Result<Option<WorkspaceSnapshot>, CoreError> {
         let conn = self.lock_conn()?;
-        type SnapRow = (i64, String, Option<String>, String, String, String, i64);
+        type SnapRow = (
+            i64,
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            i64,
+            bool,
+        );
         let row: Option<SnapRow> = conn
             .query_row(
-                "SELECT snapshot_id, turn_id, git_head, git_status_summary, diff_stat, content_hash, recorded_at_ms
+                "SELECT snapshot_id, turn_id, git_head, git_status_summary, diff_stat, content_hash, recorded_at_ms, snapshot_truncated
                  FROM workspace_snapshots
                  WHERE session_id = ?1
                  ORDER BY snapshot_id DESC
@@ -1347,6 +1227,7 @@ impl SessionStore for SqliteStore {
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
+                        r.get(7)?,
                     ))
                 },
             )
@@ -1363,6 +1244,7 @@ impl SessionStore for SqliteStore {
                 diff_stat,
                 hash,
                 recorded_at_ms,
+                snapshot_truncated,
             )) => {
                 let snapshot_id = u64::try_from(raw_id)
                     .map_err(|_| CoreError::Storage("negative snapshot_id".to_owned()))?;
@@ -1374,28 +1256,11 @@ impl SessionStore for SqliteStore {
                     git_status_summary,
                     diff_stat,
                     content_hash: ContentHash::from_hex(hash)?,
+                    snapshot_truncated,
                     recorded_at_ms,
                 }))
             }
         }
-    }
-
-    fn put_payload_blob(&self, blob: &PayloadBlob) -> Result<(), CoreError> {
-        let conn = self.lock_conn()?;
-        let byte_len = i64::try_from(blob.content_bytes.len())
-            .map_err(|_| CoreError::Storage("payload blob length overflow".to_owned()))?;
-        conn.execute(
-            "INSERT OR IGNORE INTO payload_blobs (blob_hash, content_bytes, byte_len, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                blob.blob_hash.as_str(),
-                &blob.content_bytes,
-                byte_len,
-                blob.created_at_ms,
-            ],
-        )
-        .map_err(|err| CoreError::Storage(format!("failed to store payload_blob: {err}")))?;
-        Ok(())
     }
 
     fn get_payload_blob(&self, blob_hash: &ContentHash) -> Result<Option<PayloadBlob>, CoreError> {

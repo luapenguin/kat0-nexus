@@ -2,6 +2,7 @@
 
 //! `kat0-nexus session` subcommand handler (`list`, `show`, `trace`).
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -9,7 +10,7 @@ use clap::Subcommand;
 use kat0_nexus_acp::{DebugTraceRecord, read_session_trace_records};
 use kat0_nexus_context::count_tokens;
 use kat0_nexus_core::error::CoreError;
-use kat0_nexus_core::session::{RuntimeId, SessionId};
+use kat0_nexus_core::session::{RuntimeId, SessionEvent, SessionId};
 use kat0_nexus_store::AsyncSqliteStore;
 
 use crate::paths::{AppPaths, truncate_utf8_preview};
@@ -92,7 +93,7 @@ async fn format_session_show(
     let tasks = store.list_tasks(session_id.clone()).await?;
     let snapshot = store.latest_workspace_snapshot(session_id.clone()).await?;
     let metrics = store.list_token_metrics(session_id.clone()).await?;
-    let events = store.list_events_after(session_id.clone(), None).await?;
+    let events = load_event_tail(store, session_id, limit).await?;
 
     let mut out = String::new();
     out.push_str(&format!("Session: {session_id}\n"));
@@ -109,7 +110,7 @@ async fn format_session_show(
     append_tasks_section(&mut out, &tasks);
     append_snapshot_section(&mut out, snapshot.as_ref());
     append_metrics_section(&mut out, &metrics);
-    append_events_section(&mut out, events, limit);
+    append_events_section(&mut out, events);
 
     Ok(out)
 }
@@ -225,19 +226,42 @@ fn append_metrics_section(
     }
 }
 
-fn append_events_section(
-    out: &mut String,
-    events: Vec<kat0_nexus_core::session::SessionEvent>,
+/// Most recent events of a session plus the totals of its whole history.
+struct EventTail {
+    recent: VecDeque<SessionEvent>,
+    total_events: u64,
+    est_tokens: usize,
+}
+
+/// Reads the history page by page, keeping only its last `limit` events.
+async fn load_event_tail(
+    store: &AsyncSqliteStore,
+    session_id: &SessionId,
     limit: usize,
-) {
-    let total_events = events.len();
-    let est_tokens: usize = events.iter().map(|e| count_tokens(&e.content)).sum();
-    let skip = total_events.saturating_sub(limit);
+) -> Result<EventTail, CoreError> {
+    let mut pages = store.event_pages(session_id.clone(), None).await?;
+    let mut tail = EventTail {
+        recent: VecDeque::new(),
+        total_events: store.count_events(session_id.clone()).await?,
+        est_tokens: 0,
+    };
+    while let Some(page) = pages.next_page().await? {
+        tail.est_tokens += page.iter().map(|e| count_tokens(&e.content)).sum::<usize>();
+        tail.recent.extend(page);
+        let excess = tail.recent.len().saturating_sub(limit);
+        tail.recent.drain(..excess);
+    }
+    Ok(tail)
+}
+
+fn append_events_section(out: &mut String, events: EventTail) {
     out.push_str(&format!(
-        "Events (showing {} of {total_events}, ~{est_tokens} est. tokens):\n",
-        total_events - skip
+        "Events (showing {} of {}, ~{} est. tokens):\n",
+        events.recent.len(),
+        events.total_events,
+        events.est_tokens
     ));
-    for ev in events.into_iter().skip(skip) {
+    for ev in events.recent {
         let single_line = ev.content.replace(['\r', '\n'], " ");
         let preview = truncate_utf8_preview(&single_line, 120);
         let origin_label = format_runtime_model(&ev.runtime_id, ev.model_id.as_deref());
@@ -348,13 +372,16 @@ mod tests {
             })
             .await?;
         store
-            .upsert_task(TaskItem {
-                task_id: "t-1".to_owned(),
-                session_id: sid.clone(),
-                title: "Verify handoff".to_owned(),
-                status: TaskStatus::InProgress,
-                updated_at_ms: 1_700_000_000_040,
-            })
+            .record_blocked_task(
+                TaskItem {
+                    task_id: "t-1".to_owned(),
+                    session_id: sid.clone(),
+                    title: "Verify handoff".to_owned(),
+                    status: TaskStatus::Blocked,
+                    updated_at_ms: 1_700_000_000_040,
+                },
+                ev.event_id,
+            )
             .await?;
         store
             .record_workspace_snapshot(WorkspaceSnapshot::new(
@@ -372,7 +399,7 @@ mod tests {
         assert!(rendered.contains("Workspace: /workspace/demo"));
         assert!(rendered.contains("codex -> thread-42 [active]"));
         assert!(rendered.contains("codex -> event #1"));
-        assert!(rendered.contains("[in_progress] t-1: Verify handoff"));
+        assert!(rendered.contains("[blocked] t-1: Verify handoff"));
         assert!(rendered.contains("HEAD: deadbee"));
         assert!(rendered.contains("Implement session show"));
         Ok(())

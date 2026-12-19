@@ -11,11 +11,11 @@ use kat0_nexus_core::mcp::McpToolGrant;
 use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, PermissionAuditRecord, TrustScope, WorkspaceTrustRecord,
 };
-use kat0_nexus_core::runtime::{BoxFuture, CachedCatalogRecord, NativeSessionHandle};
+use kat0_nexus_core::runtime::{BoxFuture, CachedCatalogRecord, NativeSessionHandle, PlanStep};
 use kat0_nexus_core::session::{
-    Checkpoint, ContentHash, EventId, OpaqueListCursor, PayloadBlob, RuntimeId,
-    RuntimeSessionStatus, SessionEvent, SessionId, SessionListPage, SessionSummary, SessionTitle,
-    TaskItem, TokenMetricRecord, WorkspaceSnapshot,
+    Checkpoint, ContentHash, EventId, MAX_EVENT_PAGE_SIZE, OpaqueListCursor, PayloadBlob,
+    RuntimeId, RuntimeSessionStatus, SessionEvent, SessionId, SessionListPage, SessionSummary,
+    SessionTitle, TaskItem, TokenMetricRecord, WorkspaceSnapshot,
 };
 use kat0_nexus_core::traits::{
     CatalogCache, McpGrantStore, NewSessionEvent, SessionRecallStore, SessionStore,
@@ -135,13 +135,82 @@ impl AsyncSqliteStore {
         self.run(move |s| s.append_event(&event)).await
     }
 
-    /// Lists all events in `session_id` strictly after `after_event_id`.
+    /// Appends an event and the payload blobs spilled from it in a single transaction,
+    /// granting the event's session access to them.
+    pub async fn append_event_with_blobs(
+        &self,
+        event: NewSessionEvent,
+        blobs: Vec<PayloadBlob>,
+    ) -> Result<SessionEvent, CoreError> {
+        self.run(move |s| s.append_event_with_blobs(&event, &blobs))
+            .await
+    }
+
+    /// Returns one ascending page of events after `after_event_id` and up to
+    /// `max_event_id` inclusive, capped at [`MAX_EVENT_PAGE_SIZE`].
+    pub async fn list_events_page(
+        &self,
+        session_id: SessionId,
+        after_event_id: Option<EventId>,
+        max_event_id: EventId,
+        limit: usize,
+    ) -> Result<Vec<SessionEvent>, CoreError> {
+        self.run(move |s| s.list_events_page(&session_id, after_event_id, max_event_id, limit))
+            .await
+    }
+
+    /// Returns a pager over the events of `session_id` strictly after `after_event_id`
+    /// that exist when the call starts.
+    pub async fn event_pages(
+        &self,
+        session_id: SessionId,
+        after_event_id: Option<EventId>,
+    ) -> Result<EventPages, CoreError> {
+        let max_event_id = self.latest_event_id(session_id.clone()).await?;
+        Ok(EventPages {
+            store: self.clone(),
+            session_id,
+            after_event_id,
+            max_event_id,
+        })
+    }
+
+    /// Collects every page of [`Self::event_pages`], for callers that need all the
+    /// events at once.
     pub async fn list_events_after(
         &self,
         session_id: SessionId,
         after_event_id: Option<EventId>,
     ) -> Result<Vec<SessionEvent>, CoreError> {
-        self.run(move |s| s.list_events_after(&session_id, after_event_id))
+        let mut pages = self.event_pages(session_id, after_event_id).await?;
+        let mut events = Vec::new();
+        while let Some(page) = pages.next_page().await? {
+            events.extend(page);
+        }
+        Ok(events)
+    }
+
+    /// Counts all events persisted in `session_id`.
+    pub async fn count_events(&self, session_id: SessionId) -> Result<u64, CoreError> {
+        self.run(move |s| s.count_events(&session_id)).await
+    }
+
+    /// Returns the identifier of the newest event in `session_id`, if any.
+    pub async fn latest_event_id(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<EventId>, CoreError> {
+        self.run(move |s| s.latest_event_id(&session_id)).await
+    }
+
+    /// Returns the content size in bytes of the conversation events up to
+    /// `max_event_id` inclusive, excluding handoffs and permission decisions.
+    pub async fn history_bytes_up_to(
+        &self,
+        session_id: SessionId,
+        max_event_id: EventId,
+    ) -> Result<u64, CoreError> {
+        self.run(move |s| s.history_bytes_up_to(&session_id, max_event_id))
             .await
     }
 
@@ -159,7 +228,7 @@ impl AsyncSqliteStore {
             .await
     }
 
-    /// Returns `true` when `session_id` has an event referencing `[payload_ref:<blob_hash>]`.
+    /// Returns `true` when `blob_hash` was spilled from an event owned by `session_id`.
     pub async fn session_references_blob(
         &self,
         session_id: SessionId,
@@ -179,9 +248,19 @@ impl AsyncSqliteStore {
             .await
     }
 
-    /// Persists a confirmed checkpoint for `(session_id, runtime_id)`.
+    /// Advances the confirmed checkpoint for `(session_id, runtime_id)`; older ones are ignored.
     pub async fn set_checkpoint(&self, checkpoint: Checkpoint) -> Result<(), CoreError> {
         self.run(move |s| s.set_checkpoint(&checkpoint)).await
+    }
+
+    /// Discards the checkpoint for `(session_id, runtime_id)`, returning `true` if one existed.
+    pub async fn reset_checkpoint(
+        &self,
+        session_id: SessionId,
+        runtime_id: RuntimeId,
+    ) -> Result<bool, CoreError> {
+        self.run(move |s| s.reset_checkpoint(&session_id, &runtime_id))
+            .await
     }
 
     /// Persists or updates workspace trust isolated from LLM context tables.
@@ -280,12 +359,30 @@ impl AsyncSqliteStore {
             .await
     }
 
-    /// Persists or updates a structured task item in `task_state`.
-    pub async fn upsert_task(&self, task: TaskItem) -> Result<(), CoreError> {
-        self.run(move |s| s.upsert_task(&task)).await
+    /// Atomically replaces the plan of `session_id`, in force since `source_event_id`.
+    /// An empty plan clears the previous one; blocked tasks are unaffected.
+    pub async fn replace_plan(
+        &self,
+        session_id: SessionId,
+        source_event_id: EventId,
+        steps: Vec<PlanStep>,
+        updated_at_ms: i64,
+    ) -> Result<(), CoreError> {
+        self.run(move |s| s.replace_plan(&session_id, source_event_id, &steps, updated_at_ms))
+            .await
     }
 
-    /// Lists all structured tasks for `session_id`.
+    /// Persists or updates a blocked task, tracked independently from the plan.
+    pub async fn record_blocked_task(
+        &self,
+        task: TaskItem,
+        source_event_id: EventId,
+    ) -> Result<(), CoreError> {
+        self.run(move |s| s.record_blocked_task(&task, source_event_id))
+            .await
+    }
+
+    /// Lists the plan of `session_id` in step order, followed by its blocked tasks.
     pub async fn list_tasks(&self, session_id: SessionId) -> Result<Vec<TaskItem>, CoreError> {
         self.run(move |s| s.list_tasks(&session_id)).await
     }
@@ -306,11 +403,6 @@ impl AsyncSqliteStore {
     ) -> Result<Option<WorkspaceSnapshot>, CoreError> {
         self.run(move |s| s.latest_workspace_snapshot(&session_id))
             .await
-    }
-
-    /// Stores a large redacted payload blob indexed by BLAKE3 hash.
-    pub async fn put_payload_blob(&self, blob: PayloadBlob) -> Result<(), CoreError> {
-        self.run(move |s| s.put_payload_blob(&blob)).await
     }
 
     /// Fetches a stored payload blob by its BLAKE3 hash.
@@ -480,6 +572,41 @@ impl AsyncSqliteStore {
     ) -> Result<Vec<SessionId>, CoreError> {
         self.run(move |s| s.list_child_sessions(&parent_session_id))
             .await
+    }
+}
+
+/// Pager over the events of a session up to a bound fixed when it was created.
+///
+/// The worker is free between pages, so other operations can interleave.
+#[derive(Debug)]
+pub struct EventPages {
+    store: AsyncSqliteStore,
+    session_id: SessionId,
+    after_event_id: Option<EventId>,
+    /// `None` once there is nothing left to read.
+    max_event_id: Option<EventId>,
+}
+
+impl EventPages {
+    /// Returns the next non-empty ascending page, or `None` after the last one.
+    pub async fn next_page(&mut self) -> Result<Option<Vec<SessionEvent>>, CoreError> {
+        let Some(max_event_id) = self.max_event_id else {
+            return Ok(None);
+        };
+        let page = self
+            .store
+            .list_events_page(
+                self.session_id.clone(),
+                self.after_event_id,
+                max_event_id,
+                MAX_EVENT_PAGE_SIZE,
+            )
+            .await?;
+        if page.len() < MAX_EVENT_PAGE_SIZE {
+            self.max_event_id = None;
+        }
+        self.after_event_id = page.last().map(|event| event.event_id);
+        Ok((!page.is_empty()).then_some(page))
     }
 }
 

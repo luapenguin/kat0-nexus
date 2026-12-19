@@ -3,10 +3,10 @@
 //! FTS5 search, payload blob isolation, tasks/snapshots, and session fork tests.
 
 use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
-use kat0_nexus_core::runtime::NativeSessionHandle;
+use kat0_nexus_core::runtime::{NativeSessionHandle, PlanStep, PlanStepPriority};
 use kat0_nexus_core::session::{
     Checkpoint, Criticality, EventId, EventKind, PayloadBlob, RuntimeId, RuntimeSessionStatus,
-    SessionId, SessionTitle, TaskItem, TaskStatus, TurnId, WorkspaceSnapshot,
+    SessionId, SessionTitle, TaskStatus, TurnId, WorkspaceSnapshot,
 };
 use kat0_nexus_core::traits::NewSessionEvent;
 use kat0_nexus_store::AsyncSqliteStore;
@@ -27,13 +27,16 @@ async fn tasks_workspace_snapshots_blobs_and_sanitized_fts5_roundtrip()
     );
 
     store
-        .upsert_task(TaskItem {
-            task_id: "task-1".to_owned(),
-            session_id: session_id.clone(),
-            title: "Implement workspace drift detector".to_owned(),
-            status: TaskStatus::InProgress,
-            updated_at_ms: 1100,
-        })
+        .replace_plan(
+            session_id.clone(),
+            EventId(0),
+            vec![PlanStep {
+                content: "Implement workspace drift detector".to_owned(),
+                priority: PlanStepPriority::Medium,
+                status: TaskStatus::InProgress,
+            }],
+            1100,
+        )
         .await?;
     let tasks = store.list_tasks(session_id.clone()).await?;
     assert_eq!(tasks.len(), 1);
@@ -57,21 +60,22 @@ async fn tasks_workspace_snapshots_blobs_and_sanitized_fts5_roundtrip()
 
     let blob = PayloadBlob::from_bytes(b"very large tool output payload".to_vec(), 1300);
     let blob_hash = blob.blob_hash.clone();
-    store.put_payload_blob(blob.clone()).await?;
-    assert_eq!(store.get_payload_blob(blob_hash).await?, Some(blob));
-
     store
-        .append_event(NewSessionEvent {
-            session_id: session_id.clone(),
-            turn_id: TurnId::new("turn-1")?,
-            runtime_id: codex.clone(),
-            model_id: None,
-            kind: EventKind::UserPrompt,
-            criticality: Criticality::Critical,
-            content: "Fix kat0-nexus::session/load (fts5)* query".to_owned(),
-            created_at_ms: 1400,
-        })
+        .append_event_with_blobs(
+            NewSessionEvent {
+                session_id: session_id.clone(),
+                turn_id: TurnId::new("turn-1")?,
+                runtime_id: codex.clone(),
+                model_id: None,
+                kind: EventKind::UserPrompt,
+                criticality: Criticality::Critical,
+                content: "Fix kat0-nexus::session/load (fts5)* query".to_owned(),
+                created_at_ms: 1400,
+            },
+            vec![blob.clone()],
+        )
         .await?;
+    assert_eq!(store.get_payload_blob(blob_hash).await?, Some(blob));
 
     // Special FTS5 operators in raw queries must never fail.
     let hits = store
@@ -160,18 +164,20 @@ async fn fts5_v4_porter_unicode61_stopwords_technical_anchors_and_blob_isolation
 
     let blob = PayloadBlob::from_bytes(b"secret-safe-log".to_vec(), 1004);
     let blob_hash = blob.blob_hash.clone();
-    store.put_payload_blob(blob).await?;
     let _ev4 = store
-        .append_event(NewSessionEvent {
-            session_id: s1.clone(),
-            turn_id: TurnId::new("t4")?,
-            runtime_id: codex,
-            model_id: None,
-            kind: EventKind::ToolResult,
-            criticality: Criticality::Compressible,
-            content: format!("spilled log [payload_ref:{}]", blob_hash.as_str()),
-            created_at_ms: 1005,
-        })
+        .append_event_with_blobs(
+            NewSessionEvent {
+                session_id: s1.clone(),
+                turn_id: TurnId::new("t4")?,
+                runtime_id: codex,
+                model_id: None,
+                kind: EventKind::ToolResult,
+                criticality: Criticality::Compressible,
+                content: format!("spilled log [payload_ref:{}]", blob_hash.as_str()),
+                created_at_ms: 1005,
+            },
+            vec![blob],
+        )
         .await?;
 
     let hits = store
@@ -216,19 +222,21 @@ async fn fork_session_copies_events_tasks_and_blob_refs_without_cloning_runtime_
 
     let blob = PayloadBlob::from_bytes(b"large diff payload".to_vec(), 1_002);
     let blob_hash = blob.blob_hash.clone();
-    store.put_payload_blob(blob).await?;
 
     let ev1 = store
-        .append_event(NewSessionEvent {
-            session_id: parent.clone(),
-            turn_id: TurnId::new("t-1")?,
-            runtime_id: codex.clone(),
-            model_id: Some("gpt-5.3".to_owned()),
-            kind: EventKind::UserPrompt,
-            criticality: Criticality::Critical,
-            content: format!("First prompt payload_ref:{}", blob_hash.as_str()),
-            created_at_ms: 1_003,
-        })
+        .append_event_with_blobs(
+            NewSessionEvent {
+                session_id: parent.clone(),
+                turn_id: TurnId::new("t-1")?,
+                runtime_id: codex.clone(),
+                model_id: Some("gpt-5.3".to_owned()),
+                kind: EventKind::UserPrompt,
+                criticality: Criticality::Critical,
+                content: format!("First prompt payload_ref:{}", blob_hash.as_str()),
+                created_at_ms: 1_003,
+            },
+            vec![blob],
+        )
         .await?;
     let ev2 = store
         .append_event(NewSessionEvent {
@@ -243,13 +251,16 @@ async fn fork_session_copies_events_tasks_and_blob_refs_without_cloning_runtime_
         })
         .await?;
     store
-        .upsert_task(TaskItem {
-            task_id: "task-1".to_owned(),
-            session_id: parent.clone(),
-            title: "Verify fork".to_owned(),
-            status: TaskStatus::InProgress,
-            updated_at_ms: 1_005,
-        })
+        .replace_plan(
+            parent.clone(),
+            EventId(1),
+            vec![PlanStep {
+                content: "Verify fork".to_owned(),
+                priority: PlanStepPriority::Medium,
+                status: TaskStatus::InProgress,
+            }],
+            1_005,
+        )
         .await?;
     store
         .upsert_runtime_session(

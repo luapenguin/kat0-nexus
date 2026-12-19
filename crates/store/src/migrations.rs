@@ -7,7 +7,7 @@ use kat0_nexus_core::time::now_epoch_ms;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 /// Latest SQLite schema version supported by this build.
-pub(crate) const LATEST_SCHEMA_VERSION: u32 = 8;
+pub(crate) const LATEST_SCHEMA_VERSION: u32 = 9;
 
 /// DDL creating the `schema_migrations` ledger table.
 const SCHEMA_MIGRATIONS_DDL: &str = r#"
@@ -254,6 +254,63 @@ CREATE INDEX IF NOT EXISTS idx_permission_audit_workspace
     ON permission_audit(workspace_root, audit_id DESC);
 "#;
 
+/// Adds payload ownership links, ordered plans with per-event snapshots, and the
+/// workspace snapshot truncation flag.
+///
+/// V8 stores blobs globally and keeps references in event text. Since event text
+/// cannot establish ownership, legacy events and blobs are preserved without
+/// granting access. New spills link the session and blob in the event transaction.
+const MIGRATION_V9: &str = r#"
+CREATE TABLE session_blob_links (
+    session_id TEXT NOT NULL,
+    event_id INTEGER,
+    blob_hash TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (session_id, blob_hash),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id),
+    FOREIGN KEY (blob_hash) REFERENCES payload_blobs(blob_hash)
+);
+
+CREATE INDEX idx_session_blob_links_hash
+    ON session_blob_links(blob_hash);
+
+ALTER TABLE task_state ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE task_state ADD COLUMN source_event_id INTEGER;
+ALTER TABLE task_state ADD COLUMN task_kind TEXT NOT NULL DEFAULT 'plan';
+
+UPDATE task_state
+SET task_kind = CASE WHEN task_id GLOB 'open-*' THEN 'blocked' ELSE 'plan' END,
+    position = CASE WHEN task_id GLOB 'plan-[0-9]*' THEN CAST(substr(task_id, 6) AS INTEGER) ELSE 0 END,
+    source_event_id = COALESCE(
+        (SELECT MAX(se.event_id) FROM session_events se WHERE se.session_id = task_state.session_id),
+        0
+    );
+
+-- A cleared plan is kept as a single row without task, so that the latest snapshot
+-- at a given event is always the one in force.
+CREATE TABLE plan_snapshots (
+    session_id TEXT NOT NULL,
+    event_id INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    task_id TEXT,
+    title TEXT,
+    status TEXT,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (session_id, event_id, position),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id),
+    CHECK ((task_id IS NULL) = (title IS NULL) AND (task_id IS NULL) = (status IS NULL))
+);
+
+INSERT INTO plan_snapshots (session_id, event_id, position, task_id, title, status, updated_at_ms)
+SELECT session_id, source_event_id,
+       ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY position, updated_at_ms, task_id),
+       task_id, title, status, updated_at_ms
+FROM task_state
+WHERE task_kind = 'plan';
+
+ALTER TABLE workspace_snapshots ADD COLUMN snapshot_truncated INTEGER NOT NULL DEFAULT 0;
+"#;
+
 const MIGRATIONS: &[(u32, &str)] = &[
     (1, MIGRATION_V1),
     (2, MIGRATION_V2),
@@ -263,6 +320,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (6, MIGRATION_V6),
     (7, MIGRATION_V7),
     (8, MIGRATION_V8),
+    (9, MIGRATION_V9),
 ];
 
 /// Applies pending SQLite schema migrations atomically up to [`LATEST_SCHEMA_VERSION`]
@@ -310,4 +368,131 @@ pub(crate) fn apply_migrations(conn: &mut Connection) -> Result<(), CoreError> {
         .map_err(|err| CoreError::storage("failed to commit migrations", err))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// Builds a database exactly as a v8 release left it.
+    fn v8_database() -> Result<Connection, Box<dyn std::error::Error>> {
+        let conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.execute_batch(SCHEMA_MIGRATIONS_DDL)?;
+        for &(version, sql) in MIGRATIONS.iter().filter(|(version, _)| *version <= 8) {
+            conn.execute_batch(sql)?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 1)",
+                params![version],
+            )?;
+        }
+        Ok(conn)
+    }
+
+    fn insert_event(conn: &Connection, session: &str, content: &str) -> rusqlite::Result<i64> {
+        conn.execute(
+            "INSERT INTO session_events
+                (session_id, turn_id, runtime_id, kind, criticality, content_hash, content, created_at_ms)
+             VALUES (?1, 't', 'codex', 'tool_result', 'compressible', 'h', ?2, 10)",
+            params![session, content],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    #[test]
+    fn v8_to_v9_preserves_legacy_payloads_without_inferring_ownership_from_text() -> TestResult {
+        use kat0_nexus_core::session::PayloadBlob;
+
+        let mut conn = v8_database()?;
+        let blob = PayloadBlob::from_bytes(b"legacy payload".to_vec(), 1);
+        let hash = blob.blob_hash.as_str();
+        let reference = format!("[payload_ref:{hash}]");
+        for session in ["first", "second"] {
+            conn.execute(
+                "INSERT INTO sessions (session_id, created_at_ms, updated_at_ms) VALUES (?1, 1, 1)",
+                params![session],
+            )?;
+            insert_event(&conn, session, &reference)?;
+        }
+        conn.execute(
+            "INSERT INTO payload_blobs (blob_hash, content_bytes, byte_len, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                hash,
+                blob.content_bytes,
+                i64::try_from(blob.content_bytes.len())?,
+                blob.created_at_ms
+            ],
+        )?;
+
+        apply_migrations(&mut conn)?;
+
+        let grants: i64 = conn.query_row("SELECT COUNT(*) FROM session_blob_links", [], |row| {
+            row.get(0)
+        })?;
+        assert_eq!(grants, 0);
+        let stored_blob: Vec<u8> = conn.query_row(
+            "SELECT content_bytes FROM payload_blobs WHERE blob_hash = ?1",
+            params![hash],
+            |row| row.get(0),
+        )?;
+        assert_eq!(stored_blob, blob.content_bytes);
+        let preserved_events: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM session_events WHERE content = ?1",
+            params![reference],
+            |row| row.get(0),
+        )?;
+        assert_eq!(preserved_events, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn v8_to_v9_orders_plan_steps_and_separates_blocked_tasks() -> TestResult {
+        let mut conn = v8_database()?;
+        conn.execute(
+            "INSERT INTO sessions (session_id, created_at_ms, updated_at_ms) VALUES ('s', 1, 1)",
+            [],
+        )?;
+        let latest = insert_event(&conn, "s", "prompt")?;
+        for task_id in ["plan-10", "plan-2", "open-turn-1"] {
+            conn.execute(
+                "INSERT INTO task_state (task_id, session_id, title, status, updated_at_ms)
+                 VALUES (?1, 's', 'title', 'blocked', 5)",
+                params![task_id],
+            )?;
+        }
+
+        apply_migrations(&mut conn)?;
+        // A second run over an up-to-date database must be a no-op.
+        apply_migrations(&mut conn)?;
+
+        let tasks = conn
+            .prepare(
+                "SELECT task_id, task_kind, source_event_id FROM task_state
+                 ORDER BY task_kind DESC, position",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<(String, String, i64)>>>()?;
+        assert_eq!(
+            tasks,
+            [
+                ("plan-2".to_owned(), "plan".to_owned(), latest),
+                ("plan-10".to_owned(), "plan".to_owned(), latest),
+                ("open-turn-1".to_owned(), "blocked".to_owned(), latest),
+            ]
+        );
+        let snapshot = conn
+            .prepare("SELECT task_id FROM plan_snapshots WHERE event_id = ?1 ORDER BY position")?
+            .query_map(params![latest], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        assert_eq!(snapshot, ["plan-2", "plan-10"]);
+        let version: u32 =
+            conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(version, LATEST_SCHEMA_VERSION);
+        Ok(())
+    }
 }

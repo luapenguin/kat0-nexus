@@ -4,6 +4,22 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+### Security
+- A `payload_ref` resolves only in sessions that stored the payload or were forked from one that did. Quoting another session's hash in a message no longer grants access to it, neither through `resolve_payload_ref` nor in handoffs.
+
+### Changed
+- The SQLite schema moves to v9. Existing databases are upgraded in one transaction when first opened and can no longer be opened by earlier versions. Migration preserves legacy events and blobs. Legacy payload references remain visible in history, and resolving them requires a recorded ownership link. V8 stored no such links.
+- Handoffs read only the events after the checkpoint. The tokens saved by a checkpoint are now estimated from the size of the confirmed history.
+
+### Fixed
+- Sessions with more than 10,000 events are no longer truncated in handoffs, `session/load`, `/nexus-handoff`, or `kat0-nexus session show`.
+- A new plan replaces the previous one completely, an empty plan clears it, and steps keep their numeric order.
+- `session/fork` at an earlier event restores the plan that was in force at that event instead of the latest one.
+- Turn identifiers stay unique across restarts, so unfinished turns no longer overwrite each other.
+- Checkpoints never move backwards, except when a new native session replaces a lost one.
+- Workspace drift detects edits that leave the size of the diff unchanged.
+- `resolve_payload_ref` reports the minimum `max_bytes` when the limit is smaller than the next character, instead of returning an empty page that never advances.
+
 ## [0.1.1] - 2026-12-19
 
 ### Security

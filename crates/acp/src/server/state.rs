@@ -152,7 +152,6 @@ pub(crate) struct ServerState {
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) db_path: Option<PathBuf>,
     pub(crate) next_session_seq: AtomicU64,
-    pub(crate) next_turn_seq: AtomicU64,
     pub(crate) next_compaction_seq: AtomicU64,
 }
 
@@ -193,7 +192,6 @@ impl ServerState {
             config_path,
             db_path,
             next_session_seq: AtomicU64::new(1),
-            next_turn_seq: AtomicU64::new(1),
             next_compaction_seq: AtomicU64::new(1),
         }
     }

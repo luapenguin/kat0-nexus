@@ -344,11 +344,6 @@ async fn render_handoff(
         )
     };
 
-    let events = state
-        .store
-        .list_events_after(session_id.clone(), None)
-        .await
-        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
     let tasks = state
         .store
         .list_tasks(session_id.clone())
@@ -363,17 +358,16 @@ async fn render_handoff(
         None => None,
     };
 
-    let min_confirmed = checkpoint
-        .as_ref()
-        .map(|cp| cp.last_confirmed_event_id.0)
-        .unwrap_or(0);
-    let pending_contents: Vec<String> = events
-        .iter()
-        .filter(|ev| {
-            ev.event_id.0 > min_confirmed
-                && !matches!(ev.kind, EventKind::Handoff | EventKind::PermissionDecision)
-        })
-        .map(|ev| ev.content.clone())
+    let confirmed_through = checkpoint.as_ref().map(|cp| cp.last_confirmed_event_id);
+    let min_confirmed = confirmed_through.map_or(0, |event_id| event_id.0);
+    let pending_contents: Vec<String> = state
+        .store
+        .list_events_after(session_id.clone(), confirmed_through)
+        .await
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?
+        .into_iter()
+        .filter(|ev| !matches!(ev.kind, EventKind::Handoff | EventKind::PermissionDecision))
+        .map(|ev| ev.content)
         .collect();
     let pending_count = pending_contents.len();
     let est_tokens: usize = tokio::task::spawn_blocking(move || {

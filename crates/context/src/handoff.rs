@@ -36,7 +36,8 @@ pub struct HandoffInput<'a> {
     /// Last confirmed checkpoint for `target_runtime` (`None` triggers
     /// conservative full reconstruction).
     pub checkpoint: Option<&'a Checkpoint>,
-    /// Chronologically ordered events from the logical session.
+    /// Chronologically ordered events from the logical session. Events at or before
+    /// `checkpoint` may be omitted when `confirmed_history_tokens` accounts for them.
     pub events: &'a [SessionEvent],
     /// Structured task items rendered verbatim inside `<task_state>`.
     pub tasks: &'a [TaskItem],
@@ -46,9 +47,9 @@ pub struct HandoffInput<'a> {
     pub retrieved_events: &'a [SessionEvent],
     /// References to spilled large outputs stored in `payload_blobs`.
     pub tool_output_refs: &'a [ToolOutputRef],
-    /// Optional explicit baseline token count (defaults to all non-handoff/non-permission
-    /// events in `events` plus spilled payload and progressive MCP overhead).
-    pub baseline_full_history_tokens: Option<usize>,
+    /// Estimated tokens of confirmed history omitted from `events`, counted as saved
+    /// by the checkpoint (`0` when `events` holds the whole history).
+    pub confirmed_history_tokens: usize,
     /// Tokens avoided by spilling oversized tool payloads to `payload_blobs`.
     pub spilled_payload_saved_tokens: usize,
     /// Tokens avoided by progressive MCP tool discovery vs full schema injection.
@@ -263,13 +264,10 @@ impl HandoffBuilder {
             .last()
             .map(|block| block.event_id);
 
-        let baseline_full_history_tokens =
-            input.baseline_full_history_tokens.unwrap_or_else(|| {
-                delta
-                    .full_history_tokens
-                    .saturating_add(input.spilled_payload_saved_tokens)
-                    .saturating_add(input.mcp_progressive_saved_tokens)
-            });
+        let baseline_full_history_tokens = delta
+            .full_history_tokens
+            .saturating_add(input.spilled_payload_saved_tokens)
+            .saturating_add(input.mcp_progressive_saved_tokens);
 
         HandoffPackage {
             session_id: input.session_id,
@@ -308,7 +306,11 @@ impl HandoffBuilder {
             HashMap::new()
         };
 
-        let mut delta = Delta::default();
+        let mut delta = Delta {
+            full_history_tokens: input.confirmed_history_tokens,
+            checkpoint_saved_tokens: input.confirmed_history_tokens,
+            ..Delta::default()
+        };
         for event in input.events.iter().filter(|event| is_transferable(event)) {
             let event_tokens = count_tokens(&event.content);
             delta.full_history_tokens = delta.full_history_tokens.saturating_add(event_tokens);

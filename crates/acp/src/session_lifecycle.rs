@@ -26,7 +26,7 @@ use crate::config_options::{SessionSelection, build_config_options_json};
 use crate::errors::core_to_rpc;
 use crate::server::{
     LogicalSessionState, ServerState, canonicalize_cwd, process_client_forwarded_mcp_state,
-    random_session_nonce,
+    random_id_nonce,
 };
 use crate::updates::emit_usage_update;
 
@@ -546,7 +546,7 @@ pub(crate) async fn handle_session_fork(
     let up_to_event_id = cursor_cutoff.or(explicit_cutoff);
 
     let seq = state.next_session_seq.fetch_add(1, Ordering::Relaxed);
-    let nonce = random_session_nonce().map_err(|err| core_to_rpc(&err, &state.redactor))?;
+    let nonce = random_id_nonce().map_err(|err| core_to_rpc(&err, &state.redactor))?;
     let new_session_id = SessionId::new(format!("nexus-s{seq}-{}-{nonce}", now_epoch_ms()))
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 

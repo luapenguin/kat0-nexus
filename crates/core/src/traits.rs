@@ -9,7 +9,7 @@ use crate::mcp::McpToolGrant;
 use crate::permissions::{
     CanonicalWorkspaceRoot, PermissionAuditRecord, TrustScope, WorkspaceTrustRecord,
 };
-use crate::runtime::{BoxFuture, CachedCatalogRecord, NativeSessionHandle};
+use crate::runtime::{BoxFuture, CachedCatalogRecord, NativeSessionHandle, PlanStep};
 use crate::session::{
     Checkpoint, ContentHash, EventId, OpaqueListCursor, PayloadBlob, RuntimeId,
     RuntimeSessionStatus, SessionEvent, SessionId, SessionListPage, SessionSummary, SessionTitle,
@@ -106,9 +106,10 @@ pub trait SessionStore {
     ) -> Result<(), CoreError>;
 
     /// Atomically forks `source_session_id` into `new_session_id`, copying
-    /// `session_events` (up to `up_to_event_id` inclusive when provided) and
-    /// `task_state` while reusing immutable `payload_blobs` and intentionally
-    /// omitting `runtime_sessions` and `checkpoints`.
+    /// `session_events` (up to `up_to_event_id` inclusive when provided), the plan
+    /// and blocked tasks in force at that point, and the payload ownership links of
+    /// the copied events. Immutable `payload_blobs` are reused, while
+    /// `runtime_sessions` and `checkpoints` are intentionally omitted.
     fn fork_session(
         &self,
         source_session_id: &SessionId,
@@ -121,12 +122,44 @@ pub trait SessionStore {
     /// Appends an event and returns the persisted event with its monotonic `EventId`.
     fn append_event(&self, event: &NewSessionEvent) -> Result<SessionEvent, CoreError>;
 
-    /// Returns all events in `session_id` strictly after `after_event_id`.
-    fn list_events_after(
+    /// Appends an event together with the payload blobs spilled from its content.
+    ///
+    /// The blobs, the event, and the links granting `event.session_id` access to
+    /// each blob are persisted in a single transaction. These links are the only
+    /// proof of ownership: citing a hash in the event text grants nothing.
+    fn append_event_with_blobs(
+        &self,
+        event: &NewSessionEvent,
+        blobs: &[PayloadBlob],
+    ) -> Result<SessionEvent, CoreError>;
+
+    /// Returns up to `limit` events (capped at
+    /// [`MAX_EVENT_PAGE_SIZE`](crate::session::MAX_EVENT_PAGE_SIZE)) in ascending
+    /// order, strictly after `after_event_id` and up to `max_event_id` inclusive.
+    ///
+    /// Keeping `max_event_id` fixed while advancing `after_event_id` iterates over a
+    /// stable snapshot of the session even while new events are appended.
+    fn list_events_page(
         &self,
         session_id: &SessionId,
         after_event_id: Option<EventId>,
+        max_event_id: EventId,
+        limit: usize,
     ) -> Result<Vec<SessionEvent>, CoreError>;
+
+    /// Counts all events persisted in `session_id`.
+    fn count_events(&self, session_id: &SessionId) -> Result<u64, CoreError>;
+
+    /// Returns the identifier of the newest event in `session_id`, if any.
+    fn latest_event_id(&self, session_id: &SessionId) -> Result<Option<EventId>, CoreError>;
+
+    /// Returns the content size in bytes of the conversation events up to
+    /// `max_event_id` inclusive, excluding handoffs and permission decisions.
+    fn history_bytes_up_to(
+        &self,
+        session_id: &SessionId,
+        max_event_id: EventId,
+    ) -> Result<u64, CoreError>;
 
     /// Searches events within `session_id` using full-text matching.
     ///
@@ -149,7 +182,18 @@ pub trait SessionStore {
     ) -> Result<Option<Checkpoint>, CoreError>;
 
     /// Advances the confirmed checkpoint for `(session_id, runtime_id)`.
+    ///
+    /// Checkpoints are monotonic: an older `last_confirmed_event_id` is ignored.
+    /// Use [`SessionStore::reset_checkpoint`] to discard confirmed progress.
     fn set_checkpoint(&self, checkpoint: &Checkpoint) -> Result<(), CoreError>;
+
+    /// Discards the checkpoint for `(session_id, runtime_id)`, returning `true` if
+    /// one existed. Required when the native session that confirmed it is replaced.
+    fn reset_checkpoint(
+        &self,
+        session_id: &SessionId,
+        runtime_id: &RuntimeId,
+    ) -> Result<bool, CoreError>;
 
     /// Persists or updates workspace trust (stored separately from LLM context).
     fn set_workspace_trust(
@@ -215,10 +259,25 @@ pub trait SessionStore {
         session_id: &SessionId,
     ) -> Result<Option<CanonicalWorkspaceRoot>, CoreError>;
 
-    /// Inserts or updates a structured task item in `task_state`.
-    fn upsert_task(&self, task: &TaskItem) -> Result<(), CoreError>;
+    /// Atomically replaces the plan of `session_id` with `steps`, recording it as
+    /// the plan in force since `source_event_id`. An empty slice clears the plan.
+    /// Blocked tasks are unaffected.
+    fn replace_plan(
+        &self,
+        session_id: &SessionId,
+        source_event_id: EventId,
+        steps: &[PlanStep],
+        updated_at_ms: i64,
+    ) -> Result<(), CoreError>;
 
-    /// Lists all structured tasks for `session_id`.
+    /// Inserts or updates a blocked task, tracked independently from the plan.
+    fn record_blocked_task(
+        &self,
+        task: &TaskItem,
+        source_event_id: EventId,
+    ) -> Result<(), CoreError>;
+
+    /// Lists the plan of `session_id` in step order, followed by its blocked tasks.
     fn list_tasks(&self, session_id: &SessionId) -> Result<Vec<TaskItem>, CoreError>;
 
     /// Appends a workspace drift snapshot into `workspace_snapshots`.
@@ -233,13 +292,10 @@ pub trait SessionStore {
         session_id: &SessionId,
     ) -> Result<Option<WorkspaceSnapshot>, CoreError>;
 
-    /// Stores a large redacted payload blob indexed by its BLAKE3 hash.
-    fn put_payload_blob(&self, blob: &PayloadBlob) -> Result<(), CoreError>;
-
     /// Retrieves a previously stored payload blob by its BLAKE3 hash.
     fn get_payload_blob(&self, blob_hash: &ContentHash) -> Result<Option<PayloadBlob>, CoreError>;
 
-    /// Returns `true` if any persisted event in `session_id` references `blob_hash`.
+    /// Returns `true` if `blob_hash` was spilled from an event owned by `session_id`.
     ///
     /// Used to enforce strict per-session isolation when resolving `payload_ref:<hash>`
     /// handles so one session cannot inspect spilled outputs from another session.
@@ -374,7 +430,7 @@ pub trait SessionRecallStore: Send + Sync {
         blob_hash: ContentHash,
     ) -> BoxFuture<'_, Result<Option<PayloadBlob>, CoreError>>;
 
-    /// Returns `true` if any persisted event in `session_id` references `blob_hash`.
+    /// Returns `true` if `blob_hash` was spilled from an event owned by `session_id`.
     fn session_references_blob(
         &self,
         session_id: SessionId,
