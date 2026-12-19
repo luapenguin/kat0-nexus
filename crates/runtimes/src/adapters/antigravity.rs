@@ -14,8 +14,8 @@ mod events;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
@@ -38,6 +38,7 @@ use kat0_nexus_core::time::now_epoch_ms;
 use serde_json::json;
 use tokio::sync::Mutex;
 
+use super::sessions::{SessionSlot, SessionSlots};
 use crate::adapters::common::{
     DEFAULT_TURN_IDLE_TIMEOUT, DEFAULT_TURN_MAX_TIMEOUT, classify_session_error,
     probe_binary_version,
@@ -71,7 +72,16 @@ struct ActiveAcpState {
     mode_config_id: Option<String>,
     uses_legacy_set_model: bool,
     uses_legacy_set_mode: bool,
-    applied_configs: HashMap<String, AppliedAcpSessionConfig>,
+    native_session_id: String,
+    applied_config: Option<AppliedAcpSessionConfig>,
+}
+
+type AcpSlot = SessionSlot<ActiveAcpState, Option<(String, ChildStdinHandle)>>;
+
+async fn close_slot(slot: &AcpSlot) {
+    if let Some(mut active) = slot.take().await {
+        active.client.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
+    }
 }
 
 /// Generic ACP v1 client adapter (used for `agy acp --process-per-session`
@@ -84,8 +94,7 @@ pub(crate) struct AntigravityAcpAdapter {
     tracer: WireTracer,
     turn_timeouts: TurnTimeouts,
     blocked_env_vars: Vec<String>,
-    state: Arc<Mutex<Option<ActiveAcpState>>>,
-    cancel_stdin: Arc<Mutex<Option<ChildStdinHandle>>>,
+    sessions: SessionSlots<ActiveAcpState, Option<(String, ChildStdinHandle)>>,
 }
 
 impl AntigravityAcpAdapter {
@@ -104,8 +113,7 @@ impl AntigravityAcpAdapter {
             tracer,
             turn_timeouts: TurnTimeouts::new(DEFAULT_TURN_IDLE_TIMEOUT, DEFAULT_TURN_MAX_TIMEOUT),
             blocked_env_vars: Vec::new(),
-            state: Arc::new(Mutex::new(None)),
-            cancel_stdin: Arc::new(Mutex::new(None)),
+            sessions: SessionSlots::default(),
         }
     }
 
@@ -123,14 +131,7 @@ impl AntigravityAcpAdapter {
         self
     }
 
-    async fn recycle_state(&self, guard: &mut Option<ActiveAcpState>) {
-        *self.cancel_stdin.lock().await = None;
-        if let Some(mut stale) = guard.take() {
-            let _ = stale.client.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
-        }
-    }
-
-    async fn spawn_and_initialize(&self) -> Result<ActiveAcpState, CoreError> {
+    async fn spawn_and_initialize(&self, tracer: WireTracer) -> Result<ActiveAcpState, CoreError> {
         let mut client = ChildJsonRpcClient::spawn_with_env(ChildJsonRpcSpawn {
             channel: "acp-child",
             program: &self.config.command,
@@ -138,7 +139,7 @@ impl AntigravityAcpAdapter {
             extra_env: &[],
             blocked_env_vars: &self.blocked_env_vars,
             limits: self.limits,
-            tracer: self.tracer.clone(),
+            tracer,
         })
         .await?;
 
@@ -167,23 +168,9 @@ impl AntigravityAcpAdapter {
             mode_config_id: None,
             uses_legacy_set_model: false,
             uses_legacy_set_mode: false,
-            applied_configs: HashMap::new(),
+            native_session_id: String::new(),
+            applied_config: None,
         })
-    }
-
-    async fn ensure_state<'a>(
-        &'a self,
-        guard: &'a mut Option<ActiveAcpState>,
-    ) -> Result<&'a mut ActiveAcpState, CoreError> {
-        if guard.is_none() {
-            let initialized = self.spawn_and_initialize().await?;
-            let cancel_handle = initialized.client.stdin_handle();
-            *self.cancel_stdin.lock().await = Some(cancel_handle);
-            *guard = Some(initialized);
-        }
-        guard
-            .as_mut()
-            .ok_or_else(|| CoreError::Runtime("ACP child failed to initialize".to_owned()))
     }
 }
 
@@ -201,7 +188,7 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
     fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
         Box::pin(async move {
             let version = self.binary_version().await?;
-            let mut active = self.spawn_and_initialize().await?;
+            let mut active = self.spawn_and_initialize(self.tracer.clone()).await?;
 
             let probe_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/tmp"));
             let new_req = NewSessionRequest::new(probe_cwd);
@@ -242,7 +229,7 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
 
     fn start_session(
         &self,
-        _logical_session_id: &SessionId,
+        logical_session_id: &SessionId,
         cwd: &CanonicalWorkspaceRoot,
         model_id: &str,
         reasoning_effort: Option<&str>,
@@ -253,53 +240,76 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
         let model_id = model_id.to_owned();
         let reasoning_effort = reasoning_effort.map(str::to_owned);
         let injected_mcp: Vec<McpServer> = mcp_servers.iter().map(to_acp_mcp_server).collect();
+        let tracer = self.tracer.retaining_ephemeral_tokens(
+            mcp_servers
+                .iter()
+                .filter_map(McpServerInjection::ephemeral_token),
+        );
         let sandbox_profile = sandbox.profile.clone();
-
+        let logical_id = logical_session_id.clone();
         Box::pin(async move {
-            let mut guard = self.state.lock().await;
-            let active = self.ensure_state(&mut guard).await?;
+            let slot = self.sessions.open(logical_id.clone())?;
+            let result = slot
+                .run(async {
+                    let mut guard = slot.state.lock().await;
+                    if let Some(mut old) = guard.take() {
+                        *slot.control.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                        old.client.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
+                    }
+                    let mut active = self.spawn_and_initialize(tracer?).await?;
 
-            let mut new_req = NewSessionRequest::new(cwd_path);
-            if !injected_mcp.is_empty() {
-                new_req = new_req.mcp_servers(injected_mcp);
+                    let mut new_req = NewSessionRequest::new(cwd_path);
+                    if !injected_mcp.is_empty() {
+                        new_req = new_req.mcp_servers(injected_mcp);
+                    }
+                    let mut params = serde_json::to_value(&new_req).map_err(|err| {
+                        CoreError::Runtime(format!("failed to serialize ACP session/new: {err}"))
+                    })?;
+                    if let Some(obj) = params.as_object_mut() {
+                        obj.insert(
+                            "_meta".to_owned(),
+                            json!({ "sandboxProfile": sandbox_profile }),
+                        );
+                    }
+                    let raw = active
+                        .client
+                        .send_request("session/new", params, ACP_RPC_TIMEOUT, |_, _| {})
+                        .await?;
+
+                    let session_id = extract_acp_session_id(&raw)?;
+                    active.native_session_id.clone_from(&session_id);
+                    record_initial_session_snapshot(&mut active, &raw);
+
+                    if !model_id.is_empty() || reasoning_effort.is_some() {
+                        apply_acp_session_config(
+                            &mut active,
+                            &session_id,
+                            &model_id,
+                            reasoning_effort.as_deref(),
+                            None,
+                        )
+                        .await?;
+                    }
+
+                    *slot.control.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some((session_id.clone(), active.client.stdin_handle()));
+                    *guard = Some(active);
+                    Ok(NativeSessionHandle {
+                        runtime_id: self.runtime_id.clone(),
+                        native_session_id: session_id,
+                    })
+                })
+                .await;
+            if result.is_err() {
+                self.sessions.discard_empty(&logical_id, &slot);
             }
-            let mut params = serde_json::to_value(&new_req).map_err(|err| {
-                CoreError::Runtime(format!("failed to serialize ACP session/new: {err}"))
-            })?;
-            if let Some(obj) = params.as_object_mut() {
-                obj.insert(
-                    "_meta".to_owned(),
-                    json!({ "sandboxProfile": sandbox_profile }),
-                );
-            }
-            let raw = active
-                .client
-                .send_request("session/new", params, ACP_RPC_TIMEOUT, |_, _| {})
-                .await?;
-
-            let session_id = extract_acp_session_id(&raw)?;
-            record_initial_session_snapshot(active, &session_id, &raw);
-
-            if !model_id.is_empty() || reasoning_effort.is_some() {
-                apply_acp_session_config(
-                    active,
-                    &session_id,
-                    &model_id,
-                    reasoning_effort.as_deref(),
-                    None,
-                )
-                .await?;
-            }
-
-            Ok(NativeSessionHandle {
-                runtime_id: self.runtime_id.clone(),
-                native_session_id: session_id,
-            })
+            result
         })
     }
 
     fn configure_session(
         &self,
+        logical_session_id: &SessionId,
         native_session: &NativeSessionHandle,
         config: SessionConfigRequest<'_>,
     ) -> BoxFuture<'_, Result<ConfirmedSessionConfig, CoreError>> {
@@ -307,16 +317,28 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
         let model_id = config.model_id.to_owned();
         let reasoning_effort = config.reasoning_effort.map(str::to_owned);
         let mode_id = config.mode_id.map(str::to_owned);
+        let slot = self.sessions.get(logical_session_id);
         Box::pin(async move {
-            let mut guard = self.state.lock().await;
-            let active = self.ensure_state(&mut guard).await?;
-            apply_acp_session_config(
-                active,
-                &native_session_id,
-                &model_id,
-                reasoning_effort.as_deref(),
-                mode_id.as_deref(),
-            )
+            let slot = slot?;
+            slot.run(async {
+                let mut guard = slot.state.lock().await;
+                let active = guard
+                    .as_mut()
+                    .filter(|state| state.native_session_id == native_session_id)
+                    .ok_or_else(|| {
+                        CoreError::NativeSessionLost(
+                            "ACP session has no local subprocess".to_owned(),
+                        )
+                    })?;
+                apply_acp_session_config(
+                    active,
+                    &native_session_id,
+                    &model_id,
+                    reasoning_effort.as_deref(),
+                    mode_id.as_deref(),
+                )
+                .await
+            })
             .await
         })
     }
@@ -327,120 +349,170 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
         mut sink: TurnEventSink,
     ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>> {
         Box::pin(async move {
-            let mut guard = self.state.lock().await;
-            let active = self.ensure_state(&mut guard).await?;
-
-            let confirmed_config = if !input.model_id.is_empty()
-                || input.reasoning_effort.is_some()
-                || input.mode_id.is_some()
-            {
-                Some(
-                    apply_acp_session_config(
-                        active,
-                        &input.native_session.native_session_id,
-                        &input.model_id,
-                        input.reasoning_effort.as_deref(),
-                        input.mode_id.as_deref(),
-                    )
-                    .await?,
-                )
-            } else {
-                None
-            };
-
-            let params = build_acp_prompt_params(&input)?;
-            let session_id = input.session_id.clone();
-            let workspace_root = input.workspace_root.clone();
-            let runtime_id = self.runtime_id.clone();
-            let mediator = input.host_mediator.clone();
-            let terminals: Arc<Mutex<HashMap<String, MediatedCommandOutput>>> =
-                Arc::new(Mutex::new(HashMap::new()));
-            let next_term_seq = Arc::new(AtomicU64::new(1));
-
-            let mut accumulated = String::new();
-            let raw_resp_res = active
-                .client
-                .send_request_with_handler(
-                    "session/prompt",
-                    params,
-                    self.turn_timeouts,
-                    |method, notif| {
-                        if method == "session/update" {
-                            handle_acp_session_update(notif, &mut accumulated, sink.as_mut());
-                        }
-                    },
-                    move |req_method, req_params| {
-                        handle_acp_client_callback(
-                            AcpCallbackContext {
-                                session_id: session_id.clone(),
-                                workspace_root: workspace_root.clone(),
-                                runtime_id: runtime_id.clone(),
-                                mediator: mediator.clone(),
-                                terminals: Arc::clone(&terminals),
-                                next_term_seq: Arc::clone(&next_term_seq),
-                            },
-                            req_method,
-                            req_params,
+            let slot = self.sessions.get(&input.session_id)?;
+            slot.run(async {
+                let mut guard = slot.state.lock().await;
+                let active = guard
+                    .as_mut()
+                    .filter(|state| {
+                        state.native_session_id == input.native_session.native_session_id
+                    })
+                    .ok_or_else(|| {
+                        CoreError::NativeSessionLost(
+                            "ACP session has no local subprocess".to_owned(),
                         )
-                    },
-                )
-                .await;
+                    })?;
 
-            let raw_resp = match raw_resp_res {
-                Ok(resp) => resp,
-                Err(err) => {
-                    if is_runtime_timeout_error(&err) {
-                        self.recycle_state(&mut guard).await;
+                let confirmed_config = if !input.model_id.is_empty()
+                    || input.reasoning_effort.is_some()
+                    || input.mode_id.is_some()
+                {
+                    Some(
+                        apply_acp_session_config(
+                            active,
+                            &input.native_session.native_session_id,
+                            &input.model_id,
+                            input.reasoning_effort.as_deref(),
+                            input.mode_id.as_deref(),
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
+
+                let params = build_acp_prompt_params(&input)?;
+                let session_id = input.session_id.clone();
+                let workspace_root = input.workspace_root.clone();
+                let runtime_id = self.runtime_id.clone();
+                let mediator = input.host_mediator.clone();
+                let terminals: Arc<Mutex<HashMap<String, MediatedCommandOutput>>> =
+                    Arc::new(Mutex::new(HashMap::new()));
+                let next_term_seq = Arc::new(AtomicU64::new(1));
+
+                let mut accumulated = String::new();
+                let raw_resp_res = active
+                    .client
+                    .send_request_with_handler(
+                        "session/prompt",
+                        params,
+                        self.turn_timeouts,
+                        |method, notif| {
+                            if method == "session/update" {
+                                handle_acp_session_update(notif, &mut accumulated, sink.as_mut());
+                            }
+                        },
+                        move |req_method, req_params| {
+                            handle_acp_client_callback(
+                                AcpCallbackContext {
+                                    session_id: session_id.clone(),
+                                    workspace_root: workspace_root.clone(),
+                                    runtime_id: runtime_id.clone(),
+                                    mediator: mediator.clone(),
+                                    terminals: Arc::clone(&terminals),
+                                    next_term_seq: Arc::clone(&next_term_seq),
+                                },
+                                req_method,
+                                req_params,
+                            )
+                        },
+                    )
+                    .await;
+
+                let raw_resp = match raw_resp_res {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        if is_runtime_timeout_error(&err) {
+                            *slot.control.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                            if let Some(mut stale) = guard.take() {
+                                stale.client.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
+                            }
+                        }
+                        return Err(classify_acp_session_error(err));
                     }
-                    return Err(classify_acp_session_error(err));
-                }
-            };
+                };
 
-            let state = parse_prompt_stop_state(&raw_resp);
-            let confirmed_model_id = confirmed_config
-                .map(|cfg| cfg.model_id)
-                .or_else(|| {
-                    active
-                        .applied_configs
-                        .get(&input.native_session.native_session_id)
-                        .map(|cfg| cfg.model_id.clone())
+                let state = parse_prompt_stop_state(&raw_resp);
+                let confirmed_model_id = confirmed_config
+                    .map(|cfg| cfg.model_id)
+                    .or_else(|| {
+                        active
+                            .applied_config
+                            .as_ref()
+                            .map(|cfg| cfg.model_id.clone())
+                    })
+                    .or_else(|| (!input.model_id.is_empty()).then_some(input.model_id));
+
+                Ok(TurnOutcome {
+                    state,
+                    final_text: accumulated,
+                    real_input_tokens: None,
+                    real_output_tokens: None,
+                    confirmed_model_id,
                 })
-                .or_else(|| (!input.model_id.is_empty()).then_some(input.model_id));
-
-            Ok(TurnOutcome {
-                state,
-                final_text: accumulated,
-                real_input_tokens: None,
-                real_output_tokens: None,
-                confirmed_model_id,
             })
+            .await
         })
     }
 
     fn cancel_turn(
         &self,
+        logical_session_id: &SessionId,
         native_session: &NativeSessionHandle,
     ) -> BoxFuture<'_, Result<(), CoreError>> {
+        let slot = self.sessions.get(logical_session_id);
         let session_id = native_session.native_session_id.clone();
         Box::pin(async move {
-            let writer = self.cancel_stdin.lock().await.clone();
+            let Ok(slot) = slot else {
+                return Ok(());
+            };
+            let writer = slot
+                .control
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .filter(|(id, _)| id == &session_id)
+                .map(|(_, writer)| writer.clone());
             if let Some(stdin) = writer {
-                let notif = CancelNotification::new(session_id);
-                if let Ok(params) = serde_json::to_value(&notif)
-                    && let Err(err) = stdin.send_notification("session/cancel", params).await
-                {
-                    tracing::warn!("failed sending ACP session/cancel notification: {err}");
-                    return Err(err);
-                }
+                let params =
+                    serde_json::to_value(CancelNotification::new(session_id)).map_err(|err| {
+                        CoreError::Runtime(format!("serialize ACP cancellation: {err}"))
+                    })?;
+                tokio::time::timeout(
+                    DEFAULT_SHUTDOWN_GRACE,
+                    stdin.send_notification("session/cancel", params),
+                )
+                .await
+                .map_err(|_| {
+                    CoreError::Runtime("timed out writing ACP session cancellation".to_owned())
+                })??;
             }
             Ok(())
         })
     }
 
+    fn close_session(&self, session_id: &SessionId) -> BoxFuture<'_, ()> {
+        let slot = self.sessions.remove(session_id);
+        Box::pin(async move {
+            if let Some(slot) = slot {
+                close_slot(&slot).await;
+            }
+        })
+    }
+
     fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>> {
         Box::pin(async move {
-            let mut guard = self.state.lock().await;
-            self.recycle_state(&mut guard).await;
+            let mut tasks = tokio::task::JoinSet::new();
+            for slot in self.sessions.shutdown() {
+                tasks.spawn(async move {
+                    close_slot(&slot).await;
+                });
+            }
+            while let Some(result) = tasks.join_next().await {
+                if let Err(err) = result {
+                    tracing::warn!("failed to join ACP runtime shutdown: {err}");
+                }
+            }
             Ok(())
         })
     }

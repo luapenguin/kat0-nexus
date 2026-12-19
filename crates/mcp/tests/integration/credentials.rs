@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use kat0_nexus_core::config::{McpAccessMode, McpServerConfig, McpServerRole, NexusConfig};
+use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::mcp::{McpServerInjection, McpToolGrant};
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision};
 use kat0_nexus_core::redaction::SharedRedactor;
@@ -181,11 +182,7 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
         } => {
             assert_eq!(name, "kat0-nexus");
             assert!(url.starts_with("http://127.0.0.1:"));
-            let session_tok = ephemeral_session_token
-                .as_ref()
-                .ok_or("expected ephemeral session token")?
-                .expose_secret();
-            assert_ne!(session_tok, hub_secret);
+            assert!(ephemeral_session_token.is_none());
         }
         McpServerInjection::Stdio { .. } => {
             return Err("expected LoopbackHttp injection".into());
@@ -262,8 +259,51 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
             .await?
             .is_none()
     );
-    assert!(store.get_mcp_tool_grant(workspace_b, tool).await?.is_some());
+    assert!(
+        store
+            .get_mcp_tool_grant(workspace_b.clone(), tool)
+            .await?
+            .is_some()
+    );
+
+    let baseline = redactor.ephemeral_token_count();
+    for i in 0..50 {
+        let session = SessionId::new(format!("cycle-{i}"))?;
+        let injections = broker_mgr
+            .injections_for_session(session.clone(), workspace_b.clone())
+            .await?;
+        assert!(injections[0].ephemeral_token().is_some());
+        broker_mgr.revoke_session(&session).await;
+    }
+    assert_eq!(redactor.ephemeral_token_count(), baseline);
+
+    for i in baseline..256 {
+        broker_mgr
+            .injections_for_session(
+                SessionId::new(format!("capacity-{i}"))?,
+                workspace_b.clone(),
+            )
+            .await?;
+    }
+    assert_eq!(redactor.ephemeral_token_count(), 256);
+    assert!(matches!(
+        broker_mgr
+            .injections_for_session(SessionId::new("overflow")?, workspace_b)
+            .await,
+        Err(CoreError::BudgetExceeded {
+            requested: 257,
+            limit: 256
+        })
+    ));
+    assert!(
+        broker_mgr
+            .injections()
+            .iter()
+            .all(|injection| injection.ephemeral_token().is_none())
+    );
 
     broker_mgr.shutdown().await;
+    assert_eq!(redactor.ephemeral_token_count(), 0);
+    assert_eq!(redactor.redact(hub_secret), "[REDACTED]");
     Ok(())
 }

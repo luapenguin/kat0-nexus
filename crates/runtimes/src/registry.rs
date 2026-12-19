@@ -204,6 +204,13 @@ impl AgentRegistry {
         catalog
     }
 
+    /// Releases this logical session on every adapter, including pending starts.
+    pub async fn close_session(&self, session_id: &kat0_nexus_core::session::SessionId) {
+        for adapter in self.adapters.values() {
+            adapter.close_session(session_id).await;
+        }
+    }
+
     /// Cleanly terminates child process groups owned by every registered runtime.
     pub async fn shutdown_all(&self) {
         let mut set = JoinSet::new();

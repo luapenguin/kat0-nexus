@@ -11,7 +11,7 @@ mod catalog;
 mod events;
 mod launch;
 
-use std::sync::Arc;
+use std::sync::{Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use kat0_nexus_core::config::{AgentConfig, PayloadLimits};
@@ -27,8 +27,8 @@ use kat0_nexus_core::runtime::{
 use kat0_nexus_core::session::{RuntimeId, SessionId, TurnState};
 use kat0_nexus_core::time::now_epoch_ms;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 
+use super::sessions::{SessionSlot, SessionSlots};
 use crate::adapters::common::{
     DEFAULT_TURN_IDLE_TIMEOUT, DEFAULT_TURN_MAX_TIMEOUT, classify_session_error,
     extract_string_field, probe_binary_version,
@@ -43,13 +43,72 @@ use self::catalog::{parse_codex_collaboration_modes, parse_codex_models};
 use self::events::{extract_codex_model, extract_usage, handle_codex_notification};
 use self::launch::{
     build_codex_ephemeral_args, build_codex_prompt_items, build_codex_turn_start_params,
-    codex_launch_fingerprint, effective_codex_sandbox_mode, map_codex_approval_policy,
+    effective_codex_sandbox_mode, map_codex_approval_policy,
 };
 
 const CODEX_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const CODEX_MODES_TIMEOUT: Duration = Duration::from_secs(5);
 const CODEX_LOST_SESSION_NEEDLES: &[&str] =
     &["thread not found", "unknown thread", "session not found"];
+
+#[derive(Debug, Default)]
+enum CodexTurn {
+    #[default]
+    Idle,
+    Starting,
+    PendingCancel,
+    Running(String),
+}
+
+#[derive(Debug, Default)]
+struct CodexControl {
+    thread_id: String,
+    supports_interrupt: bool,
+    stdin: Option<ChildStdinHandle>,
+    turn: CodexTurn,
+}
+
+struct ResetTurn<'a>(&'a StdMutex<CodexControl>);
+
+impl Drop for ResetTurn<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).turn = CodexTurn::Idle;
+    }
+}
+
+type CodexSlot = SessionSlot<ChildJsonRpcClient, CodexControl>;
+
+async fn close_slot(slot: &CodexSlot) {
+    if let Some(mut client) = slot.take().await {
+        client.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
+    }
+}
+
+async fn cancel_codex_turn(
+    stdin: &ChildStdinHandle,
+    thread_id: &str,
+    turn_id: &str,
+    supports_interrupt: bool,
+) -> Result<(), CoreError> {
+    let params = json!({ "threadId": thread_id, "turnId": turn_id });
+    let send = async {
+        if supports_interrupt {
+            stdin
+                .write_frame(&json!({
+                    "jsonrpc": "2.0",
+                    "id": format!("interrupt-{turn_id}"),
+                    "method": "turn/interrupt",
+                    "params": params,
+                }))
+                .await
+        } else {
+            stdin.send_notification("turn/cancel", params).await
+        }
+    };
+    tokio::time::timeout(DEFAULT_SHUTDOWN_GRACE, send)
+        .await
+        .map_err(|_| CoreError::Runtime("timed out writing Codex turn cancellation".to_owned()))?
+}
 
 /// Adapter for `codex app-server` implementing [`RuntimeAdapter`].
 #[derive(Debug)]
@@ -60,10 +119,7 @@ pub(crate) struct CodexAppServerAdapter {
     tracer: WireTracer,
     turn_timeouts: TurnTimeouts,
     blocked_env_vars: Vec<String>,
-    client: Arc<Mutex<Option<ChildJsonRpcClient>>>,
-    injected_mcp_key: Arc<Mutex<Option<String>>>,
-    cancel_stdin: Arc<Mutex<Option<ChildStdinHandle>>>,
-    active_turn_id: Arc<Mutex<Option<String>>>,
+    sessions: SessionSlots<ChildJsonRpcClient, CodexControl>,
 }
 
 impl CodexAppServerAdapter {
@@ -82,10 +138,7 @@ impl CodexAppServerAdapter {
             tracer,
             turn_timeouts: TurnTimeouts::new(DEFAULT_TURN_IDLE_TIMEOUT, DEFAULT_TURN_MAX_TIMEOUT),
             blocked_env_vars: Vec::new(),
-            client: Arc::new(Mutex::new(None)),
-            injected_mcp_key: Arc::new(Mutex::new(None)),
-            cancel_stdin: Arc::new(Mutex::new(None)),
-            active_turn_id: Arc::new(Mutex::new(None)),
+            sessions: SessionSlots::default(),
         }
     }
 
@@ -103,21 +156,11 @@ impl CodexAppServerAdapter {
         self
     }
 
-    async fn recycle_client(&self, guard: &mut Option<ChildJsonRpcClient>) {
-        {
-            let mut writer_slot = self.cancel_stdin.lock().await;
-            *writer_slot = None;
-        }
-        if let Some(mut stale) = guard.take() {
-            let _ = stale.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
-        }
-    }
-
     async fn spawn_and_handshake(
         &self,
         mcp_servers: &[McpServerInjection],
         sandbox: Option<&NativeSandboxPolicy>,
-    ) -> Result<ChildJsonRpcClient, CoreError> {
+    ) -> Result<(ChildJsonRpcClient, bool), CoreError> {
         let (mut args, extra_env) = build_codex_ephemeral_args(mcp_servers, sandbox);
         args.extend(self.config.args.iter().cloned());
 
@@ -128,7 +171,11 @@ impl CodexAppServerAdapter {
             extra_env: &extra_env,
             blocked_env_vars: &self.blocked_env_vars,
             limits: self.limits,
-            tracer: self.tracer.clone(),
+            tracer: self.tracer.retaining_ephemeral_tokens(
+                mcp_servers
+                    .iter()
+                    .filter_map(McpServerInjection::ephemeral_token),
+            )?,
         })
         .await?;
 
@@ -141,58 +188,32 @@ impl CodexAppServerAdapter {
                 "experimentalApi": true,
             },
         });
-        if let Err(err) = spawned
+        let initialized = match spawned
             .send_request("initialize", init_params, CODEX_RPC_TIMEOUT, |_, _| {})
             .await
         {
-            let msg = err.to_string().to_ascii_lowercase();
-            if msg.contains("-32602") || msg.contains("invalid params") {
+            Ok(response) => response,
+            Err(err) => {
+                let msg = err.to_string().to_ascii_lowercase();
+                if !msg.contains("-32602") && !msg.contains("invalid params") {
+                    return Err(err);
+                }
                 let legacy_init = json!({
                     "clientInfo": {
                         "name": "kat0-nexus",
                         "version": env!("CARGO_PKG_VERSION"),
                     }
                 });
-                let _ = spawned
+                spawned
                     .send_request("initialize", legacy_init, CODEX_RPC_TIMEOUT, |_, _| {})
-                    .await?;
-            } else {
-                return Err(err);
+                    .await?
             }
-        }
-        let _ = spawned.send_notification("initialized", json!({})).await;
-        Ok(spawned)
-    }
-
-    async fn ensure_initialized<'a>(
-        &'a self,
-        guard: &'a mut Option<ChildJsonRpcClient>,
-        mcp_servers: &[McpServerInjection],
-        sandbox: Option<&NativeSandboxPolicy>,
-    ) -> Result<&'a mut ChildJsonRpcClient, CoreError> {
-        let desired_key = codex_launch_fingerprint(mcp_servers, sandbox);
-        let should_respawn = if guard.is_some() {
-            let current_key = self.injected_mcp_key.lock().await;
-            (!mcp_servers.is_empty() || sandbox.is_some())
-                && current_key.as_deref() != Some(desired_key.as_str())
-        } else {
-            false
         };
-
-        if should_respawn && let Some(mut old) = guard.take() {
-            let _ = old.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
-        }
-
-        if guard.is_none() {
-            let spawned = self.spawn_and_handshake(mcp_servers, sandbox).await?;
-            let cancel_handle = spawned.stdin_handle();
-            *self.cancel_stdin.lock().await = Some(cancel_handle);
-            *self.injected_mcp_key.lock().await = Some(desired_key);
-            *guard = Some(spawned);
-        }
-        guard
-            .as_mut()
-            .ok_or_else(|| CoreError::Runtime("codex client failed to initialize".to_owned()))
+        let _ = spawned.send_notification("initialized", json!({})).await;
+        // The official initialize response has a userAgent. Legacy shims
+        // using turn/cancel return serverInfo or an empty response instead.
+        let supports_interrupt = initialized["userAgent"].is_string();
+        Ok((spawned, supports_interrupt))
     }
 }
 
@@ -210,8 +231,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
     fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
         Box::pin(async move {
             let version = self.binary_version().await?;
-            let mut guard = self.client.lock().await;
-            let client = self.ensure_initialized(&mut guard, &[], None).await?;
+            let (mut client, _) = self.spawn_and_handshake(&[], None).await?;
             let result = client
                 .send_request("model/list", json!({}), CODEX_RPC_TIMEOUT, |_, _| {})
                 .await?;
@@ -233,13 +253,11 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                     tracing::debug!(
                         "codex collaborationMode/list unavailable (degrading to no modes): {err}"
                     );
-                    if is_runtime_timeout_error(&err) {
-                        self.recycle_client(&mut guard).await;
-                    }
                     (Vec::new(), None)
                 }
             };
 
+            client.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
             Ok(RuntimeCatalog {
                 runtime_id: self.runtime_id.clone(),
                 binary_version: version,
@@ -259,7 +277,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
 
     fn start_session(
         &self,
-        _logical_session_id: &SessionId,
+        logical_session_id: &SessionId,
         cwd: &CanonicalWorkspaceRoot,
         model_id: &str,
         reasoning_effort: Option<&str>,
@@ -271,48 +289,72 @@ impl RuntimeAdapter for CodexAppServerAdapter {
         let effort = reasoning_effort.map(str::to_owned);
         let injected = mcp_servers.to_vec();
         let sandbox = sandbox.clone();
+        let logical_id = logical_session_id.clone();
         Box::pin(async move {
-            let mut guard = self.client.lock().await;
-            let client = self
-                .ensure_initialized(&mut guard, &injected, Some(&sandbox))
-                .await?;
+            let slot = self.sessions.open(logical_id.clone())?;
+            let result = slot
+                .run(async {
+                    let mut guard = slot.state.lock().await;
+                    if let Some(mut old) = guard.take() {
+                        *slot.control.lock().unwrap_or_else(PoisonError::into_inner) =
+                            CodexControl::default();
+                        old.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
+                    }
+                    let (mut client, supports_interrupt) =
+                        self.spawn_and_handshake(&injected, Some(&sandbox)).await?;
 
-            let mut params = json!({
-                "cwd": cwd_str,
-                "model": model,
-                "sandbox": effective_codex_sandbox_mode(&sandbox),
-                "approvalPolicy": map_codex_approval_policy(&sandbox),
-            });
-            if let Some(eff) = effort
-                && let Some(obj) = params.as_object_mut()
-            {
-                obj.insert("reasoningEffort".to_owned(), Value::String(eff));
-            }
+                    let mut params = json!({
+                        "cwd": cwd_str,
+                        "model": model,
+                        "sandbox": effective_codex_sandbox_mode(&sandbox),
+                        "approvalPolicy": map_codex_approval_policy(&sandbox),
+                    });
+                    if let Some(eff) = effort
+                        && let Some(obj) = params.as_object_mut()
+                    {
+                        obj.insert("reasoningEffort".to_owned(), Value::String(eff));
+                    }
 
-            let result = client
-                .send_request("thread/start", params, CODEX_RPC_TIMEOUT, |_, _| {})
-                .await?;
+                    let result = client
+                        .send_request("thread/start", params, CODEX_RPC_TIMEOUT, |_, _| {})
+                        .await?;
 
-            let native_id = extract_string_field(&result, &["threadId", "id"])
-                .or_else(|| {
-                    result
-                        .get("thread")
-                        .and_then(|t| extract_string_field(t, &["id", "threadId"]))
+                    let native_id = extract_string_field(&result, &["threadId", "id"])
+                        .or_else(|| {
+                            result
+                                .get("thread")
+                                .and_then(|t| extract_string_field(t, &["id", "threadId"]))
+                        })
+                        .ok_or_else(|| {
+                            CoreError::Runtime(
+                                "codex thread/start response missing thread id".to_owned(),
+                            )
+                        })?;
+
+                    *slot.control.lock().unwrap_or_else(PoisonError::into_inner) = CodexControl {
+                        thread_id: native_id.clone(),
+                        supports_interrupt,
+                        stdin: Some(client.stdin_handle()),
+                        turn: CodexTurn::Idle,
+                    };
+                    *guard = Some(client);
+                    Ok(NativeSessionHandle {
+                        runtime_id: self.runtime_id.clone(),
+                        native_session_id: native_id,
+                    })
                 })
-                .ok_or_else(|| {
-                    CoreError::Runtime("codex thread/start response missing thread id".to_owned())
-                })?;
-
-            Ok(NativeSessionHandle {
-                runtime_id: self.runtime_id.clone(),
-                native_session_id: native_id,
-            })
+                .await;
+            if result.is_err() {
+                self.sessions.discard_empty(&logical_id, &slot);
+            }
+            result
         })
     }
 
     fn configure_session(
         &self,
-        _native_session: &NativeSessionHandle,
+        logical_session_id: &SessionId,
+        native_session: &NativeSessionHandle,
         config: SessionConfigRequest<'_>,
     ) -> BoxFuture<'_, Result<ConfirmedSessionConfig, CoreError>> {
         // Codex app-server applies `model`, `effort`, and `collaborationMode` per
@@ -320,7 +362,16 @@ impl RuntimeAdapter for CodexAppServerAdapter {
         let model_id = config.model_id.to_owned();
         let reasoning_effort = config.reasoning_effort.map(str::to_owned);
         let confirmed_mode_id = config.mode_id.map(str::to_owned);
+        let slot = self.sessions.get(logical_session_id);
+        let thread_id = native_session.native_session_id.clone();
         Box::pin(async move {
+            let slot = slot?;
+            let control = slot.control.lock().unwrap_or_else(PoisonError::into_inner);
+            if control.stdin.is_none() || control.thread_id != thread_id {
+                return Err(CoreError::NativeSessionLost(
+                    "Codex thread has no local subprocess".to_owned(),
+                ));
+            }
             Ok(ConfirmedSessionConfig {
                 model_id,
                 reasoning_effort,
@@ -336,113 +387,58 @@ impl RuntimeAdapter for CodexAppServerAdapter {
         mut sink: TurnEventSink,
     ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>> {
         Box::pin(async move {
-            let mut guard = self.client.lock().await;
-            let client = self.ensure_initialized(&mut guard, &[], None).await?;
-
-            let params = build_codex_turn_start_params(
-                &input.native_session.native_session_id,
-                &input.model_id,
-                input.reasoning_effort.as_deref(),
-                input.mode_id.as_deref(),
-                build_codex_prompt_items(&input),
-            );
-
-            let session_id = input.session_id.clone();
-            let workspace_root = input.workspace_root.clone();
-            let runtime_id = self.runtime_id.clone();
-            let mediator = input.host_mediator.clone();
-
-            let mut accumulated = String::new();
-            let mut streamed_completion: Option<(TurnState, Option<u64>, Option<u64>)> = None;
-
-            let start_res = client
-                .send_request_with_handler(
-                    "turn/start",
-                    params,
-                    TurnTimeouts::fixed(CODEX_RPC_TIMEOUT),
-                    |method, notif| {
-                        handle_codex_notification(
-                            method,
-                            notif,
-                            &mut accumulated,
-                            &mut streamed_completion,
-                            sink.as_mut(),
-                        );
-                    },
-                    {
-                        let session_id = session_id.clone();
-                        let workspace_root = workspace_root.clone();
-                        let runtime_id = runtime_id.clone();
-                        let mediator = mediator.clone();
-                        move |req_method, req_params| {
-                            handle_codex_server_request(
-                                session_id.clone(),
-                                workspace_root.clone(),
-                                runtime_id.clone(),
-                                mediator.clone(),
-                                req_method,
-                                req_params,
-                            )
-                        }
-                    },
-                )
-                .await;
-
-            let start_result = match start_res {
-                Ok(res) => res,
-                Err(err) => {
-                    if is_runtime_timeout_error(&err) {
-                        self.recycle_client(&mut guard).await;
+            let slot = self.sessions.get(&input.session_id)?;
+            slot.run(async {
+                let mut guard = slot.state.lock().await;
+                let client = guard.as_mut().ok_or_else(|| {
+                    CoreError::NativeSessionLost("Codex subprocess is unavailable".to_owned())
+                })?;
+                {
+                    let mut control = slot.control.lock().unwrap_or_else(PoisonError::into_inner);
+                    if control.thread_id != input.native_session.native_session_id {
+                        return Err(CoreError::NativeSessionLost(
+                            "Codex thread changed".to_owned(),
+                        ));
                     }
-                    return Err(classify_codex_session_error(err));
+                    control.turn = CodexTurn::Starting;
                 }
-            };
+                let _reset_turn = ResetTurn(&slot.control);
 
-            let turn_id = extract_string_field(&start_result, &["turnId", "id"]).or_else(|| {
-                start_result
-                    .get("turn")
-                    .and_then(|t| extract_string_field(t, &["id", "turnId"]))
-            });
-            *self.active_turn_id.lock().await = turn_id;
+                let params = build_codex_turn_start_params(
+                    &input.native_session.native_session_id,
+                    &input.model_id,
+                    input.reasoning_effort.as_deref(),
+                    input.mode_id.as_deref(),
+                    build_codex_prompt_items(&input),
+                );
 
-            let confirmed_model_id = extract_codex_model(&start_result)
-                .or_else(|| (!input.model_id.is_empty()).then_some(input.model_id.clone()));
+                let session_id = input.session_id.clone();
+                let workspace_root = input.workspace_root.clone();
+                let runtime_id = self.runtime_id.clone();
+                let mediator = input.host_mediator.clone();
 
-            if let Some(direct_text) = extract_string_field(&start_result, &["text", "output"])
-                && !direct_text.is_empty()
-            {
-                if accumulated.is_empty() {
-                    sink(TurnEvent::TextDelta(direct_text.clone()));
-                    accumulated.push_str(&direct_text);
-                }
-                let (real_in, real_out) = extract_usage(&start_result);
-                *self.active_turn_id.lock().await = None;
-                return Ok(TurnOutcome {
-                    state: TurnState::Completed,
-                    final_text: accumulated,
-                    real_input_tokens: real_in,
-                    real_output_tokens: real_out,
-                    confirmed_model_id,
-                });
-            }
+                let mut accumulated = String::new();
+                let mut streamed_completion: Option<(TurnState, Option<u64>, Option<u64>)> = None;
 
-            let completion_res = match streamed_completion {
-                Some(done) => Ok(done),
-                None => {
-                    client
-                        .read_notifications_until_with_handler(
-                            self.turn_timeouts,
-                            |method, notif| {
-                                let mut done = None;
-                                handle_codex_notification(
-                                    method,
-                                    notif,
-                                    &mut accumulated,
-                                    &mut done,
-                                    sink.as_mut(),
-                                );
-                                done
-                            },
+                let start_res = client
+                    .send_request_with_handler(
+                        "turn/start",
+                        params,
+                        TurnTimeouts::fixed(CODEX_RPC_TIMEOUT),
+                        |method, notif| {
+                            handle_codex_notification(
+                                method,
+                                notif,
+                                &mut accumulated,
+                                &mut streamed_completion,
+                                sink.as_mut(),
+                            );
+                        },
+                        {
+                            let session_id = session_id.clone();
+                            let workspace_root = workspace_root.clone();
+                            let runtime_id = runtime_id.clone();
+                            let mediator = mediator.clone();
                             move |req_method, req_params| {
                                 handle_codex_server_request(
                                     session_id.clone(),
@@ -452,61 +448,200 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                                     req_method,
                                     req_params,
                                 )
-                            },
-                        )
-                        .await
-                }
-            };
+                            }
+                        },
+                    )
+                    .await;
 
-            *self.active_turn_id.lock().await = None;
-            let (state, real_in, real_out) = match completion_res {
-                Ok(done) => done,
-                Err(err) => {
-                    if is_runtime_timeout_error(&err) {
-                        self.recycle_client(&mut guard).await;
+                let start_result = match start_res {
+                    Ok(res) => res,
+                    Err(err) => {
+                        if is_runtime_timeout_error(&err) {
+                            slot.control
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .stdin = None;
+                            if let Some(mut client) = guard.take() {
+                                client.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
+                            }
+                        }
+                        return Err(classify_codex_session_error(err));
                     }
-                    return Err(classify_codex_session_error(err));
-                }
-            };
+                };
 
-            Ok(TurnOutcome {
-                state,
-                final_text: accumulated,
-                real_input_tokens: real_in,
-                real_output_tokens: real_out,
-                confirmed_model_id,
+                let turn_id =
+                    extract_string_field(&start_result, &["turnId", "id"]).or_else(|| {
+                        start_result
+                            .get("turn")
+                            .and_then(|t| extract_string_field(t, &["id", "turnId"]))
+                    });
+                if let Some(turn_id) = turn_id {
+                    let pending_writer = {
+                        let mut control =
+                            slot.control.lock().unwrap_or_else(PoisonError::into_inner);
+                        let pending = matches!(control.turn, CodexTurn::PendingCancel);
+                        control.turn = if pending {
+                            CodexTurn::PendingCancel
+                        } else {
+                            CodexTurn::Running(turn_id.clone())
+                        };
+                        if pending {
+                            control
+                                .stdin
+                                .clone()
+                                .map(|stdin| (stdin, control.supports_interrupt))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((stdin, supports_interrupt)) = pending_writer {
+                        cancel_codex_turn(
+                            &stdin,
+                            &input.native_session.native_session_id,
+                            &turn_id,
+                            supports_interrupt,
+                        )
+                        .await?;
+                    }
+                }
+
+                let confirmed_model_id = extract_codex_model(&start_result)
+                    .or_else(|| (!input.model_id.is_empty()).then_some(input.model_id.clone()));
+
+                if let Some(direct_text) = extract_string_field(&start_result, &["text", "output"])
+                    && !direct_text.is_empty()
+                {
+                    if accumulated.is_empty() {
+                        sink(TurnEvent::TextDelta(direct_text.clone()));
+                        accumulated.push_str(&direct_text);
+                    }
+                    let (real_in, real_out) = extract_usage(&start_result);
+                    return Ok(TurnOutcome {
+                        state: TurnState::Completed,
+                        final_text: accumulated,
+                        real_input_tokens: real_in,
+                        real_output_tokens: real_out,
+                        confirmed_model_id,
+                    });
+                }
+
+                let completion_res = match streamed_completion {
+                    Some(done) => Ok(done),
+                    None => {
+                        client
+                            .read_notifications_until_with_handler(
+                                self.turn_timeouts,
+                                |method, notif| {
+                                    let mut done = None;
+                                    handle_codex_notification(
+                                        method,
+                                        notif,
+                                        &mut accumulated,
+                                        &mut done,
+                                        sink.as_mut(),
+                                    );
+                                    done
+                                },
+                                move |req_method, req_params| {
+                                    handle_codex_server_request(
+                                        session_id.clone(),
+                                        workspace_root.clone(),
+                                        runtime_id.clone(),
+                                        mediator.clone(),
+                                        req_method,
+                                        req_params,
+                                    )
+                                },
+                            )
+                            .await
+                    }
+                };
+
+                let (state, real_in, real_out) = match completion_res {
+                    Ok(done) => done,
+                    Err(err) => {
+                        if is_runtime_timeout_error(&err) {
+                            slot.control
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .stdin = None;
+                            if let Some(mut client) = guard.take() {
+                                client.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
+                            }
+                        }
+                        return Err(classify_codex_session_error(err));
+                    }
+                };
+
+                Ok(TurnOutcome {
+                    state,
+                    final_text: accumulated,
+                    real_input_tokens: real_in,
+                    real_output_tokens: real_out,
+                    confirmed_model_id,
+                })
             })
+            .await
         })
     }
 
     fn cancel_turn(
         &self,
+        logical_session_id: &SessionId,
         native_session: &NativeSessionHandle,
     ) -> BoxFuture<'_, Result<(), CoreError>> {
+        let slot = self.sessions.get(logical_session_id);
         let thread_id = native_session.native_session_id.clone();
         Box::pin(async move {
-            let turn_id = self.active_turn_id.lock().await.clone();
-            let writer = self.cancel_stdin.lock().await.clone();
-            if let Some(stdin) = writer {
-                let mut params = json!({ "threadId": thread_id });
-                if let Some(tid) = turn_id
-                    && let Some(obj) = params.as_object_mut()
-                {
-                    obj.insert("turnId".to_owned(), Value::String(tid));
+            let Ok(slot) = slot else {
+                return Ok(());
+            };
+            let request = {
+                let mut control = slot.control.lock().unwrap_or_else(PoisonError::into_inner);
+                if control.thread_id != thread_id {
+                    return Ok(());
                 }
-                if let Err(err) = stdin.send_notification("turn/cancel", params).await {
-                    tracing::warn!("failed sending codex turn/cancel notification: {err}");
-                    return Err(err);
+                match std::mem::replace(&mut control.turn, CodexTurn::PendingCancel) {
+                    CodexTurn::Running(turn_id) => control
+                        .stdin
+                        .clone()
+                        .map(|stdin| (stdin, turn_id, control.supports_interrupt)),
+                    CodexTurn::Idle => {
+                        control.turn = CodexTurn::Idle;
+                        None
+                    }
+                    CodexTurn::Starting | CodexTurn::PendingCancel => None,
                 }
+            };
+            if let Some((stdin, turn_id, supports_interrupt)) = request {
+                cancel_codex_turn(&stdin, &thread_id, &turn_id, supports_interrupt).await?;
             }
             Ok(())
         })
     }
 
+    fn close_session(&self, session_id: &SessionId) -> BoxFuture<'_, ()> {
+        let slot = self.sessions.remove(session_id);
+        Box::pin(async move {
+            if let Some(slot) = slot {
+                close_slot(&slot).await;
+            }
+        })
+    }
+
     fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>> {
         Box::pin(async move {
-            let mut guard = self.client.lock().await;
-            self.recycle_client(&mut guard).await;
+            let mut tasks = tokio::task::JoinSet::new();
+            for slot in self.sessions.shutdown() {
+                tasks.spawn(async move {
+                    close_slot(&slot).await;
+                });
+            }
+            while let Some(result) = tasks.join_next().await {
+                if let Err(err) = result {
+                    tracing::warn!("failed to join Codex shutdown: {err}");
+                }
+            }
             Ok(())
         })
     }

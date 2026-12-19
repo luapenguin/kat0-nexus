@@ -161,6 +161,7 @@ done
 
     let confirmed = agy
         .configure_session(
+            &SessionId::new("s-hot")?,
             &sess,
             SessionConfigRequest {
                 model_id: "gemini-4-carbon",
@@ -198,6 +199,7 @@ done
 
     let err_unknown = agy
         .configure_session(
+            &SessionId::new("s-hot")?,
             &sess,
             SessionConfigRequest {
                 model_id: "nonexistent-model-xyz",
@@ -217,6 +219,7 @@ done
 
     let err_unconfirmed = agy
         .configure_session(
+            &SessionId::new("s-hot")?,
             &sess,
             SessionConfigRequest {
                 model_id: "silent-ignore-model",
@@ -333,6 +336,7 @@ done
 
     let cfg = codex
         .configure_session(
+            &SessionId::new("s-codex-sw")?,
             &sess,
             SessionConfigRequest {
                 model_id: "gpt-6.2-sol",
@@ -515,6 +519,7 @@ done
 
     let confirmed_plan = agy_modern
         .configure_session(
+            &SessionId::new("s-mode-modern")?,
             &sess,
             SessionConfigRequest {
                 model_id: "gemini-4-neon",
@@ -551,6 +556,7 @@ done
 
     let bad_mode = agy_modern
         .configure_session(
+            &SessionId::new("s-mode-modern")?,
             &sess,
             SessionConfigRequest {
                 model_id: "claude-opus-5-5",
@@ -570,6 +576,7 @@ done
 
     let unconfirmed_mode = agy_modern
         .configure_session(
+            &SessionId::new("s-mode-modern")?,
             &sess,
             SessionConfigRequest {
                 model_id: "claude-opus-5-5",
@@ -611,6 +618,7 @@ done
         .await?;
     let legacy_cfg = agy_legacy
         .configure_session(
+            &SessionId::new("s-mode-legacy")?,
             &legacy_sess,
             SessionConfigRequest {
                 model_id: "gemini-4-neon",

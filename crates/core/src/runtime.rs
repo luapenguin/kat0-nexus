@@ -904,6 +904,7 @@ pub trait RuntimeAdapter: Send + Sync {
     /// `session/set_config_option` (or legacy `session/set_mode`) and verify confirmation.
     fn configure_session(
         &self,
+        _logical_session_id: &SessionId,
         _native_session: &NativeSessionHandle,
         config: SessionConfigRequest<'_>,
     ) -> BoxFuture<'_, Result<ConfirmedSessionConfig, CoreError>> {
@@ -930,8 +931,14 @@ pub trait RuntimeAdapter: Send + Sync {
     /// Propagates turn cancellation to the underlying native runtime session.
     fn cancel_turn(
         &self,
+        _logical_session_id: &SessionId,
         native_session: &NativeSessionHandle,
     ) -> BoxFuture<'_, Result<(), CoreError>>;
+
+    /// Closes any subprocess owned by this logical session.
+    fn close_session(&self, _session_id: &SessionId) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 
     /// Cleanly terminates all child processes owned by this adapter.
     fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>>;

@@ -107,35 +107,6 @@ pub(super) fn map_codex_approval_policy(_sandbox: &NativeSandboxPolicy) -> &'sta
     "on-request"
 }
 
-pub(super) fn codex_launch_fingerprint(
-    mcp_servers: &[McpServerInjection],
-    sandbox: Option<&NativeSandboxPolicy>,
-) -> String {
-    let mut parts = Vec::with_capacity(mcp_servers.len() + 1);
-    if let Some(sb) = sandbox {
-        parts.push(format!(
-            "sandbox:{}:{}:{}",
-            sb.profile, sb.approval_policy, sb.workspace_trusted
-        ));
-    }
-    for inj in mcp_servers {
-        match inj {
-            McpServerInjection::LoopbackHttp { name, url, .. } => {
-                parts.push(format!("http:{name}:{url}"));
-            }
-            McpServerInjection::Stdio {
-                name,
-                command,
-                args,
-                ..
-            } => {
-                parts.push(format!("stdio:{name}:{command}:{}", args.join(",")));
-            }
-        }
-    }
-    parts.join("|")
-}
-
 /// Builds ephemeral `codex -c ...` overrides for native sandboxing and strictly
 /// local MCP servers without ever touching `~/.codex/config.toml` or forwarding
 /// upstream MCP credentials.

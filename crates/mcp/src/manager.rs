@@ -239,7 +239,7 @@ impl LocalMcpManager {
                         prompter,
                         recorder,
                     );
-                    let broker = LocalHttpBroker::start(
+                    let broker = LocalHttpBroker::start_scoped(
                         BrokerBindTarget::ephemeral_loopback(),
                         config.mcp.broker.require_session_auth,
                         service,
@@ -248,7 +248,7 @@ impl LocalMcpManager {
                     injections.push(McpServerInjection::LoopbackHttp {
                         name: LOCAL_BROKER_SERVER_NAME.to_owned(),
                         url: broker.endpoint_url().to_owned(),
-                        ephemeral_session_token: broker.session_token().cloned(),
+                        ephemeral_session_token: None,
                     });
                     brokers.push(ManagedBroker {
                         server_name: LOCAL_BROKER_SERVER_NAME.to_owned(),
@@ -303,7 +303,7 @@ impl LocalMcpManager {
                             Arc::clone(&prompter),
                             Arc::clone(&recorder),
                         );
-                        let broker = LocalHttpBroker::start(
+                        let broker = LocalHttpBroker::start_scoped(
                             BrokerBindTarget::ephemeral_loopback(),
                             config.mcp.broker.require_session_auth,
                             service,
@@ -312,7 +312,7 @@ impl LocalMcpManager {
                         injections.push(McpServerInjection::LoopbackHttp {
                             name: name.clone(),
                             url: broker.endpoint_url().to_owned(),
-                            ephemeral_session_token: broker.session_token().cloned(),
+                            ephemeral_session_token: None,
                         });
                         brokers.push(ManagedBroker {
                             server_name: name.clone(),
@@ -366,6 +366,12 @@ impl LocalMcpManager {
         &self.injections
     }
 
+    /// Returns the number of upstream local MCP tools discovered at startup.
+    #[must_use]
+    pub const fn discovered_tool_count(&self) -> usize {
+        self.discovered_tools
+    }
+
     /// Builds session-scoped MCP server injections where every managed local
     /// HTTP broker carries a dedicated ephemeral Bearer token permanently bound
     /// to `(session_id, workspace_root)` (`S-H7`).
@@ -383,9 +389,18 @@ impl LocalMcpManager {
             match inj {
                 McpServerInjection::LoopbackHttp { name, url, .. } => {
                     if let Some(managed) = brokers.iter().find(|b| &b.server_name == name) {
-                        let token = managed
+                        let token = match managed
                             .broker
-                            .issue_session_token(session_id.clone(), workspace_root.clone())?;
+                            .issue_session_token(session_id.clone(), workspace_root.clone())
+                        {
+                            Ok(token) => token,
+                            Err(err) => {
+                                for broker in brokers.iter() {
+                                    broker.broker.revoke_session_tokens(&session_id);
+                                }
+                                return Err(err);
+                            }
+                        };
                         scoped.push(McpServerInjection::LoopbackHttp {
                             name: name.clone(),
                             url: url.clone(),
@@ -401,28 +416,9 @@ impl LocalMcpManager {
         Ok(scoped)
     }
 
-    /// Returns the number of upstream local MCP tools discovered at startup.
-    #[must_use]
-    pub const fn discovered_tool_count(&self) -> usize {
-        self.discovered_tools
-    }
-
-    /// Atomically binds the fallback `(session_id, workspace_root)` context on
-    /// all active local broker instances (used for single-process runtimes and
-    /// STDIO bridges).
-    pub async fn bind_context(
-        &self,
-        session_id: Option<SessionId>,
-        workspace_root: Option<CanonicalWorkspaceRoot>,
-    ) {
-        let brokers = self.brokers.lock().await;
-        for managed in brokers.iter() {
-            managed
-                .broker
-                .service()
-                .bind_context(session_id.clone(), workspace_root.clone())
-                .await;
-        }
+    /// Reports whether this manager issues scoped HTTP broker credentials.
+    pub async fn has_scoped_brokers(&self) -> bool {
+        !self.brokers.lock().await.is_empty()
     }
 
     /// Revokes per-session HTTP broker tokens issued to `session_id` (invoked on `session/close`).

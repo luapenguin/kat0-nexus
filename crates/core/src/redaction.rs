@@ -29,15 +29,14 @@ use crate::error::CoreError;
 #[derive(Clone, Default)]
 pub struct SecretRedactor {
     secrets: Vec<SecretString>,
+    ephemeral: Vec<SecretString>,
 }
 
 impl SecretRedactor {
     /// Creates an empty redactor.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            secrets: Vec::new(),
-        }
+        Self::default()
     }
 
     /// Registers a secret value for masking (along with its JSON-escaped form
@@ -94,12 +93,12 @@ impl SecretRedactor {
     /// suffix leaks when two registered secrets overlap in `input`).
     #[must_use]
     pub fn redact(&self, input: &str) -> String {
-        if self.secrets.is_empty() || input.is_empty() {
+        if (self.secrets.is_empty() && self.ephemeral.is_empty()) || input.is_empty() {
             return input.to_owned();
         }
 
         let mut spans: Vec<(usize, usize)> = Vec::new();
-        for secret in &self.secrets {
+        for secret in self.secrets.iter().chain(&self.ephemeral) {
             let needle = secret.expose_secret();
             if needle.is_empty() || needle.len() > input.len() {
                 continue;
@@ -141,9 +140,14 @@ impl SecretRedactor {
     /// Returns the byte length of the longest registered secret (`0` if empty).
     #[must_use]
     pub fn max_secret_len(&self) -> usize {
-        self.secrets
+        let permanent = self
+            .secrets
             .first()
-            .map_or(0, |secret| secret.expose_secret().len())
+            .map_or(0, |secret| secret.expose_secret().len());
+        self.ephemeral
+            .iter()
+            .map(|secret| secret.expose_secret().len())
+            .fold(permanent, usize::max)
     }
 }
 
@@ -175,8 +179,36 @@ impl fmt::Debug for SharedRedactor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let snap = self.snapshot();
         f.debug_struct("SharedRedactor")
-            .field("registered_count", &snap.secrets.len())
+            .field(
+                "registered_count",
+                &(snap.secrets.len() + snap.ephemeral.len()),
+            )
             .finish()
+    }
+}
+
+/// Keeps an opaque ephemeral token redacted until its last owner releases it.
+#[derive(Debug)]
+pub struct EphemeralRedaction {
+    owner: SharedRedactor,
+    token: SecretString,
+}
+
+impl Drop for EphemeralRedaction {
+    fn drop(&mut self) {
+        let mut guard = self
+            .owner
+            .inner
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let updated = Arc::make_mut(&mut guard);
+        if let Some(index) = updated
+            .ephemeral
+            .iter()
+            .position(|token| token.expose_secret() == self.token.expose_secret())
+        {
+            updated.ephemeral.swap_remove(index);
+        }
     }
 }
 
@@ -198,6 +230,37 @@ impl SharedRedactor {
         let mut updated = (**guard).clone();
         updated.register(secret);
         *guard = Arc::new(updated);
+    }
+
+    /// Registers an opaque bearer token for the lifetime of the returned guard.
+    ///
+    /// The token must have the same representation in raw text and serialized JSON.
+    pub fn register_ephemeral_token(
+        &self,
+        token: SecretString,
+    ) -> Result<EphemeralRedaction, CoreError> {
+        if token.expose_secret().is_empty()
+            || !token
+                .expose_secret()
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() && byte != b'"' && byte != b'\\')
+        {
+            return Err(CoreError::Credential(
+                "invalid opaque token for redaction".to_owned(),
+            ));
+        }
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        Arc::make_mut(&mut guard).ephemeral.push(token.clone());
+        Ok(EphemeralRedaction {
+            owner: self.clone(),
+            token,
+        })
+    }
+
+    /// Returns the current number of ephemeral token registrations.
+    #[must_use]
+    pub fn ephemeral_token_count(&self) -> usize {
+        self.snapshot().ephemeral.len()
     }
 
     /// Merges all secrets from `other` into the shared redactor.
@@ -297,7 +360,10 @@ impl fmt::Debug for StreamingRedactor {
 impl fmt::Debug for SecretRedactor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SecretRedactor")
-            .field("registered_count", &self.secrets.len())
+            .field(
+                "registered_count",
+                &(self.secrets.len() + self.ephemeral.len()),
+            )
             .finish()
     }
 }
@@ -338,6 +404,7 @@ pub struct WireTracer {
     max_line_bytes: usize,
     redactor: SharedRedactor,
     sink: Option<Arc<dyn WireTraceSink>>,
+    _ephemeral_tokens: Arc<[EphemeralRedaction]>,
 }
 
 impl fmt::Debug for WireTracer {
@@ -368,7 +435,21 @@ impl WireTracer {
             max_line_bytes,
             redactor: redactor.into(),
             sink: None,
+            _ephemeral_tokens: Arc::default(),
         })
+    }
+
+    /// Keeps child credentials redacted while the child and its diagnostics are live.
+    pub fn retaining_ephemeral_tokens<'a>(
+        &self,
+        tokens: impl Iterator<Item = &'a SecretString>,
+    ) -> Result<Self, CoreError> {
+        let mut tracer = self.clone();
+        tracer._ephemeral_tokens = tokens
+            .map(|token| self.redactor.register_ephemeral_token(token.clone()))
+            .collect::<Result<Vec<_>, _>>()?
+            .into();
+        Ok(tracer)
     }
 
     /// Returns a clone of the shared live [`SharedRedactor`] backing this tracer.

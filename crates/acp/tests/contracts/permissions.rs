@@ -37,9 +37,9 @@ use crate::support::wire::{read_until_response_id, send_json};
 
 #[cfg(unix)]
 #[tokio::test]
-async fn mcp_broker_ask_escalates_over_acp_permission_and_records_untrusted_tool_events()
+async fn concurrent_codex_sessions_scope_mcp_permissions_and_record_tool_events()
 -> Result<(), Box<dyn std::error::Error>> {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::os::unix::fs::PermissionsExt;
 
     use kat0_nexus_core::config::{McpAccessMode, McpServerConfig, McpServerRole};
@@ -55,7 +55,7 @@ async fn mcp_broker_ask_escalates_over_acp_permission_and_records_untrusted_tool
     // A simulated runtime that invokes the injected local loopback broker during its turn.
     struct BrokerCallingRuntime {
         runtime_id: RuntimeId,
-        injected: StdMutex<Vec<McpServerInjection>>,
+        injected: StdMutex<HashMap<SessionId, Vec<McpServerInjection>>>,
     }
 
     impl RuntimeAdapter for BrokerCallingRuntime {
@@ -96,7 +96,7 @@ async fn mcp_broker_ask_escalates_over_acp_permission_and_records_untrusted_tool
 
         fn start_session(
             &self,
-            _logical_session_id: &SessionId,
+            logical_session_id: &SessionId,
             _cwd: &CanonicalWorkspaceRoot,
             _model_id: &str,
             _reasoning_effort: Option<&str>,
@@ -104,7 +104,7 @@ async fn mcp_broker_ask_escalates_over_acp_permission_and_records_untrusted_tool
             _sandbox: &NativeSandboxPolicy,
         ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
             if let Ok(mut guard) = self.injected.lock() {
-                *guard = mcp_servers.to_vec();
+                guard.insert(logical_session_id.clone(), mcp_servers.to_vec());
             }
             Box::pin(async move {
                 Ok(NativeSessionHandle {
@@ -116,10 +116,15 @@ async fn mcp_broker_ask_escalates_over_acp_permission_and_records_untrusted_tool
 
         fn run_turn(
             &self,
-            _input: PromptInput,
+            input: PromptInput,
             mut sink: TurnEventSink,
         ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>> {
-            let injected = self.injected.lock().map(|g| g.clone()).unwrap_or_default();
+            let injected = self
+                .injected
+                .lock()
+                .ok()
+                .and_then(|guard| guard.get(&input.session_id).cloned())
+                .unwrap_or_default();
             Box::pin(async move {
                 let Some(McpServerInjection::LoopbackHttp {
                     url,
@@ -149,6 +154,7 @@ async fn mcp_broker_ask_escalates_over_acp_permission_and_records_untrusted_tool
 
                 let mut call_args = Map::new();
                 call_args.insert("name".to_owned(), Value::String("local_status".to_owned()));
+                call_args.insert("arguments".to_owned(), json!({ "marker": input.prompt }));
                 let res = mcp_client
                     .peer()
                     .call_tool(
@@ -157,6 +163,9 @@ async fn mcp_broker_ask_escalates_over_acp_permission_and_records_untrusted_tool
                     .await
                     .map_err(|e| CoreError::Runtime(format!("broker tool call failed: {e}")))?;
                 let _ = mcp_client.cancel().await;
+                if res.is_error == Some(true) {
+                    return Err(CoreError::Runtime(format!("MCP tool was denied: {res:?}")));
+                }
 
                 let text = res
                     .content
@@ -177,6 +186,7 @@ async fn mcp_broker_ask_escalates_over_acp_permission_and_records_untrusted_tool
 
         fn cancel_turn(
             &self,
+            _logical_session_id: &SessionId,
             _native_session: &NativeSessionHandle,
         ) -> BoxFuture<'_, Result<(), CoreError>> {
             Box::pin(async { Ok(()) })
@@ -235,7 +245,7 @@ done
     let store = AsyncSqliteStore::open(&db_path).await?;
     let runtime = Arc::new(BrokerCallingRuntime {
         runtime_id: RuntimeId::new("codex")?,
-        injected: StdMutex::new(Vec::new()),
+        injected: StdMutex::new(HashMap::new()),
     });
     let registry = AgentRegistry::with_adapters(
         vec![Arc::clone(&runtime) as Arc<dyn RuntimeAdapter>],
@@ -251,109 +261,189 @@ done
         tokio::spawn(async move { server.serve_io(BufReader::new(srv_read), srv_write).await });
     let mut client_reader = BufReader::new(client_from_srv);
 
-    send_json(
-        &mut client_to_srv,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "session/new",
-            "params": {
-                "cwd": dir.path().canonicalize()?,
-                "mcpServers": []
-            }
-        }),
-    )
-    .await?;
-    let (new_resp, _) = read_until_response_id(&mut client_reader, 1).await?;
-    let session_id_str = new_resp["result"]["sessionId"]
-        .as_str()
-        .ok_or("missing sessionId")?
-        .to_owned();
+    let mut sessions = Vec::new();
+    for (id, workspace) in [(1, "workspace-a"), (2, "workspace-b")] {
+        let cwd = dir.path().join(workspace);
+        std::fs::create_dir(&cwd)?;
+        send_json(
+            &mut client_to_srv,
+            &json!({
+                "jsonrpc": "2.0", "id": id, "method": "session/new",
+                "params": { "cwd": cwd.canonicalize()?, "mcpServers": [] },
+            }),
+        )
+        .await?;
+        let (response, _) = read_until_response_id(&mut client_reader, id).await?;
+        sessions.push(SessionId::new(
+            response["result"]["sessionId"]
+                .as_str()
+                .ok_or("missing sessionId")?,
+        )?);
+    }
+    let [a, b] = sessions.as_slice() else {
+        return Err("expected two sessions".into());
+    };
 
-    // First turn triggers MCP Ask -> ACP session/request_permission -> client replies allow_always.
-    send_json(
-        &mut client_to_srv,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": session_id_str,
-                "prompt": [{"type": "text", "text": "check local status"}]
-            }
-        }),
-    )
-    .await?;
+    for (id, session, marker) in [(3, a, "ONLY-SESSION-A"), (4, b, "ONLY-SESSION-B")] {
+        send_json(&mut client_to_srv, &json!({
+            "jsonrpc": "2.0", "id": id, "method": "session/prompt",
+            "params": { "sessionId": session.as_str(), "prompt": [{ "type": "text", "text": marker }] },
+        })).await?;
+    }
 
-    let mut permission_prompts = 0_usize;
-    let prompt_resp_1 = loop {
+    let mut approvals = HashMap::new();
+    while approvals.len() < 2 {
         let mut line = String::new();
         let n = tokio::time::timeout(Duration::from_secs(10), client_reader.read_line(&mut line))
             .await??;
-        assert!(n > 0, "unexpected EOF waiting for prompt 1");
+        assert!(n > 0, "unexpected EOF while waiting for MCP permissions");
         let frame: Value = serde_json::from_str(&line)?;
-        if frame.get("method").and_then(Value::as_str) == Some("session/request_permission") {
-            permission_prompts += 1;
-            let req_id = frame["id"].clone();
-            send_json(
-                &mut client_to_srv,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "outcome": {
-                            "outcome": "selected",
-                            "optionId": "allow_always"
-                        }
-                    }
-                }),
-            )
-            .await?;
-            continue;
+        if frame["method"] == "session/request_permission" {
+            let session = frame["params"]["sessionId"]
+                .as_str()
+                .ok_or("missing permission session")?;
+            let marker = if session == a.as_str() {
+                "ONLY-SESSION-A"
+            } else {
+                assert_eq!(session, b.as_str());
+                "ONLY-SESSION-B"
+            };
+            assert!(
+                frame["params"]["toolCall"]["rawInput"]
+                    .as_str()
+                    .is_some_and(|args| args.contains(marker))
+            );
+            assert!(
+                approvals
+                    .insert(session.to_owned(), frame["id"].clone())
+                    .is_none()
+            );
+        } else {
+            assert!(
+                !matches!(frame["id"].as_u64(), Some(3 | 4)),
+                "prompt completed before MCP permission: {frame}"
+            );
         }
-        if frame.get("id") == Some(&json!(2)) {
-            break frame;
-        }
+    }
+    let (token_a, token_b, url) = {
+        let injected = runtime
+            .injected
+            .lock()
+            .map_err(|_| "runtime injection lock poisoned")?;
+        let McpServerInjection::LoopbackHttp { url, .. } = &injected[a][0] else {
+            return Err("missing HTTP broker".into());
+        };
+        let token_a = injected[a][0].ephemeral_token().ok_or("missing token A")?;
+        let token_b = injected[b][0].ephemeral_token().ok_or("missing token B")?;
+        assert!(
+            token_a.expose_secret() != token_b.expose_secret(),
+            "sessions must have distinct tokens"
+        );
+        (token_a.clone(), token_b.clone(), url.clone())
     };
-    assert_eq!(permission_prompts, 1);
-    assert_eq!(prompt_resp_1["result"]["stopReason"], "end_turn");
+    let allow = |session: &SessionId| {
+        let request = approvals
+            .get(session.as_str())
+            .ok_or("permission request assigned to wrong session")?;
+        Ok::<_, Box<dyn std::error::Error>>(json!({
+            "jsonrpc": "2.0", "id": request,
+            "result": { "outcome": { "outcome": "selected", "optionId": "allow_always" } },
+        }))
+    };
+    send_json(&mut client_to_srv, &allow(a)?).await?;
+    let (result, _) = read_until_response_id(&mut client_reader, 3).await?;
+    assert_eq!(result["result"]["stopReason"], "end_turn");
 
-    // Second turn reuses persisted mcp_tool_grants without prompting again.
     send_json(
         &mut client_to_srv,
         &json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": session_id_str,
-                "prompt": [{"type": "text", "text": "check local status again"}]
-            }
+            "jsonrpc": "2.0", "id": 5, "method": "session/close",
+            "params": { "sessionId": a.as_str() },
         }),
     )
     .await?;
-    let (prompt_resp_2, _) = read_until_response_id(&mut client_reader, 3).await?;
-    assert_eq!(prompt_resp_2["result"]["stopReason"], "end_turn");
+    let (closed, _) = read_until_response_id(&mut client_reader, 5).await?;
+    assert!(closed.get("result").is_some(), "{closed}");
+    let closed_auth = reqwest::Client::new()
+        .post(&url)
+        .bearer_auth(token_a.expose_secret())
+        .send()
+        .await?;
+    assert_eq!(closed_auth.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-    // Verify ToolCall + ToolResult recorded in Event Store with untrusted delimiters.
-    let session_id = SessionId::new(&session_id_str)?;
-    let events = store.list_events_after(session_id, None).await?;
-    let tool_calls: Vec<_> = events
-        .iter()
-        .filter(|e| e.kind == EventKind::ToolCall)
-        .collect();
-    let tool_results: Vec<_> = events
-        .iter()
-        .filter(|e| e.kind == EventKind::ToolResult)
-        .collect();
-    assert_eq!(tool_calls.len(), 2);
-    assert_eq!(tool_results.len(), 2);
+    send_json(&mut client_to_srv, &allow(b)?).await?;
+    let (result, _) = read_until_response_id(&mut client_reader, 4).await?;
+    assert_eq!(result["result"]["stopReason"], "end_turn");
+
+    send_json(&mut client_to_srv, &json!({
+        "jsonrpc": "2.0", "id": 6, "method": "session/prompt",
+        "params": { "sessionId": b.as_str(), "prompt": [{ "type": "text", "text": "ONLY-SESSION-B" }] },
+    })).await?;
+    let (result, _) = read_until_response_id(&mut client_reader, 6).await?;
+    assert_eq!(result["result"]["stopReason"], "end_turn");
+
+    // Calling MCP outside an active turn must be denied and audited in permission_audit.
+    let mut idle_cfg = StreamableHttpClientTransportConfig::with_uri(url);
+    idle_cfg.auth_header = Some(token_b.expose_secret().to_owned());
+    let idle_client = ClientConfig::new(
+        Default::default(),
+        Implementation::new("idle-session-b", "0.1.0"),
+    )
+    .serve(StreamableHttpClientTransport::with_client(
+        reqwest::Client::new(),
+        idle_cfg,
+    ))
+    .await?;
+    let mut idle_args = Map::new();
+    idle_args.insert("name".to_owned(), Value::String("local_status".to_owned()));
+    idle_args.insert("arguments".to_owned(), json!({}));
+    let idle_res = idle_client
+        .peer()
+        .call_tool(CallToolRequestParams::new(PROGRESSIVE_CALL_TOOL).with_arguments(idle_args))
+        .await?;
+    let _ = idle_client.cancel().await;
+    assert_eq!(idle_res.is_error, Some(true));
+    let ws_b_canon = CanonicalWorkspaceRoot::new(
+        dir.path()
+            .join("workspace-b")
+            .canonicalize()?
+            .to_str()
+            .ok_or("non-UTF-8 workspace-b")?,
+    )?;
+    let audit_entries = store.list_permission_audit(Some(ws_b_canon), 20).await?;
     assert!(
-        tool_results[0]
-            .content
-            .contains("<untrusted_mcp_tool_output")
+        audit_entries
+            .iter()
+            .any(|entry| entry.action == "mcp_call_without_active_turn" && entry.scope == "deny"),
+        "expected audited denial for idle MCP call, got {audit_entries:?}"
     );
-    assert!(tool_results[0].content.contains("local-stdio-ok"));
+
+    for (session, marker, count) in [(a, "ONLY-SESSION-A", 1), (b, "ONLY-SESSION-B", 2)] {
+        let events = store.list_events_after(session.clone(), None).await?;
+        let calls: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == EventKind::ToolCall)
+            .collect();
+        let results: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == EventKind::ToolResult)
+            .collect();
+        assert_eq!(calls.len(), count);
+        assert_eq!(results.len(), count);
+        assert!(calls.iter().all(|event| event.content.contains(marker)));
+        assert!(
+            results
+                .iter()
+                .all(|event| event.content.contains("<untrusted_mcp_tool_output")
+                    && event.content.contains("local-stdio-ok"))
+        );
+        assert!(
+            calls
+                .iter()
+                .zip(results)
+                .all(|(call, result)| call.turn_id == result.turn_id)
+        );
+    }
 
     drop(client_to_srv);
     server_task.await??;
@@ -616,6 +706,7 @@ async fn stage4_workspace_trust_reuse_and_negative_security_suite()
 
         fn cancel_turn(
             &self,
+            _logical_session_id: &SessionId,
             _native_session: &NativeSessionHandle,
         ) -> BoxFuture<'_, Result<(), CoreError>> {
             self.cancel_calls.fetch_add(1, Ordering::SeqCst);

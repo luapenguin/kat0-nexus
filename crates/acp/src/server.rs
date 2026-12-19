@@ -43,7 +43,7 @@ use crate::subagents::handle_subagent_spawn;
 
 pub(crate) use prompt_content::{canonicalize_cwd, random_session_nonce};
 pub(crate) use session_handlers::process_client_forwarded_mcp_state;
-pub(crate) use state::{LogicalSessionState, ServerState};
+pub(crate) use state::{LogicalSessionState, ServerState, TurnLifecycle};
 
 use self::config_and_cancel::{
     handle_session_cancel, handle_set_config_option, handle_set_mode,
@@ -255,15 +255,12 @@ impl AcpServer {
             elicitation_broker: Arc::clone(&elicitation_broker),
         }));
 
-        let prompter = Arc::new(AcpMcpPrompter::new(
-            Arc::clone(&outbound_rpc),
-            Arc::clone(&self.state.active_turn_attribution),
-        ));
+        let prompter = Arc::new(AcpMcpPrompter::new(Arc::clone(&outbound_rpc)));
         let recorder = Arc::new(AcpMcpEventRecorder::new(
             self.state.store.clone(),
             self.state.redactor.clone(),
             self.state.config.limits,
-            Arc::clone(&self.state.active_turn_attribution),
+            Arc::downgrade(&self.state),
         ));
         let cred_resolver = BrokerCredentialResolver::default();
         let mcp_manager = match LocalMcpManager::start(LocalMcpStartOptions {

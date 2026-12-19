@@ -154,6 +154,7 @@ impl RuntimeAdapter for ResilienceMockAdapter {
 
     fn cancel_turn(
         &self,
+        _logical_session_id: &SessionId,
         _native_session: &NativeSessionHandle,
     ) -> BoxFuture<'_, Result<(), CoreError>> {
         Box::pin(async { Ok(()) })
@@ -682,6 +683,7 @@ async fn mid_turn_mcp_upstream_crash_degrades_cleanly_without_secret_leak()
 
         fn cancel_turn(
             &self,
+            _logical_session_id: &SessionId,
             _native_session: &NativeSessionHandle,
         ) -> BoxFuture<'_, Result<(), CoreError>> {
             Box::pin(async { Ok(()) })

@@ -660,6 +660,7 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
 
     fn configure_session(
         &self,
+        _logical_session_id: &SessionId,
         _native_session: &NativeSessionHandle,
         config: SessionConfigRequest<'_>,
     ) -> BoxFuture<'_, Result<ConfirmedSessionConfig, CoreError>> {
@@ -860,6 +861,7 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
 
     fn cancel_turn(
         &self,
+        _logical_session_id: &SessionId,
         _native_session: &NativeSessionHandle,
     ) -> BoxFuture<'_, Result<(), CoreError>> {
         let cancel_requested = Arc::clone(&self.cancel_requested);

@@ -1162,6 +1162,7 @@ async fn rich_turn_events_stream_to_zed_and_populate_task_state_and_tool_summary
 
         fn cancel_turn(
             &self,
+            _logical_session_id: &SessionId,
             _native_session: &NativeSessionHandle,
         ) -> BoxFuture<'_, Result<(), CoreError>> {
             Box::pin(async { Ok(()) })

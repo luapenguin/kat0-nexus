@@ -145,6 +145,7 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
 
         fn configure_session(
             &self,
+            _logical_session_id: &SessionId,
             _native_session: &NativeSessionHandle,
             config: SessionConfigRequest<'_>,
         ) -> BoxFuture<'_, Result<ConfirmedSessionConfig, CoreError>> {
@@ -199,6 +200,7 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
 
         fn cancel_turn(
             &self,
+            _logical_session_id: &SessionId,
             _native_session: &NativeSessionHandle,
         ) -> BoxFuture<'_, Result<(), CoreError>> {
             Box::pin(async { Ok(()) })
@@ -543,6 +545,7 @@ async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
 
         fn configure_session(
             &self,
+            _logical_session_id: &SessionId,
             native_session: &NativeSessionHandle,
             config: SessionConfigRequest<'_>,
         ) -> BoxFuture<'_, Result<ConfirmedSessionConfig, CoreError>> {
@@ -606,6 +609,7 @@ async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
 
         fn cancel_turn(
             &self,
+            _logical_session_id: &SessionId,
             _native_session: &NativeSessionHandle,
         ) -> BoxFuture<'_, Result<(), CoreError>> {
             Box::pin(async { Ok(()) })
@@ -869,6 +873,7 @@ async fn native_mode_selector_syncs_switches_across_runtimes_supports_set_mode_a
 
         fn configure_session(
             &self,
+            _logical_session_id: &SessionId,
             _native_session: &NativeSessionHandle,
             config: SessionConfigRequest<'_>,
         ) -> BoxFuture<'_, Result<ConfirmedSessionConfig, CoreError>> {
@@ -955,6 +960,7 @@ async fn native_mode_selector_syncs_switches_across_runtimes_supports_set_mode_a
 
         fn cancel_turn(
             &self,
+            _logical_session_id: &SessionId,
             _native_session: &NativeSessionHandle,
         ) -> BoxFuture<'_, Result<(), CoreError>> {
             Box::pin(async { Ok(()) })
