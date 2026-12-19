@@ -16,6 +16,28 @@ use crate::session::{
     TaskItem, TokenBudget, TokenMetricRecord, WorkspaceSnapshot,
 };
 
+/// Session identity verified by the MCP transport before dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSessionIdentity {
+    /// Owning logical session.
+    pub session_id: SessionId,
+    /// Authorized primary workspace.
+    pub workspace_root: CanonicalWorkspaceRoot,
+}
+
+/// Immutable attribution captured before mediating a tool invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpTurnContext {
+    /// Session and workspace authenticated by the broker.
+    pub session: McpSessionIdentity,
+    /// Turn active at dispatch time.
+    pub turn_id: crate::session::TurnId,
+    /// Runtime executing this turn.
+    pub runtime_id: RuntimeId,
+    /// Selected model at dispatch time.
+    pub model_id: String,
+}
+
 /// Input payload used to append a new event into a logical session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewSessionEvent {

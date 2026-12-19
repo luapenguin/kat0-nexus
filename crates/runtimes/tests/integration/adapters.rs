@@ -128,6 +128,7 @@ async fn registry_discovers_in_parallel_caches_by_version_and_degrades_on_failur
 
         fn cancel_turn(
             &self,
+            _logical_session_id: &SessionId,
             _native_session: &NativeSessionHandle,
         ) -> BoxFuture<'_, Result<(), CoreError>> {
             Box::pin(async move { Ok(()) })
@@ -996,5 +997,193 @@ async fn real_installed_runtimes_discover_models() -> Result<(), Box<dyn std::er
         "expected at least one local runtime to respond; failures: {:?}",
         catalog.failures
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_sessions_run_in_parallel_and_shutdown_interrupts_blocked_turns()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::{Duration, Instant};
+
+    use kat0_nexus_core::config::{PermissionsConfig, RuntimeType};
+    use kat0_nexus_core::mcp::McpServerInjection;
+    use kat0_nexus_core::permissions::NativeSandboxPolicy;
+    use kat0_nexus_core::runtime::TurnEvent;
+    use kat0_nexus_core::session::TurnId;
+    use secrecy::SecretString;
+    use tokio::sync::Notify;
+
+    use super::support::{build_adapter, write_executable_script};
+
+    let dir = tempfile::TempDir::new()?;
+    let script = dir.path().join("native-sessions");
+    write_executable_script(
+        &script,
+        r#"#!/bin/sh
+for arg in "$@"; do release="$arg"; done
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      case "$release" in
+        *codex-v2) printf '{"jsonrpc":"2.0","id":%s,"result":{"userAgent":"codex-test"}}\n' "$id";;
+        *) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id";;
+      esac;;
+    *'"method":"thread/start"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"shared-native-id"}}}\n' "$id";;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"shared-native-id"}}\n' "$id";;
+    *'"method":"turn/start"'*)
+      printf '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"started:%s"}}\n' "${KAT0_NEXUS_MCP_SESSION_TOKEN:-none}"
+      case "$line" in
+        *'"text":"cancel early"'*) while [ ! -f "$release" ]; do sleep 0.01; done;;
+        *'"text":"blocked"'*) sleep 20;;
+        *) sleep 0.5;;
+      esac
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"actual-turn-id"}}}\n' "$id"
+      case "$line" in
+        *'"text":"cancel early"'*) ;;
+        *) printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"status":"completed"}}\n';;
+      esac;;
+    *'"id":"interrupt-actual-turn-id"'*'"method":"turn/interrupt"'*'"threadId":"shared-native-id"'*'"turnId":"actual-turn-id"'*)
+      case "$release" in
+        *codex-v2) printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"status":"interrupted"}}}\n';;
+      esac;;
+    *'"method":"turn/cancel"'*'"threadId":"shared-native-id"'*'"turnId":"actual-turn-id"'*)
+      case "$release" in *codex-v2) continue;; esac
+      printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"status":"cancelled"}}\n';;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"shared-native-id","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"started"}}}}\n'
+      case "$line" in
+        *'"text":"blocked"'*) sleep 20;;
+        *) sleep 0.5;;
+      esac
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id";;
+  esac
+done
+"#,
+    )?;
+    let cwd = CanonicalWorkspaceRoot::new(dir.path().to_str().ok_or("non-UTF-8 workspace")?)?;
+    let sandbox = NativeSandboxPolicy::from_config(&PermissionsConfig::default(), true);
+    let a = SessionId::new("parallel-a")?;
+    let b = SessionId::new("parallel-b")?;
+    for (name, runtime_type) in [
+        ("codex", RuntimeType::CodexAppServer),
+        ("codex-v2", RuntimeType::CodexAppServer),
+        ("antigravity", RuntimeType::Acp),
+    ] {
+        let release = dir.path().join(name);
+        let adapter = build_adapter(
+            name,
+            runtime_type,
+            &script,
+            vec![release.to_string_lossy().into_owned()],
+            None,
+        )?;
+        let mcp_a = [McpServerInjection::LoopbackHttp {
+            name: "kat0-nexus".to_owned(),
+            url: "http://127.0.0.1:41234/mcp".to_owned(),
+            ephemeral_session_token: Some(SecretString::from("codex-session-a-token".to_owned())),
+        }];
+        let mcp_b = [McpServerInjection::LoopbackHttp {
+            name: "kat0-nexus".to_owned(),
+            url: "http://127.0.0.1:41234/mcp".to_owned(),
+            ephemeral_session_token: Some(SecretString::from("codex-session-b-token".to_owned())),
+        }];
+        let native_a = adapter
+            .start_session(&a, &cwd, "", None, &mcp_a, &sandbox)
+            .await?;
+        let native_b = adapter
+            .start_session(&b, &cwd, "", None, &mcp_b, &sandbox)
+            .await?;
+        assert_eq!(native_a.native_session_id, native_b.native_session_id);
+        let turn_input = |session_id: &SessionId, native: &NativeSessionHandle, prompt: &str| {
+            Ok::<_, CoreError>(PromptInput {
+                session_id: session_id.clone(),
+                workspace_root: cwd.clone(),
+                turn_id: TurnId::new("turn")?,
+                native_session: native.clone(),
+                model_id: String::new(),
+                reasoning_effort: None,
+                mode_id: None,
+                handoff_context: None,
+                prompt: prompt.to_owned(),
+                images: Arc::from([]),
+                embedded_resources: Arc::from([]),
+                host_mediator: None,
+                traceparent: None,
+            })
+        };
+
+        let start = Instant::now();
+        let (out_a, out_b) = tokio::join!(
+            adapter.run_turn(turn_input(&a, &native_a, "parallel")?, Box::new(|_| {})),
+            adapter.run_turn(turn_input(&b, &native_b, "parallel")?, Box::new(|_| {})),
+        );
+        let out_a = out_a?;
+        let out_b = out_b?;
+        assert_eq!(out_a.state, TurnState::Completed);
+        assert_eq!(out_b.state, TurnState::Completed);
+        if name.starts_with("codex") {
+            assert_eq!(out_a.final_text, "started:codex-session-a-token");
+            assert_eq!(out_b.final_text, "started:codex-session-b-token");
+        }
+        assert!(
+            start.elapsed() < Duration::from_millis(750),
+            "{name}: {:?}",
+            start.elapsed()
+        );
+
+        if name.starts_with("codex") {
+            let started = Arc::new(Notify::new());
+            let sink = Arc::clone(&started);
+            let outcome = tokio::time::timeout(Duration::from_secs(3), async {
+                let (turn, cancelled) = tokio::join!(
+                    adapter.run_turn(
+                        turn_input(&a, &native_a, "cancel early")?,
+                        Box::new(move |event| {
+                            if matches!(event, TurnEvent::TextDelta(_)) {
+                                sink.notify_one();
+                            }
+                        }),
+                    ),
+                    async {
+                        started.notified().await;
+                        adapter.cancel_turn(&a, &native_a).await?;
+                        std::fs::write(&release, [])?;
+                        Ok::<_, Box<dyn std::error::Error>>(())
+                    },
+                );
+                cancelled?;
+                Ok::<_, Box<dyn std::error::Error>>(turn?)
+            })
+            .await??;
+            assert_eq!(outcome.state, TurnState::Cancelled);
+        }
+
+        let started = Arc::new(Notify::new());
+        let sink = Arc::clone(&started);
+        let blocked_turn = turn_input(&b, &native_b, "blocked")?;
+        let (turn, shutdown) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                adapter.run_turn(
+                    blocked_turn,
+                    Box::new(move |event| {
+                        if matches!(event, TurnEvent::TextDelta(_)) {
+                            sink.notify_one();
+                        }
+                    }),
+                ),
+                async {
+                    started.notified().await;
+                    adapter.shutdown().await
+                },
+            )
+        })
+        .await?;
+        shutdown?;
+        assert!(matches!(turn, Err(CoreError::NativeSessionLost(_))));
+    }
     Ok(())
 }

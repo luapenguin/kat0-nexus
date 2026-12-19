@@ -12,7 +12,9 @@ use agent_client_protocol::v1::schema::{
 use kat0_nexus_core::capabilities::TraceParent;
 use kat0_nexus_core::config::NexusConfig;
 use kat0_nexus_core::error::CoreError;
-use kat0_nexus_core::jsonrpc::{ERR_INTERNAL, JsonRpcError, build_notification};
+use kat0_nexus_core::jsonrpc::{
+    ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_notification,
+};
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
 use kat0_nexus_core::redaction::SecretRedactor;
 use kat0_nexus_core::runtime::{
@@ -65,6 +67,7 @@ pub(super) struct TurnExecutionRequest<'a> {
 
 async fn start_and_register_native_session(
     state: &Arc<ServerState>,
+    out_tx: &mpsc::Sender<Value>,
     adapter: &dyn RuntimeAdapter,
     session_id: &SessionId,
     cwd: &CanonicalWorkspaceRoot,
@@ -79,23 +82,69 @@ async fn start_and_register_native_session(
             Ok(scoped) => scoped,
             Err(err) => {
                 tracing::warn!(
-                    "failed issuing per-session MCP broker token for '{}'; using default broker injection: {err}",
-                    session_id.as_str()
+                    session_id = %session_id,
+                    "failed issuing session MCP credentials: {}", state.redactor.redact(&err.to_string())
                 );
-                mgr.injections().to_vec()
+                let caps = *state.client_capabilities.read().await;
+                let notice = crate::updates::build_ephemeral_notice(
+                    caps,
+                    session_id,
+                    "warning",
+                    "MCP unavailable for this session",
+                    "Session credentials could not be issued. This runtime was started without MCP servers.",
+                    &state.redactor.snapshot(),
+                );
+                let _ = out_tx.send(notice).await;
+                Vec::new()
             }
         },
         None => Vec::new(),
     };
+    if let Some(mgr) = state.mcp_manager()
+        && mgr.has_scoped_brokers().await
+    {
+        let other_runtimes = {
+            let mut sessions = state.sessions.lock().await;
+            sessions
+                .get_mut(session_id)
+                .map(|session| {
+                    let mut runtimes = Vec::new();
+                    session.native_sessions.retain(|runtime, _| {
+                        let keep = runtime == adapter.runtime_id();
+                        if !keep {
+                            runtimes.push(runtime.clone());
+                        }
+                        keep
+                    });
+                    runtimes
+                })
+                .unwrap_or_default()
+        };
+        for runtime in other_runtimes {
+            if let Some(other) = state.registry.adapter(&runtime) {
+                other.close_session(session_id).await;
+            }
+        }
+    }
     let sandbox = match state.permission_manager() {
         Some(mgr) => mgr.native_sandbox_policy(session_id, cwd).await,
         None => NativeSandboxPolicy::from_config(&state.config.permissions, false),
     };
-    let started = adapter
+    let started = match adapter
         .start_session(session_id, cwd, model_id, reasoning, &injections, &sandbox)
         .await
-        .map_err(|err| core_to_rpc_with_config(&err, &state.config, &state.redactor))?;
-    state
+    {
+        Ok(started) => started,
+        Err(err) => {
+            cleanup_failed_start(state, adapter, session_id).await;
+            return Err(core_to_rpc_with_config(
+                &err,
+                &state.config,
+                &state.redactor,
+            ));
+        }
+    };
+    if let Err(err) = state
         .store
         .upsert_runtime_session(
             session_id.clone(),
@@ -104,24 +153,47 @@ async fn start_and_register_native_session(
             now_epoch_ms(),
         )
         .await
-        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
-    let mut sessions = state.sessions.lock().await;
-    if let Some(session) = sessions.get_mut(session_id) {
-        session
-            .native_sessions
-            .insert(started.runtime_id.clone(), started.clone());
+    {
+        cleanup_failed_start(state, adapter, session_id).await;
+        return Err(core_to_rpc(&err, &state.redactor));
     }
-    Ok(started)
+    {
+        let mut sessions = state.sessions.lock().await;
+        if let Some(session) = sessions.get_mut(session_id) {
+            session
+                .native_sessions
+                .insert(started.runtime_id.clone(), started.clone());
+            return Ok(started);
+        }
+    }
+    cleanup_failed_start(state, adapter, session_id).await;
+    Err(JsonRpcError::new(
+        ERR_INVALID_PARAMS,
+        "session was closed during runtime startup",
+    ))
+}
+
+async fn cleanup_failed_start(
+    state: &ServerState,
+    adapter: &dyn RuntimeAdapter,
+    session_id: &SessionId,
+) {
+    adapter.close_session(session_id).await;
+    if let Some(manager) = state.mcp_manager() {
+        manager.revoke_session(session_id).await;
+    }
 }
 
 async fn start_and_configure_native_session(
     state: &Arc<ServerState>,
+    out_tx: &mpsc::Sender<Value>,
     adapter: &dyn RuntimeAdapter,
     session_id: &SessionId,
     plan: &ReservedTurnPlan,
 ) -> Result<PreparedNativeSession, JsonRpcError> {
     let started = start_and_register_native_session(
         state,
+        out_tx,
         adapter,
         session_id,
         &plan.cwd,
@@ -131,6 +203,7 @@ async fn start_and_configure_native_session(
     .await?;
     let confirmed = adapter
         .configure_session(
+            session_id,
             &started,
             SessionConfigRequest {
                 model_id: &plan.model.model_id,
@@ -187,11 +260,12 @@ pub(super) async fn ensure_or_reconstruct_native_session(
         user_prompt_event_id,
     } = req;
     let Some(handle) = plan.existing_native.clone() else {
-        return start_and_configure_native_session(state, adapter, session_id, plan).await;
+        return start_and_configure_native_session(state, out_tx, adapter, session_id, plan).await;
     };
 
     match adapter
         .configure_session(
+            session_id,
             &handle,
             SessionConfigRequest {
                 model_id: &plan.model.model_id,
@@ -239,7 +313,8 @@ pub(super) async fn ensure_or_reconstruct_native_session(
                 .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
             let prepared =
-                start_and_configure_native_session(state, adapter, session_id, plan).await?;
+                start_and_configure_native_session(state, out_tx, adapter, session_id, plan)
+                    .await?;
             let reconstructed = build_handoff_if_needed(
                 state,
                 out_tx,
@@ -279,18 +354,19 @@ pub(super) async fn ensure_or_reconstruct_native_session(
 pub(super) async fn set_active_turn(
     state: &Arc<ServerState>,
     session_id: &SessionId,
-    runtime_id: &RuntimeId,
+    model: &ModelDescriptor,
     native_session: &NativeSessionHandle,
 ) -> bool {
     let mut sessions = state.sessions.lock().await;
     if let Some(session) = sessions.get_mut(session_id) {
         session.active_turn = Some(ActiveTurn {
-            runtime_id: runtime_id.clone(),
+            model_id: model.model_id.clone(),
+            runtime_id: model.runtime_id.clone(),
             native_session: native_session.clone(),
         });
         return session.lifecycle.is_cancelling();
     }
-    false
+    true
 }
 
 pub(super) async fn emit_model_banner_if_changed(
@@ -500,6 +576,7 @@ async fn reconstruct_and_retry_turn(
 
     let restarted = start_and_register_native_session(
         req.state,
+        req.out_tx,
         req.adapter,
         req.session_id,
         req.cwd,
@@ -507,8 +584,8 @@ async fn reconstruct_and_retry_turn(
         req.reasoning.as_deref(),
     )
     .await?;
-    if set_active_turn(req.state, req.session_id, &req.model.runtime_id, &restarted).await {
-        let _ = req.adapter.cancel_turn(&restarted).await;
+    if set_active_turn(req.state, req.session_id, req.model, &restarted).await {
+        let _ = req.adapter.cancel_turn(req.session_id, &restarted).await;
         return Ok(None);
     }
 
@@ -557,6 +634,7 @@ async fn reconstruct_and_retry_turn(
         traceparent: req.traceparent,
     };
 
+    let retry_redactor = req.state.redactor.snapshot();
     let retry_activity = TurnActivityTracker::default();
     let outcome = req
         .adapter
@@ -568,7 +646,7 @@ async fn reconstruct_and_retry_turn(
                 session_id: req.session_id,
                 cwd: req.cwd,
                 limits: req.state.config.limits,
-                redactor: req.turn_redactor,
+                redactor: &retry_redactor,
                 tracker: &retry_activity,
                 message_id: req.stream_message_id,
             }),

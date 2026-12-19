@@ -93,11 +93,7 @@ impl PendingConfigState {
     }
 }
 
-pub(super) fn record_initial_session_snapshot(
-    active: &mut ActiveAcpState,
-    session_id: &str,
-    raw: &Value,
-) {
+pub(super) fn record_initial_session_snapshot(active: &mut ActiveAcpState, raw: &Value) {
     let snapshot = parse_acp_config_snapshot(raw);
     if snapshot.model_config_id.is_some() {
         active.model_config_id = snapshot.model_config_id.clone();
@@ -116,21 +112,18 @@ pub(super) fn record_initial_session_snapshot(
     }
 
     if snapshot.current_model.is_some() || snapshot.current_mode.is_some() {
-        active.applied_configs.insert(
-            session_id.to_owned(),
-            AppliedAcpSessionConfig {
-                model_id: snapshot.current_model.unwrap_or_default(),
-                reasoning_effort: snapshot.current_reasoning,
-                available_reasoning_values: snapshot.reasoning_values,
-                reasoning_option_absent: snapshot.has_config_options
-                    && snapshot.reasoning_config_id.is_none(),
-                mode_id: snapshot.current_mode,
-                mode_option_absent: snapshot.has_config_options
-                    && snapshot.mode_config_id.is_none()
-                    && !snapshot.has_legacy_modes,
-                verified_by_runtime: snapshot.has_config_options,
-            },
-        );
+        active.applied_config = Some(AppliedAcpSessionConfig {
+            model_id: snapshot.current_model.unwrap_or_default(),
+            reasoning_effort: snapshot.current_reasoning,
+            available_reasoning_values: snapshot.reasoning_values,
+            reasoning_option_absent: snapshot.has_config_options
+                && snapshot.reasoning_config_id.is_none(),
+            mode_id: snapshot.current_mode,
+            mode_option_absent: snapshot.has_config_options
+                && snapshot.mode_config_id.is_none()
+                && !snapshot.has_legacy_modes,
+            verified_by_runtime: snapshot.has_config_options,
+        });
     }
 }
 
@@ -181,7 +174,7 @@ pub(super) async fn apply_acp_session_config(
     requested_reasoning: Option<&str>,
     requested_mode: Option<&str>,
 ) -> Result<ConfirmedSessionConfig, CoreError> {
-    let existing = active.applied_configs.get(native_session_id).cloned();
+    let existing = active.applied_config.clone();
 
     if let Some(ref applied) = existing
         && is_config_already_applied(
@@ -218,9 +211,7 @@ pub(super) async fn apply_acp_session_config(
         confirmed_mode_id: state.mode_id.clone(),
         verified_by_runtime: state.verified_by_runtime,
     };
-    active
-        .applied_configs
-        .insert(native_session_id.to_owned(), state.into_applied());
+    active.applied_config = Some(state.into_applied());
     Ok(confirmed)
 }
 

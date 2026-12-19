@@ -131,6 +131,18 @@ pub enum McpServerInjection {
 }
 
 impl McpServerInjection {
+    /// Borrows the bearer token issued by a local broker, if present.
+    #[must_use]
+    pub fn ephemeral_token(&self) -> Option<&SecretString> {
+        match self {
+            Self::LoopbackHttp {
+                ephemeral_session_token,
+                ..
+            } => ephemeral_session_token.as_ref(),
+            Self::Stdio { .. } => None,
+        }
+    }
+
     /// Returns the logical server name exposed to the runtime.
     #[must_use]
     pub fn name(&self) -> &str {

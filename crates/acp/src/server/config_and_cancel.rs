@@ -144,6 +144,7 @@ async fn sync_config_to_existing_native(
 
     match adapter
         .configure_session(
+            session_id,
             native_handle,
             SessionConfigRequest {
                 model_id: &target_model.model_id,
@@ -316,16 +317,16 @@ async fn apply_config_option_mutation(
 async fn cancel_sessions_and_handles(
     state: &ServerState,
     session_ids: &[SessionId],
-    active_handles: Vec<(RuntimeId, NativeSessionHandle)>,
+    active_handles: Vec<(SessionId, RuntimeId, NativeSessionHandle)>,
 ) {
     if let Some(broker) = state.elicitation_broker() {
         for sid in session_ids {
             broker.cancel_session_elicitations(sid).await;
         }
     }
-    for (runtime_id, native_session) in active_handles {
+    for (sid, runtime_id, native_session) in active_handles {
         if let Some(adapter) = state.registry.adapter(&runtime_id) {
-            let _ = adapter.cancel_turn(&native_session).await;
+            let _ = adapter.cancel_turn(&sid, &native_session).await;
         }
     }
 }
@@ -341,14 +342,14 @@ pub(super) async fn handle_session_cancel(state: &Arc<ServerState>, params: Valu
     let mut target_ids = vec![session_id.clone()];
     target_ids.extend(state.subagents.descendants_of(&session_id));
 
-    let active_handles: Vec<(RuntimeId, NativeSessionHandle)> = {
+    let active_handles: Vec<(SessionId, RuntimeId, NativeSessionHandle)> = {
         let mut sessions = state.sessions.lock().await;
         let mut handles = Vec::new();
         for sid in &target_ids {
             if let Some(s) = sessions.get_mut(sid) {
                 s.lifecycle.mark_cancelling();
                 if let Some(t) = s.active_turn.as_ref() {
-                    handles.push((t.runtime_id.clone(), t.native_session.clone()));
+                    handles.push((sid.clone(), t.runtime_id.clone(), t.native_session.clone()));
                 }
             }
         }
@@ -393,7 +394,7 @@ pub(super) async fn revoke_workspace_hot(
 
     let (revoked_sessions, active_handles): (
         Vec<SessionId>,
-        Vec<(RuntimeId, NativeSessionHandle)>,
+        Vec<(SessionId, RuntimeId, NativeSessionHandle)>,
     ) = {
         let mut sessions = state.sessions.lock().await;
         let affected_ids: HashSet<_> = sessions
@@ -413,7 +414,11 @@ pub(super) async fn revoke_workspace_hot(
             if let Some(session) = sessions.get_mut(sid) {
                 session.lifecycle.mark_cancelling();
                 if let Some(turn) = &session.active_turn {
-                    handles.push((turn.runtime_id.clone(), turn.native_session.clone()));
+                    handles.push((
+                        sid.clone(),
+                        turn.runtime_id.clone(),
+                        turn.native_session.clone(),
+                    ));
                 }
             }
         }

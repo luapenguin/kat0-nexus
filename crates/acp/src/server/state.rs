@@ -25,7 +25,6 @@ use tokio::sync::{Mutex, Notify, RwLock};
 
 use crate::config_options::SessionSelection;
 use crate::elicitation::ElicitationBroker;
-use crate::mcp_bridge::ActiveTurnAttribution;
 use crate::permissions::WorkspacePermissionManager;
 use crate::subagents::SubagentManager;
 
@@ -43,6 +42,7 @@ pub(crate) struct Services {
 
 #[derive(Debug)]
 pub(crate) struct ActiveTurn {
+    pub(crate) model_id: String,
     pub(crate) runtime_id: RuntimeId,
     pub(crate) native_session: NativeSessionHandle,
 }
@@ -145,7 +145,6 @@ pub(crate) struct ServerState {
     pub(crate) sessions: Mutex<HashMap<SessionId, LogicalSessionState>>,
     services: StdRwLock<Option<Arc<Services>>>,
     pub(crate) subagents: SubagentManager,
-    pub(crate) active_turn_attribution: Arc<StdRwLock<Option<ActiveTurnAttribution>>>,
     pub(crate) client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
     pub(crate) client_identity: RwLock<Option<ClientIdentity>>,
     pub(crate) initialized: AtomicBool,
@@ -187,7 +186,6 @@ impl ServerState {
             sessions: Mutex::new(HashMap::new()),
             services: StdRwLock::new(None),
             subagents: SubagentManager::new(max_parallel_agents),
-            active_turn_attribution: Arc::new(StdRwLock::new(None)),
             client_capabilities: Arc::new(RwLock::new(NegotiatedClientCapabilities::default())),
             client_identity: RwLock::new(None),
             initialized: AtomicBool::new(false),
@@ -235,26 +233,6 @@ impl ServerState {
     #[must_use]
     pub(crate) fn elicitation_broker(&self) -> Option<Arc<ElicitationBroker>> {
         self.services().map(|s| Arc::clone(&s.elicitation_broker))
-    }
-}
-
-pub(super) struct ActiveTurnAttributionGuard {
-    slot: Arc<StdRwLock<Option<ActiveTurnAttribution>>>,
-}
-
-impl ActiveTurnAttributionGuard {
-    pub(super) fn enter(
-        slot: Arc<StdRwLock<Option<ActiveTurnAttribution>>>,
-        attribution: ActiveTurnAttribution,
-    ) -> Self {
-        *slot.write().unwrap_or_else(PoisonError::into_inner) = Some(attribution);
-        Self { slot }
-    }
-}
-
-impl Drop for ActiveTurnAttributionGuard {
-    fn drop(&mut self) {
-        *self.slot.write().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 

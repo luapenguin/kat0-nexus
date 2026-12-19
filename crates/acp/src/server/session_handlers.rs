@@ -249,14 +249,8 @@ async fn log_linked_git_worktree(cwd: &CanonicalWorkspaceRoot) {
 async fn bind_session_services(
     state: &ServerState,
     session_id: &SessionId,
-    cwd: &CanonicalWorkspaceRoot,
     root_set: &WorkspaceRootSet,
 ) {
-    if let Some(mcp_mgr) = state.mcp_manager() {
-        mcp_mgr
-            .bind_context(Some(session_id.clone()), Some(cwd.clone()))
-            .await;
-    }
     if let Some(perm_mgr) = state.permission_manager() {
         perm_mgr
             .register_session_roots(session_id.clone(), root_set.clone())
@@ -336,7 +330,7 @@ pub(super) async fn handle_session_new(
 
     let negotiated_caps = *state.client_capabilities.read().await;
     let config_options = build_config_options_json(&catalog, &selection, negotiated_caps);
-    bind_session_services(state, &session_id, &cwd, &root_set).await;
+    bind_session_services(state, &session_id, &root_set).await;
 
     {
         let mut sessions = state.sessions.lock().await;
@@ -448,7 +442,7 @@ pub(super) async fn handle_session_load(
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
     let has_existing_title = summary.title.is_some();
 
-    bind_session_services(state, &session_id, &cwd, &root_set).await;
+    bind_session_services(state, &session_id, &root_set).await;
 
     let catalog = ensure_catalog(state).await;
     let negotiated_caps = *state.client_capabilities.read().await;

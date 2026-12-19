@@ -135,8 +135,7 @@ where
     Ok(())
 }
 
-/// Cloneable, short-lock handle for writing JSON-RPC notifications (such as
-/// `session/cancel` or `turn/cancel`) to a child's `stdin` concurrently while
+/// Cloneable, short-lock handle for writing JSON-RPC messages to a child's `stdin` concurrently while
 /// another task awaits `stdout`.
 #[derive(Debug, Clone)]
 pub(crate) struct ChildStdinHandle {
@@ -158,7 +157,7 @@ impl ChildStdinHandle {
         write_bounded_frame(&mut *stdin, &frame, self.channel, self.limits, &self.tracer).await
     }
 
-    async fn write_frame(&self, frame: &Value) -> Result<(), CoreError> {
+    pub(crate) async fn write_frame(&self, frame: &Value) -> Result<(), CoreError> {
         let mut stdin = self.stdin.lock().await;
         write_bounded_frame(&mut *stdin, frame, self.channel, self.limits, &self.tracer).await
     }

@@ -328,12 +328,6 @@ pub(crate) async fn handle_session_resume(
         .await
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
-    if let Some(mcp_mgr) = state.mcp_manager() {
-        mcp_mgr
-            .bind_context(Some(session_id.clone()), Some(cwd.clone()))
-            .await;
-    }
-
     if let Some(perm_mgr) = state.permission_manager() {
         perm_mgr
             .register_session_roots(session_id.clone(), root_set.clone())
@@ -419,24 +413,24 @@ pub(crate) async fn handle_session_close(
     let mut to_close = state.subagents.descendants_of(&session_id);
     to_close.push(session_id);
 
-    let removed_sessions: Vec<LogicalSessionState> = {
+    let removed_sessions: Vec<(&SessionId, LogicalSessionState)> = {
         let mut sessions = state.sessions.lock().await;
         let mut out = Vec::new();
         for sid in &to_close {
             if let Some(s) = sessions.remove(sid) {
-                out.push(s);
+                out.push((sid, s));
             }
         }
         out
     };
 
-    for mut closed in removed_sessions {
+    for (sid, mut closed) in removed_sessions {
         closed.lifecycle.mark_cancelling();
         closed.turn_released.notify_waiters();
         if let Some(active) = closed.active_turn
             && let Some(adapter) = state.registry.adapter(&active.runtime_id)
         {
-            let _ = adapter.cancel_turn(&active.native_session).await;
+            let _ = adapter.cancel_turn(sid, &active.native_session).await;
         }
     }
 
@@ -454,6 +448,9 @@ pub(crate) async fn handle_session_close(
         for sid in &to_close {
             mcp_mgr.revoke_session(sid).await;
         }
+    }
+    for sid in &to_close {
+        state.registry.close_session(sid).await;
     }
     {
         let mut pending = state.pending_forwarded_mcp_consent.lock().await;
@@ -608,12 +605,6 @@ pub(crate) async fn handle_session_fork(
         );
         forked_state.additional_roots = fork_root_set.additional().to_vec();
         sessions.insert(new_session_id.clone(), forked_state);
-    }
-
-    if let Some(mcp_mgr) = state.mcp_manager() {
-        mcp_mgr
-            .bind_context(Some(new_session_id.clone()), Some(target_cwd))
-            .await;
     }
 
     let mut post_notifications = vec![build_available_commands_notification(&new_session_id)];

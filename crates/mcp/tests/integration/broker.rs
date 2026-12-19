@@ -15,7 +15,7 @@ use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision};
 use kat0_nexus_core::redaction::{SecretRedactor, SharedRedactor};
 use kat0_nexus_core::runtime::BoxFuture;
 use kat0_nexus_core::session::{Criticality, EventKind, PayloadBlob, RuntimeId, SessionId, TurnId};
-use kat0_nexus_core::traits::NewSessionEvent;
+use kat0_nexus_core::traits::{McpTurnContext, NewSessionEvent};
 use kat0_nexus_mcp::{
     BrokerBindTarget, BrokerCredentialResolver, DenyOnAskPrompter, LocalHttpBroker,
     McpApprovalOutcome, McpApprovalRequest, McpBrokerService, McpBrokerServiceConfig,
@@ -101,6 +101,7 @@ struct RecordingSink {
 impl ToolEventRecorder for RecordingSink {
     fn record_tool_exchange(
         &self,
+        _turn: Option<McpTurnContext>,
         server_name: String,
         tool_name: String,
         _redacted_args: String,
@@ -250,7 +251,7 @@ async fn local_http_broker_enforces_auth_policy_ask_escalation_redaction_and_rev
         Default::default(),
         Implementation::new("test-runtime", "0.1.0"),
     );
-    let client = client_info.serve(transport).await?;
+    let client = client_info.clone().serve(transport).await?;
 
     let tools = client.peer().list_all_tools().await?;
     let names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
@@ -412,7 +413,7 @@ async fn builtin_session_recall_and_resolve_payload_ref_enforce_isolation_and_re
         Default::default(),
         Implementation::new("test-recall-client", "0.1.0"),
     );
-    let client = client_info.serve(transport).await?;
+    let client = client_info.clone().serve(transport).await?;
 
     let tools = client.peer().list_all_tools().await?;
     let names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
@@ -428,7 +429,12 @@ async fn builtin_session_recall_and_resolve_payload_ref_enforce_isolation_and_re
         .await?;
     assert_eq!(unbound.is_error, Some(true));
 
-    broker.service().set_session_id(Some(sid_a)).await;
+    client.cancel().await?;
+    let token = broker.issue_session_token(sid_a, CanonicalWorkspaceRoot::new("/workspace-a")?)?;
+    let mut cfg = StreamableHttpClientTransportConfig::with_uri(broker.endpoint_url());
+    cfg.auth_header = Some(token.expose_secret().to_owned());
+    let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), cfg);
+    let client = client_info.serve(transport).await?;
     let recall = client
         .peer()
         .call_tool(

@@ -236,6 +236,7 @@ impl RuntimeAdapter for MockRuntimeAdapter {
 
     fn cancel_turn(
         &self,
+        _logical_session_id: &SessionId,
         _native_session: &NativeSessionHandle,
     ) -> BoxFuture<'_, Result<(), CoreError>> {
         let notify = Arc::clone(&self.cancel_notify);

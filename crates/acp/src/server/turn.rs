@@ -26,12 +26,11 @@ use tokio::sync::mpsc;
 
 use crate::commands::{execute_local_command, parse_local_command};
 use crate::errors::core_to_rpc;
-use crate::mcp_bridge::ActiveTurnAttribution;
 use crate::session_lifecycle::maybe_auto_title_session;
 use crate::updates::emit_state_update;
 
 use super::prompt_content::extract_prompt_content;
-use super::state::{ActiveTurnAttributionGuard, ServerState};
+use super::state::ServerState;
 
 use self::handoff::{HandoffBuildRequest, build_handoff_if_needed, persist_handoff_event};
 use self::native::{
@@ -240,21 +239,6 @@ async fn execute_reserved_prompt(
         }
     }
 
-    if let Some(mcp_mgr) = state.mcp_manager() {
-        mcp_mgr
-            .bind_context(Some(session_id.clone()), Some(plan.cwd.clone()))
-            .await;
-    }
-    let _attribution_guard = ActiveTurnAttributionGuard::enter(
-        Arc::clone(&state.active_turn_attribution),
-        ActiveTurnAttribution {
-            session_id: session_id.clone(),
-            turn_id: turn_id.clone(),
-            runtime_id: plan.model.runtime_id.clone(),
-            model_id: Some(plan.model.model_id.clone()),
-        },
-    );
-
     // 4. Obtain or start the native runtime session and confirm active model/reasoning/mode.
     let prepared = ensure_or_reconstruct_native_session(
         PrepareNativeSessionRequest {
@@ -272,15 +256,10 @@ async fn execute_reserved_prompt(
     )
     .await?;
 
-    if set_active_turn(
-        state,
-        &session_id,
-        &plan.model.runtime_id,
-        &prepared.native_session,
-    )
-    .await
-    {
-        let _ = adapter.cancel_turn(&prepared.native_session).await;
+    if set_active_turn(state, &session_id, &plan.model, &prepared.native_session).await {
+        let _ = adapter
+            .cancel_turn(&session_id, &prepared.native_session)
+            .await;
         return serde_json::to_value(PromptResponse::new(StopReason::Cancelled))
             .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")));
     }
@@ -331,8 +310,6 @@ async fn execute_reserved_prompt(
             .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")));
     };
 
-    drop(_attribution_guard);
-
     let effective_model_id = outcome
         .confirmed_model_id
         .clone()
@@ -340,6 +317,9 @@ async fn execute_reserved_prompt(
 
     // 6–9. Persist reply/tool/task outcomes, advance checkpoints conservatively,
     //      record disaggregated token telemetry, and emit real usage updates.
+    //      Re-snapshot the redactor so any ephemeral token minted during a
+    //      mid-turn native reconstruction is guaranteed to be redacted.
+    let persist_redactor = state.redactor.snapshot();
     persist_turn_outcomes(TurnOutcomePersistence {
         state,
         session_id: &session_id,
@@ -349,7 +329,7 @@ async fn execute_reserved_prompt(
         user_prompt_event: &user_prompt_event,
         outcome: &outcome,
         activity: &activity,
-        turn_redactor: &turn_redactor,
+        turn_redactor: &persist_redactor,
     })
     .await?;
 

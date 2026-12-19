@@ -13,7 +13,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
 use std::time::Duration;
 
@@ -31,11 +31,11 @@ use kat0_nexus_core::mcp::{
     McpToolDescriptor, McpToolGrant, format_untrusted_mcp_output, sanitize_mcp_metadata_text,
 };
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision};
-use kat0_nexus_core::redaction::SharedRedactor;
+use kat0_nexus_core::redaction::{EphemeralRedaction, SharedRedactor};
 use kat0_nexus_core::runtime::BoxFuture;
 use kat0_nexus_core::session::{ContentHash, SessionId};
 use kat0_nexus_core::time::now_epoch_ms;
-use kat0_nexus_core::traits::McpBrokerStore;
+use kat0_nexus_core::traits::{McpBrokerStore, McpSessionIdentity, McpTurnContext};
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
@@ -48,7 +48,6 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceBuilder;
 use tower::limit::ConcurrencyLimitLayer;
@@ -80,6 +79,8 @@ pub struct McpApprovalRequest {
     pub redacted_arguments: String,
     /// Canonical workspace root, if bound.
     pub workspace_root: Option<CanonicalWorkspaceRoot>,
+    /// Immutable attribution for ACP-managed calls.
+    pub turn: Option<McpTurnContext>,
 }
 
 /// User decision returned from an ACP `session/request_permission` prompt.
@@ -120,9 +121,18 @@ impl McpPermissionPrompter for DenyOnAskPrompter {
 /// Audit/event sink recording authorized MCP tool calls and redacted results
 /// into `Event Store` (strictly delimited as untrusted data).
 pub trait ToolEventRecorder: Send + Sync {
+    /// Resolves the active turn once, before policy and approval.
+    fn resolve_turn(
+        &self,
+        _session: Option<&McpSessionIdentity>,
+    ) -> BoxFuture<'_, Result<Option<McpTurnContext>, CoreError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Records an authorized MCP tool invocation and its redacted result payload.
     fn record_tool_exchange(
         &self,
+        turn: Option<McpTurnContext>,
         server_name: String,
         tool_name: String,
         redacted_args: String,
@@ -138,6 +148,7 @@ pub struct NoopToolEventRecorder;
 impl ToolEventRecorder for NoopToolEventRecorder {
     fn record_tool_exchange(
         &self,
+        _turn: Option<McpTurnContext>,
         _server_name: String,
         _tool_name: String,
         _redacted_args: String,
@@ -178,16 +189,11 @@ fn generate_ephemeral_session_token() -> Result<SecretString, CoreError> {
     Ok(SecretString::from(hex))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct BrokerSessionBinding {
-    session_id: SessionId,
-    workspace_root: CanonicalWorkspaceRoot,
-}
-
-#[derive(Debug, Default, Clone)]
-struct DefaultBrokerContext {
-    workspace_root: Option<CanonicalWorkspaceRoot>,
-    session_id: Option<SessionId>,
+    identity: McpSessionIdentity,
+    revoked: CancellationToken,
+    _redaction: Arc<EphemeralRedaction>,
 }
 
 /// `rmcp::ServerHandler` mediating all local MCP tool discovery and execution
@@ -199,11 +205,10 @@ pub struct McpBrokerService {
     config: McpBrokerServiceConfig,
     redactor: SharedRedactor,
     store: Option<Arc<dyn McpBrokerStore>>,
-    default_context: Arc<RwLock<DefaultBrokerContext>>,
+    workspace_root: Option<CanonicalWorkspaceRoot>,
     prompter: Arc<dyn McpPermissionPrompter>,
     recorder: Arc<dyn ToolEventRecorder>,
     revoked: Arc<AtomicBool>,
-    revocation_epoch: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for McpBrokerService {
@@ -233,42 +238,17 @@ impl McpBrokerService {
             config,
             redactor: redactor.into(),
             store,
-            default_context: Arc::new(RwLock::new(DefaultBrokerContext {
-                workspace_root,
-                session_id: None,
-            })),
+            workspace_root,
             prompter,
             recorder,
             revoked: Arc::new(AtomicBool::new(false)),
-            revocation_epoch: Arc::new(AtomicU64::new(0)),
         }
-    }
-
-    /// Atomically updates the fallback `(session_id, workspace_root)` context
-    /// used for single-session or STDIO bridge calls that do not carry a
-    /// per-session HTTP bearer token binding.
-    pub async fn bind_context(
-        &self,
-        session_id: Option<SessionId>,
-        workspace_root: Option<CanonicalWorkspaceRoot>,
-    ) {
-        let mut guard = self.default_context.write().await;
-        guard.session_id = session_id;
-        guard.workspace_root = workspace_root;
-    }
-
-    /// Updates the fallback logical [`SessionId`] scoping built-in read-only
-    /// `session_recall` and `resolve_payload_ref` tool invocations.
-    pub async fn set_session_id(&self, session_id: Option<SessionId>) {
-        let mut guard = self.default_context.write().await;
-        guard.session_id = session_id;
     }
 
     /// Immediately revokes this broker service instance so all subsequent tool
     /// calls are denied until explicitly re-enabled or restarted.
     pub fn revoke_all_active(&self) {
         self.revoked.store(true, Ordering::Release);
-        self.revocation_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Returns the underlying [`ToolRegistry`].
@@ -281,24 +261,18 @@ impl McpBrokerService {
         &self.redactor
     }
 
-    async fn resolve_workspace_root(
+    fn resolve_workspace_root(
         &self,
-        explicit_binding: Option<&BrokerSessionBinding>,
+        binding: Option<&BrokerSessionBinding>,
     ) -> Option<CanonicalWorkspaceRoot> {
-        if let Some(binding) = explicit_binding {
-            return Some(binding.workspace_root.clone());
-        }
-        self.default_context.read().await.workspace_root.clone()
+        binding
+            .map(|binding| &binding.identity.workspace_root)
+            .or(self.workspace_root.as_ref())
+            .cloned()
     }
 
-    async fn resolve_session_id(
-        &self,
-        explicit_binding: Option<&BrokerSessionBinding>,
-    ) -> Option<SessionId> {
-        if let Some(binding) = explicit_binding {
-            return Some(binding.session_id.clone());
-        }
-        self.default_context.read().await.session_id.clone()
+    fn resolve_session_id(binding: Option<&BrokerSessionBinding>) -> Option<SessionId> {
+        binding.map(|binding| binding.identity.session_id.clone())
     }
 
     async fn evaluate_effective_decision(
@@ -349,6 +323,18 @@ impl McpBrokerService {
             ])));
         }
 
+        let turn = match self
+            .recorder
+            .resolve_turn(explicit_binding.map(|binding| &binding.identity))
+            .await
+        {
+            Ok(turn) => turn,
+            Err(err) => {
+                return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                    ContentBlock::text(self.redact_str(&err.to_string())),
+                ])));
+            }
+        };
         let Some(descriptor) = self.registry.describe(target_name).await else {
             return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                 ContentBlock::text(format!(
@@ -357,7 +343,7 @@ impl McpBrokerService {
             ])));
         };
 
-        let workspace_root = self.resolve_workspace_root(explicit_binding).await;
+        let workspace_root = self.resolve_workspace_root(explicit_binding);
         let decision = match self
             .evaluate_effective_decision(&descriptor, workspace_root.as_ref())
             .await
@@ -396,6 +382,7 @@ impl McpBrokerService {
                             .map(|d| self.redact_str(d)),
                         redacted_arguments: format_approval_args_preview(&redacted_args),
                         workspace_root: workspace_root.clone(),
+                        turn: turn.clone(),
                     })
                     .await
                 {
@@ -407,6 +394,22 @@ impl McpBrokerService {
                         ])));
                     }
                 };
+
+                if let Some(original_turn) = &turn
+                    && outcome != McpApprovalOutcome::Deny
+                    && self
+                        .recorder
+                        .resolve_turn(Some(&original_turn.session))
+                        .await
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        != Some(original_turn)
+                {
+                    return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                        ContentBlock::text("MCP approval expired with its originating turn."),
+                    ])));
+                }
 
                 match outcome {
                     McpApprovalOutcome::Deny => {
@@ -497,6 +500,7 @@ impl McpBrokerService {
 
         self.recorder
             .record_tool_exchange(
+                turn,
                 descriptor.server_name.clone(),
                 descriptor.name.clone(),
                 redacted_args,
@@ -709,7 +713,7 @@ impl McpBrokerService {
                 ContentBlock::text("session_recall unavailable: no local session store attached."),
             ])));
         };
-        let Some(session_id) = self.resolve_session_id(explicit_binding).await else {
+        let Some(session_id) = Self::resolve_session_id(explicit_binding) else {
             return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                 ContentBlock::text("session_recall denied: no active session bound to broker."),
             ])));
@@ -804,7 +808,7 @@ impl McpBrokerService {
                 ),
             ])));
         };
-        let Some(session_id) = self.resolve_session_id(explicit_binding).await else {
+        let Some(session_id) = Self::resolve_session_id(explicit_binding) else {
             return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                 ContentBlock::text(
                     "resolve_payload_ref denied: no active session bound to broker.",
@@ -961,15 +965,35 @@ impl ServerHandler for McpBrokerService {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let explicit_binding = extract_session_binding(&context);
+        if let Some(binding) = &explicit_binding {
+            tokio::select! {
+                biased;
+                _ = binding.revoked.cancelled() => Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                    ContentBlock::text("MCP session token was revoked"),
+                ]))),
+                result = self.dispatch_tool(request, Some(binding)) => result,
+            }
+        } else {
+            self.dispatch_tool(request, None).await
+        }
+    }
+}
+
+impl McpBrokerService {
+    async fn dispatch_tool(
+        &self,
+        request: CallToolRequestParams,
+        explicit_binding: Option<&BrokerSessionBinding>,
+    ) -> Result<CallToolResponse, ErrorData> {
         let name = request.name.as_ref();
         if name == SESSION_RECALL_TOOL {
             return self
-                .handle_session_recall(request.arguments, explicit_binding.as_ref())
+                .handle_session_recall(request.arguments, explicit_binding)
                 .await;
         }
         if name == RESOLVE_PAYLOAD_REF_TOOL {
             return self
-                .handle_resolve_payload_ref(request.arguments, explicit_binding.as_ref())
+                .handle_resolve_payload_ref(request.arguments, explicit_binding)
                 .await;
         }
         match self.config.discovery_mode {
@@ -979,7 +1003,7 @@ impl ServerHandler for McpBrokerService {
                     self.handle_progressive_describe(request.arguments).await
                 }
                 PROGRESSIVE_CALL_TOOL => {
-                    self.handle_progressive_call(request.arguments, explicit_binding.as_ref())
+                    self.handle_progressive_call(request.arguments, explicit_binding)
                         .await
                 }
                 other => Err(ErrorData::invalid_params(
@@ -990,7 +1014,7 @@ impl ServerHandler for McpBrokerService {
                 )),
             },
             ToolDiscoveryMode::Direct => {
-                self.execute_target_tool(name, request.arguments, explicit_binding.as_ref())
+                self.execute_target_tool(name, request.arguments, explicit_binding)
                     .await
             }
         }
@@ -1005,7 +1029,7 @@ struct RegisteredSessionToken {
 
 #[derive(Clone)]
 struct AuthState {
-    expected_token: SecretString,
+    expected_token: Option<SecretString>,
     session_tokens: Arc<StdRwLock<HashMap<[u8; 32], RegisteredSessionToken>>>,
     revoked: Arc<AtomicBool>,
 }
@@ -1017,7 +1041,8 @@ struct AuthState {
 pub struct LocalHttpBroker {
     bound_addr: SocketAddr,
     endpoint_url: String,
-    session_token: SecretString,
+    session_token: Option<SecretString>,
+    _master_redaction: Option<EphemeralRedaction>,
     session_tokens: Arc<StdRwLock<HashMap<[u8; 32], RegisteredSessionToken>>>,
     revoked: Arc<AtomicBool>,
     cancellation: CancellationToken,
@@ -1045,6 +1070,24 @@ impl LocalHttpBroker {
         require_session_auth: bool,
         service: McpBrokerService,
     ) -> Result<Self, CoreError> {
+        Self::start_with_auth(bind_target, require_session_auth, service, false).await
+    }
+
+    /// Starts a broker requiring a distinct, scoped Bearer token on every request.
+    pub async fn start_scoped(
+        bind_target: BrokerBindTarget,
+        require_session_auth: bool,
+        service: McpBrokerService,
+    ) -> Result<Self, CoreError> {
+        Self::start_with_auth(bind_target, require_session_auth, service, true).await
+    }
+
+    async fn start_with_auth(
+        bind_target: BrokerBindTarget,
+        require_session_auth: bool,
+        service: McpBrokerService,
+        scoped: bool,
+    ) -> Result<Self, CoreError> {
         if !require_session_auth {
             return Err(CoreError::InvalidConfig(
                 "LocalHttpBroker requires require_session_auth = true".to_owned(),
@@ -1066,8 +1109,13 @@ impl LocalHttpBroker {
             }
         };
 
-        let session_token = generate_ephemeral_session_token()?;
-        service.redactor().register(session_token.clone());
+        let session_token = (!scoped)
+            .then(generate_ephemeral_session_token)
+            .transpose()?;
+        let master_redaction = session_token
+            .clone()
+            .map(|token| service.redactor().register_ephemeral_token(token))
+            .transpose()?;
 
         let listener = TcpListener::bind(addr).await.map_err(|err| {
             CoreError::Runtime(format!("failed to bind local MCP broker on {addr}: {err}"))
@@ -1104,6 +1152,7 @@ impl LocalHttpBroker {
         let http_cfg = StreamableHttpServerConfig::default()
             .with_cancellation_token(cancellation.child_token())
             .with_max_request_body_bytes(max_body_bytes)
+            .with_legacy_session_mode(!scoped)
             .with_allowed_hosts(allowed_hosts)
             .enforce_origin_validation();
         let mcp_service = StreamableHttpService::new(
@@ -1147,6 +1196,7 @@ impl LocalHttpBroker {
             bound_addr,
             endpoint_url,
             session_token,
+            _master_redaction: master_redaction,
             session_tokens,
             revoked,
             cancellation,
@@ -1164,29 +1214,56 @@ impl LocalHttpBroker {
         workspace_root: CanonicalWorkspaceRoot,
     ) -> Result<SecretString, CoreError> {
         let token = generate_ephemeral_session_token()?;
-        self.service.redactor().register(token.clone());
         let key = *blake3::hash(token.expose_secret().as_bytes()).as_bytes();
         let mut guard = self
             .session_tokens
             .write()
             .unwrap_or_else(PoisonError::into_inner);
+        if self.revoked.load(Ordering::Acquire) {
+            return Err(CoreError::PermissionDenied(
+                "MCP broker was revoked".to_owned(),
+            ));
+        }
+        Self::revoke_matching(&mut guard, |identity| identity.session_id == session_id);
         if guard.len() >= MAX_ACTIVE_SESSION_TOKENS {
             return Err(CoreError::BudgetExceeded {
                 requested: guard.len() + 1,
                 limit: MAX_ACTIVE_SESSION_TOKENS,
             });
         }
+        let redaction = self
+            .service
+            .redactor()
+            .register_ephemeral_token(token.clone())?;
         guard.insert(
             key,
             RegisteredSessionToken {
                 token: token.clone(),
                 binding: BrokerSessionBinding {
-                    session_id,
-                    workspace_root,
+                    identity: McpSessionIdentity {
+                        session_id,
+                        workspace_root,
+                    },
+                    revoked: CancellationToken::new(),
+                    _redaction: Arc::new(redaction),
                 },
             },
         );
         Ok(token)
+    }
+
+    fn revoke_matching(
+        tokens: &mut HashMap<[u8; 32], RegisteredSessionToken>,
+        matches: impl Fn(&McpSessionIdentity) -> bool,
+    ) {
+        tokens.retain(|_, entry| {
+            if matches(&entry.binding.identity) {
+                entry.binding.revoked.cancel();
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// Revokes all per-session tokens associated with `session_id`.
@@ -1195,19 +1272,17 @@ impl LocalHttpBroker {
             .session_tokens
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        guard.retain(|_, entry| &entry.binding.session_id != session_id);
+        Self::revoke_matching(&mut guard, |identity| &identity.session_id == session_id);
     }
 
-    /// Revokes all per-session tokens associated with `workspace_root` or nested
-    /// workspaces lexically contained within it.
+    /// Revokes per-session tokens associated with the workspace or its descendants.
     pub fn revoke_workspace_tokens(&self, workspace_root: &CanonicalWorkspaceRoot) {
         let mut guard = self
             .session_tokens
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        guard.retain(|_, entry| {
-            &entry.binding.workspace_root != workspace_root
-                && !workspace_root.strictly_contains_lexical(entry.binding.workspace_root.as_str())
+        Self::revoke_matching(&mut guard, |identity| {
+            workspace_root.strictly_contains_lexical(identity.workspace_root.as_str())
         });
     }
 
@@ -1226,7 +1301,7 @@ impl LocalHttpBroker {
     /// Returns the ephemeral bearer token for this broker.
     #[must_use]
     pub fn session_token(&self) -> Option<&SecretString> {
-        Some(&self.session_token)
+        self.session_token.as_ref()
     }
 
     /// Returns the underlying [`McpBrokerService`].
@@ -1238,15 +1313,19 @@ impl LocalHttpBroker {
     /// Immediately revokes both HTTP session authentication and active broker tool execution.
     pub fn revoke(&self) {
         self.revoked.store(true, Ordering::Release);
-        self.session_tokens
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        Self::revoke_matching(
+            &mut self
+                .session_tokens
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+            |_| true,
+        );
         self.service.revoke_all_active();
     }
 
     /// Gracefully shuts down the loopback HTTP listener.
     pub async fn shutdown(&mut self) {
+        self.revoke();
         self.cancellation.cancel();
         if let Some(handle) = self.server_task.take() {
             let _ = handle.await;
@@ -1256,6 +1335,7 @@ impl LocalHttpBroker {
 
 impl Drop for LocalHttpBroker {
     fn drop(&mut self) {
+        self.revoke();
         self.cancellation.cancel();
     }
 }
@@ -1314,7 +1394,12 @@ async fn require_local_auth(
         return next.run(req).await;
     }
 
-    if !matches_bearer_constant_time(raw_header, &auth.expected_token) {
+    if !auth
+        .expected_token
+        .as_ref()
+        .is_some_and(|token| matches_bearer_constant_time(raw_header, token))
+    {
+        tracing::warn!("rejected MCP request without valid session authentication");
         return (StatusCode::UNAUTHORIZED, "invalid local session token").into_response();
     }
 
