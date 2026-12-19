@@ -203,14 +203,13 @@ impl WorkspaceSandbox {
     /// blocking symlink escapes, traversal, TOCTOU, and files larger than `max_bytes`.
     pub fn read_text_file(&self, raw_path: &str, max_bytes: usize) -> Result<String, CoreError> {
         let rel = self.normalize_relative_path(raw_path)?;
-        self.reject_special_node(&rel)?;
-        let file = self.dir.open(&rel).map_err(|err| {
+        let file = self.open_read_target(&rel).map_err(|err| {
             CoreError::PermissionDenied(format!(
                 "sandbox refused reading '{}': {err}",
                 rel.display()
             ))
         })?;
-        // Re-verify regular-file status on the opened descriptor to close stat->open TOCTOU.
+        // Only read regular files, as verified on the opened descriptor.
         let opened_meta = file.metadata().map_err(|err| {
             CoreError::PermissionDenied(format!(
                 "sandbox failed inspecting opened file '{}': {err}",
@@ -241,6 +240,51 @@ impl WorkspaceSandbox {
                 rel.display()
             ))
         })
+    }
+
+    fn open_read_target(&self, rel: &Path) -> std::io::Result<std::fs::File> {
+        let resolved = self.dir.canonicalize(rel)?;
+        let absolute = Path::new(self.root.as_str()).join(&resolved);
+        if targets_personal_credentials(&absolute.to_string_lossy()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "resolved path targets protected credentials",
+            ));
+        }
+        self.reject_special_node(&resolved)
+            .map_err(std::io::Error::other)?;
+        self.open_resolved_read_target(&resolved)
+    }
+
+    #[cfg(unix)]
+    fn open_resolved_read_target(&self, resolved: &Path) -> std::io::Result<std::fs::File> {
+        use rustix::fs::{Mode, OFlags, openat};
+
+        // Open each verified component relative to its pinned parent. Refuse any
+        // symlink substituted after canonicalization and never block on a FIFO.
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let mut components = resolved.components().peekable();
+        let mut parent = None;
+        while let Some(Component::Normal(name)) = components.next() {
+            let flags = if components.peek().is_some() {
+                flags | OFlags::DIRECTORY
+            } else {
+                flags
+            };
+            let fd = match &parent {
+                Some(dir) => openat(dir, name, flags, Mode::empty())?,
+                None => openat(&self.dir, name, flags, Mode::empty())?,
+            };
+            parent = Some(fd);
+        }
+        parent
+            .map(std::fs::File::from)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    }
+
+    #[cfg(not(unix))]
+    fn open_resolved_read_target(&self, resolved: &Path) -> std::io::Result<std::fs::File> {
+        self.dir.open(resolved).map(cap_std::fs::File::into_std)
     }
 
     /// Writes a UTF-8 text file strictly inside the capability root via `cap-std`,
@@ -501,6 +545,27 @@ mod tests {
             streamed.push_str(&chunk);
         }
         assert!(streamed.contains("hello-stream-chunk"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_checks_credential_names_and_resolved_read_targets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        for name in [".env", ".env.example"] {
+            std::fs::write(dir.path().join(name), "test fixture")?;
+        }
+        std::os::unix::fs::symlink(".env", dir.path().join("config"))?;
+        std::os::unix::fs::symlink(".env.example", dir.path().join("template"))?;
+        let sandbox = WorkspaceSandbox::open(canonical_root(&dir)?)?;
+        for name in [".env", "config"] {
+            assert!(matches!(
+                sandbox.read_text_file(name, 1024),
+                Err(CoreError::PermissionDenied(_))
+            ));
+        }
+        assert_eq!(sandbox.read_text_file("template", 1024)?, "test fixture");
         Ok(())
     }
 

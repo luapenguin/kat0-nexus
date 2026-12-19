@@ -117,8 +117,6 @@ jobs:
             os: macos-15
           - target: x86_64-apple-darwin
             os: macos-15-intel
-          - target: x86_64-pc-windows-msvc
-            os: windows-2025
     env:
       TAG: ${{ needs.verify.outputs.tag }}
       TARGET: ${{ matrix.target }}
@@ -135,8 +133,7 @@ jobs:
         shell: bash
         run: cargo build --release --locked --package kat0-nexus --bin kat0-nexus --target "${TARGET}"
 
-      - name: Smoke test and package (Unix)
-        if: runner.os != 'Windows'
+      - name: Smoke test and package
         shell: bash
         run: |
           set -euo pipefail
@@ -146,20 +143,6 @@ jobs:
           mkdir -p out dist
           cp "${bin}" LICENSE README.md dist/
           tar -C dist -czf "out/kat0-nexus-${TAG}-${TARGET}.tar.gz" kat0-nexus LICENSE README.md
-
-      - name: Smoke test and package (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $bin = "target/${env:TARGET}/release/kat0-nexus.exe"
-          & $bin --version
-          if ($LASTEXITCODE -ne 0) { throw 'kat0-nexus --version failed' }
-          & $bin acp --help
-          if ($LASTEXITCODE -ne 0) { throw 'kat0-nexus acp --help failed' }
-          New-Item -ItemType Directory -Force -Path out, dist | Out-Null
-          Copy-Item -Path $bin, LICENSE, README.md -Destination dist
-          Compress-Archive -Path dist/kat0-nexus.exe, dist/LICENSE, dist/README.md -DestinationPath "out/kat0-nexus-${env:TAG}-${env:TARGET}.zip"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -189,7 +172,6 @@ jobs:
             "kat0-nexus-${TAG}-aarch64-apple-darwin.tar.gz"
             "kat0-nexus-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
             "kat0-nexus-${TAG}-x86_64-apple-darwin.tar.gz"
-            "kat0-nexus-${TAG}-x86_64-pc-windows-msvc.zip"
             "kat0-nexus-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
           )
           for asset in "${assets[@]}"; do

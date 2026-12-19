@@ -3,6 +3,7 @@
 //! Session configuration mutations (`session/set_config_option`, `session/set_mode`),
 //! cascading cancellation (`session/cancel`), and hot workspace revocation.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -381,39 +382,49 @@ pub(super) async fn revoke_workspace_hot(
     state: &Arc<ServerState>,
     root: &CanonicalWorkspaceRoot,
 ) -> Result<bool, CoreError> {
-    let mut revoked = false;
-    if let Some(perm_mgr) = state.permission_manager() {
-        revoked = perm_mgr.revoke_workspace_hot(root).await?;
-    }
-    if let Some(mcp_mgr) = state.mcp_manager() {
-        mcp_mgr.revoke_workspace_tokens(root).await;
-        if let Err(err) = mcp_mgr.revoke_all(Some(root)).await {
-            tracing::warn!(
-                "failed revoking MCP grants during hot workspace revoke for '{}': {}",
-                root.as_str(),
-                state.redactor.redact(&err.to_string())
-            );
-        }
-    }
+    let revoked = match state.permission_manager() {
+        Some(perm_mgr) => perm_mgr.revoke_workspace_hot(root).await,
+        None => Ok(false),
+    };
+    let mcp_revoked = match state.mcp_manager() {
+        Some(mcp_mgr) => mcp_mgr.revoke_workspace(root).await,
+        None => Ok(()),
+    };
 
     let (revoked_sessions, active_handles): (
         Vec<SessionId>,
         Vec<(RuntimeId, NativeSessionHandle)>,
     ) = {
         let mut sessions = state.sessions.lock().await;
-        let mut sids = Vec::new();
+        let affected_ids: HashSet<_> = sessions
+            .iter()
+            .filter(|(_, session)| {
+                std::iter::once(&session.cwd)
+                    .chain(&session.additional_roots)
+                    .any(|cwd| cwd == root || root.strictly_contains_lexical(cwd.as_str()))
+            })
+            .flat_map(|(sid, _)| {
+                std::iter::once(sid.clone()).chain(state.subagents.descendants_of(sid))
+            })
+            .collect();
+        let sids: Vec<_> = affected_ids.into_iter().collect();
         let mut handles = Vec::new();
-        for (sid, s) in sessions.iter_mut() {
-            if &s.cwd == root || s.additional_roots.contains(root) {
-                sids.push(sid.clone());
-                s.lifecycle.mark_cancelling();
-                if let Some(t) = s.active_turn.as_ref() {
-                    handles.push((t.runtime_id.clone(), t.native_session.clone()));
+        for sid in &sids {
+            if let Some(session) = sessions.get_mut(sid) {
+                session.lifecycle.mark_cancelling();
+                if let Some(turn) = &session.active_turn {
+                    handles.push((turn.runtime_id.clone(), turn.native_session.clone()));
                 }
             }
         }
         (sids, handles)
     };
+    if let Some(mcp_mgr) = state.mcp_manager() {
+        for sid in &revoked_sessions {
+            mcp_mgr.revoke_session(sid).await;
+        }
+    }
     cancel_sessions_and_handles(state, &revoked_sessions, active_handles).await;
-    Ok(revoked)
+    mcp_revoked?;
+    revoked
 }

@@ -421,17 +421,18 @@ pub(super) async fn handle_session_load(
         tracing::debug!(session_id = %session_id, traceparent = %tp, "loading ACP session with propagated W3C traceparent");
     }
 
-    let known_sessions = state
+    let summary = state
         .store
-        .list_sessions()
+        .get_session_summary(session_id.clone())
         .await
-        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
-    if !known_sessions.contains(&session_id) {
-        return Err(JsonRpcError::new(
-            ERR_INVALID_PARAMS,
-            format!("unknown sessionId '{session_id}'"),
-        ));
-    }
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?
+        .ok_or_else(|| {
+            JsonRpcError::new(
+                ERR_INVALID_PARAMS,
+                format!("unknown sessionId '{session_id}'"),
+            )
+        })?;
+    crate::session_lifecycle::verify_session_workspace_root(&summary, &cwd)?;
 
     let events = state
         .store
@@ -445,13 +446,7 @@ pub(super) async fn handle_session_load(
         .list_runtime_sessions(session_id.clone())
         .await
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
-    let has_existing_title = state
-        .store
-        .get_session_summary(session_id.clone())
-        .await
-        .map_err(|err| core_to_rpc(&err, &state.redactor))?
-        .and_then(|s| s.title)
-        .is_some();
+    let has_existing_title = summary.title.is_some();
 
     bind_session_services(state, &session_id, &cwd, &root_set).await;
 

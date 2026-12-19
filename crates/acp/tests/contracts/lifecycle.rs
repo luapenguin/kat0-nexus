@@ -268,6 +268,34 @@ async fn full_acp_lifecycle_unified_catalog_switch_replay_and_eof_shutdown()
         .ok_or("missing agy agent_message_chunk")?;
     assert!(text2.contains("AGY[gemini-3-pro|deep]: continue task"));
 
+    let unrelated = TempDir::new()?;
+    for (id, method) in [
+        (70, "session/load"),
+        (71, "session/resume"),
+        (72, "session/fork"),
+    ] {
+        send_json(
+            &mut client_to_srv,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": {
+                    "sessionId": session_id,
+                    "cwd": unrelated.path(),
+                    "mcpServers": [],
+                }
+            }),
+        )
+        .await?;
+        let (response, updates) = read_until_response_id(&mut client_reader, id).await?;
+        assert_eq!(
+            response["error"]["code"], ERR_INVALID_PARAMS,
+            "{method}: {response}"
+        );
+        assert!(updates.is_empty(), "{method} leaked session updates");
+    }
+
     // 7. session/load replays observable history before responding
     send_json(
         &mut client_to_srv,

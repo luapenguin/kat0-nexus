@@ -38,7 +38,7 @@ A session-centric, multi-provider agent orchestrator written in **Rust** (Editio
 cargo build --release --locked
 ```
 
-The single native binary is produced at `target/release/kat0-nexus`. Prebuilt archives for Linux, macOS, and Windows are distributed through [GitHub Releases](https://github.com/luapenguin/kat0-nexus/releases). Before extracting a downloaded archive, compare its SHA-256 digest with the corresponding entry in the release’s `SHA256SUMS.txt`.
+The single native binary is produced at `target/release/kat0-nexus`. The v0.1.x line supports Linux and macOS on x86-64 and ARM64. Prebuilt archives for those platforms are distributed through [GitHub Releases](https://github.com/luapenguin/kat0-nexus/releases). Before extracting a downloaded archive, compare its SHA-256 digest with the corresponding entry in the release’s `SHA256SUMS.txt`.
 
 **Toolchain & MSRV policy:** `Cargo.toml` declares `rust-version = "1.89"` as the minimum supported Rust version (MSRV) floor. The repository intentionally tracks current `stable` Rust without pinning an exact compiler version in `rust-toolchain.toml` so local developer environments and CI runners remain portable.
 
@@ -78,6 +78,8 @@ kat0-nexus context bench-retrieval
 ```
 
 Configuration is loaded from `~/.config/kat0-nexus/kat0-nexus.toml` (`schema_version = 2` with full backward-compatible reading of `schema_version = 1`, validated with `#[serde(deny_unknown_fields)]`; see [ADR-0006](docs/adr/0006-esquema-final-nexus-toml-v010.md) and [ADR-0007](docs/adr/0007-declarative-permission-rules-and-config-v2.md)). Optional declarative rules live under `[[permissions.rules.deny]]`, `[[permissions.rules.confirm]]`, and `[[permissions.rules.allow]]` with strict `deny > confirm > allow` precedence. Local persistence is stored in `~/.local/share/kat0-nexus/kat0-nexus.db` with owner-only Unix permissions (`0700` / `0600`).
+
+ACP `session/load`, `session/resume`, and `session/fork` require the session's original canonical workspace. A fork without `cwd` uses that workspace. The `read-only` permission profile blocks mediated writes and commands or MCP tools that can modify state. Diskless sessions are unsupported, so `session.persist_history` must be `true`. The credential path filter permits the template names `.env.example`, `.env.sample`, and `.env.template`.
 
 An opt-in Cargo feature `--features acp-unstable-v2` (disabled by default) compiles unstable ACP v2 protocol negotiation (`protocolVersion: 2`), `cursor_update` anchors, and `cursorId`-targeted `session/fork`; the default binary negotiates stable ACP v1 exclusively.
 
@@ -130,7 +132,7 @@ sed -i \
 git diff -- .github/workflows/kat0-pipeline.yml
 ```
 
-The [release workflow](.github/workflows/release.yml) publishes when a pushed tag matches the workspace version in `Cargo.toml` (for example, `v0.1.0`). Before pushing the tag, run the workflow manually on the intended release ref. It verifies and packages that ref without publishing and uploads `verified-release-assets`, containing all five archives and `SHA256SUMS.txt`. Once that run passes, push the matching tag from the same commit. Maintain release notes only in [CHANGELOG.md](CHANGELOG.md), under a version heading such as `## [0.1.0] - YYYY-MM-DD`. The workflow publishes that section and fails verification if it is missing, empty, or duplicated. The workflow runs `kat0-pipeline` before building locked binaries for Linux and macOS (x86-64 and ARM64) and Windows (x86-64). Every archive includes the binary, `LICENSE`, and `README.md`. Download the archives and `SHA256SUMS.txt` from the same release and run `sha256sum -c SHA256SUMS.txt --ignore-missing` to verify the archives you downloaded.
+The [release workflow](.github/workflows/release.yml) publishes when a pushed tag matches the workspace version in `Cargo.toml` (for example, `v0.1.0`). Before pushing the tag, run the workflow manually on the intended release ref. It verifies and packages that ref without publishing and uploads `verified-release-assets`, containing all four archives and `SHA256SUMS.txt`. Once that run passes, push the matching tag from the same commit. Maintain release notes only in [CHANGELOG.md](CHANGELOG.md), under a version heading such as `## [0.1.0] - YYYY-MM-DD`. The workflow publishes that section and fails verification if it is missing, empty, or duplicated. The workflow runs `kat0-pipeline` before building locked binaries for Linux and macOS (x86-64 and ARM64). Every archive includes the binary, `LICENSE`, and `README.md`. Download the archives and `SHA256SUMS.txt` from the same release and run `sha256sum -c SHA256SUMS.txt --ignore-missing` to verify the archives you downloaded.
 
 Real-runtime end-to-end discovery tests (requiring installed and authenticated `codex` / `agy` binaries) are marked `#[ignore]`:
 

@@ -575,6 +575,30 @@ impl WorkspacePolicyEvaluator {
             };
         }
 
+        if self.config.profile == "read-only" {
+            let is_read_only = match operation {
+                OperationKind::FilesystemRead { .. } => true,
+                OperationKind::McpTool {
+                    sensitive,
+                    external_resource,
+                    ..
+                } => !sensitive && !external_resource,
+                OperationKind::TerminalCommand { args, .. } => {
+                    category == OperationCategory::GitRead && is_read_only_git_query(args)
+                }
+                OperationKind::FilesystemWrite { .. } => false,
+            };
+            if !is_read_only {
+                return PolicyEvaluation {
+                    category,
+                    decision: PermissionDecision::Deny,
+                    reason: "read-only workspace profile denies operations that may modify state"
+                        .to_owned(),
+                    matched_rule: None,
+                };
+            }
+        }
+
         // Workspace trust gate: cwd alone never grants implicit trust.
         let trust_gate = match trust {
             Some(TrustScope::Session | TrustScope::Persistent) => PermissionDecision::Allow,
@@ -1042,36 +1066,75 @@ impl WorkspacePolicyEvaluator {
 /// `~/.netrc`, `/etc/shadow`, `~/.config/kat0-nexus`, etc.).
 #[must_use]
 pub fn targets_personal_credentials(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    const PROTECTED_SEGMENTS: &[&str] = &[
-        "/.ssh",
-        "~/.ssh",
-        ".ssh/",
-        "/.gnupg",
-        "~/.gnupg",
-        ".gnupg/",
-        "/.codex",
-        "~/.codex",
-        ".codex/",
-        "/.gemini",
-        "~/.gemini",
-        ".gemini/",
-        "/.aws",
-        "~/.aws",
-        ".aws/",
-        "/.kube",
-        "~/.kube",
-        ".kube/",
-        "/.netrc",
-        "~/.netrc",
-        "/etc/shadow",
-        "/etc/sudoers",
-        "/.config/kat0-nexus",
-        "~/.config/kat0-nexus",
-        "/.local/share/kat0-nexus",
-        "~/.local/share/kat0-nexus",
-    ];
-    PROTECTED_SEGMENTS.iter().any(|pat| lower.contains(pat))
+    let normalized = raw.to_ascii_lowercase();
+    credential_path_components(&normalized)
+        || normalized
+            .split(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '=' | '\'' | '"' | ';' | '|' | '&' | '(' | ')' | '`')
+            })
+            .any(credential_path_components)
+}
+
+fn credential_path_components(path: &str) -> bool {
+    let mut previous = "";
+    let mut before_previous = "";
+    for component in path
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+    {
+        if matches!(
+            component,
+            ".ssh"
+                | ".gnupg"
+                | ".aws"
+                | ".kube"
+                | ".codex"
+                | ".gemini"
+                | ".netrc"
+                | ".npmrc"
+                | "id_rsa"
+                | "id_ed25519"
+                | "credentials.json"
+                | ".env"
+                | "kat0-nexus.toml"
+                | "kat0-nexus.db"
+                | "kat0-nexus.db-wal"
+                | "kat0-nexus.db-shm"
+        ) || (component.starts_with(".env.")
+            && !matches!(component, ".env.example" | ".env.sample" | ".env.template"))
+            || component.ends_with(".pem")
+            || component.ends_with(".key")
+            || (previous == "etc" && matches!(component, "shadow" | "sudoers"))
+            || (component == "kat0-nexus"
+                && (previous == ".config"
+                    || (before_previous == ".local" && previous == "share")
+                    || (before_previous == "library" && previous == "application support")))
+        {
+            return true;
+        }
+        before_previous = previous;
+        previous = component;
+    }
+    false
+}
+
+// Restrict the read-only profile to Git forms that do not request script or
+// output options, configuration overrides, or branch changes.
+fn is_read_only_git_query(args: &[String]) -> bool {
+    match args {
+        [subcommand] => matches!(
+            subcommand.as_str(),
+            "status" | "diff" | "log" | "show" | "describe" | "ls-files" | "branch"
+        ),
+        [subcommand, option] => match subcommand.as_str() {
+            "status" => matches!(option.as_str(), "--short" | "--porcelain"),
+            "branch" => matches!(option.as_str(), "--list" | "--show-current"),
+            "rev-parse" => matches!(option.as_str(), "HEAD" | "--show-toplevel"),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn is_privilege_escalation(cmd: &str) -> bool {
@@ -1234,6 +1297,91 @@ fn path_token_is_outside(workspace_root: &CanonicalWorkspaceRoot, token: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_paths_use_components_and_preserve_env_templates() {
+        for path in [
+            ".env",
+            "src/.env.local",
+            ".netrc",
+            ".npmrc",
+            "id_rsa",
+            "id_ed25519",
+            "key.pem",
+            "cert.key",
+            "credentials.json",
+            r"sub\.aws\credentials",
+            "/etc/shadow",
+            "/etc/sudoers",
+            "/home/me/.local/share/kat0-nexus/traces",
+        ] {
+            assert!(targets_personal_credentials(path), "{path}");
+        }
+        for path in [
+            ".env.example",
+            "src/.env.sample",
+            ".env.template",
+            ".ssh-notes",
+            ".aws.md",
+            "key.pem.md",
+        ] {
+            assert!(!targets_personal_credentials(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn read_only_profile_is_a_hard_limit_even_with_an_allow_rule() -> Result<(), CoreError> {
+        use crate::rules::PermissionRule;
+
+        let root = CanonicalWorkspaceRoot::new("/workspace")?;
+        let mut config = PermissionsConfig {
+            profile: "read-only".to_owned(),
+            ..PermissionsConfig::default()
+        };
+        config.rules.allow.push(PermissionRule::FsWrite {
+            id: None,
+            glob: "**".to_owned(),
+        });
+        let policy = WorkspacePolicyEvaluator::new(config);
+        let evaluate = |op| {
+            policy
+                .evaluate(
+                    &root,
+                    Some(TrustScope::Persistent),
+                    &op,
+                    PermissionDecision::Allow,
+                )
+                .decision
+        };
+        for op in [
+            OperationKind::FilesystemWrite {
+                path: "file.txt".to_owned(),
+            },
+            OperationKind::TerminalCommand {
+                command: "cargo".to_owned(),
+                args: vec!["build".to_owned()],
+            },
+            OperationKind::TerminalCommand {
+                command: "make".to_owned(),
+                args: vec![],
+            },
+            OperationKind::McpTool {
+                server_name: "local".to_owned(),
+                tool_name: "write".to_owned(),
+                sensitive: true,
+                external_resource: false,
+            },
+        ] {
+            assert_eq!(evaluate(op), PermissionDecision::Deny);
+        }
+        assert_eq!(
+            evaluate(OperationKind::FilesystemRead {
+                path: "file.txt".to_owned()
+            }),
+            PermissionDecision::Allow,
+        );
+        Ok(())
+    }
 
     #[test]
     fn permission_intersection_never_weakens_restrictions() {

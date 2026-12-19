@@ -18,6 +18,7 @@ use kat0_nexus_core::capabilities::TraceParent;
 use kat0_nexus_core::jsonrpc::{
     ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_response_err, build_response_ok,
 };
+use kat0_nexus_core::permissions::WorkspaceRootSet;
 use kat0_nexus_core::runtime::{PromptImage, PromptResource};
 use kat0_nexus_core::session::{SessionId, TurnId, TurnState};
 use serde_json::Value;
@@ -70,7 +71,7 @@ async fn execute_session_prompt(
     let session_id = SessionId::new(req.session_id.0.as_ref())
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
 
-    let session_cwd = {
+    let workspace_roots = {
         let sessions = state.sessions.lock().await;
         let Some(session) = sessions.get(&session_id) else {
             return Err(JsonRpcError::new(
@@ -78,12 +79,13 @@ async fn execute_session_prompt(
                 format!("unknown sessionId '{session_id}'"),
             ));
         };
-        session.cwd.clone()
+        WorkspaceRootSet::new(session.cwd.clone(), session.additional_roots.clone())
+            .map_err(|err| core_to_rpc(&err, &state.redactor))?
     };
 
     let prompt_redactor = state.redactor.snapshot();
     let (prompt_text, prompt_images, prompt_resources) =
-        extract_prompt_content(&req.prompt, &session_cwd, &prompt_redactor).await?;
+        extract_prompt_content(&req.prompt, &workspace_roots, &prompt_redactor).await?;
     if prompt_text.trim().is_empty() && prompt_images.is_empty() && prompt_resources.is_empty() {
         return Err(JsonRpcError::new(
             ERR_INVALID_PARAMS,

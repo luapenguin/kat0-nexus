@@ -155,6 +155,8 @@ pub struct McpBrokerServiceConfig {
     pub discovery_mode: ToolDiscoveryMode,
     /// Workspace MCP permission defaults.
     pub permissions: McpPermissions,
+    /// Reject tools that are mutating or can affect external resources.
+    pub read_only: bool,
     /// Bounded output payload limits.
     pub limits: PayloadLimits,
 }
@@ -304,6 +306,9 @@ impl McpBrokerService {
         descriptor: &McpToolDescriptor,
         workspace_root: Option<&CanonicalWorkspaceRoot>,
     ) -> Result<PermissionDecision, CoreError> {
+        if self.config.read_only && (descriptor.sensitive || descriptor.external_resource) {
+            return Ok(PermissionDecision::Deny);
+        }
         let mut evaluator = McpPolicyEvaluator::new(self.config.permissions.clone());
 
         if let (Some(store), Some(ws)) = (&self.store, workspace_root) {
@@ -1193,13 +1198,17 @@ impl LocalHttpBroker {
         guard.retain(|_, entry| &entry.binding.session_id != session_id);
     }
 
-    /// Revokes all per-session tokens associated with `workspace_root`.
+    /// Revokes all per-session tokens associated with `workspace_root` or nested
+    /// workspaces lexically contained within it.
     pub fn revoke_workspace_tokens(&self, workspace_root: &CanonicalWorkspaceRoot) {
         let mut guard = self
             .session_tokens
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        guard.retain(|_, entry| &entry.binding.workspace_root != workspace_root);
+        guard.retain(|_, entry| {
+            &entry.binding.workspace_root != workspace_root
+                && !workspace_root.strictly_contains_lexical(entry.binding.workspace_root.as_str())
+        });
     }
 
     /// Returns the strictly loopback endpoint URL (`http://127.0.0.1:<port>/mcp`).

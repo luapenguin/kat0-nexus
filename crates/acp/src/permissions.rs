@@ -891,6 +891,31 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                 )));
             }
 
+            let args = if self.permissions_cfg.profile == "read-only" && command == "git" {
+                let mut safe_args = [
+                    "--no-optional-locks",
+                    "--no-pager",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "diff.external=",
+                ]
+                .map(str::to_owned)
+                .to_vec();
+                let diff_options = args
+                    .first()
+                    .is_some_and(|arg| matches!(arg.as_str(), "diff" | "log" | "show"));
+                safe_args.extend(args);
+                if diff_options {
+                    safe_args.extend(["--no-ext-diff", "--no-textconv"].map(str::to_owned));
+                }
+                safe_args
+            } else {
+                args
+            };
+
             let seq = self.prompt_seq.fetch_add(1, Ordering::Relaxed);
             let call_id = format!("sandbox-cmd-{seq}");
             let terminal_id = format!("nexus-term-{seq}");
