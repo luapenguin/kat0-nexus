@@ -18,6 +18,7 @@ use serde_json::Value;
 use url::{Host, Url};
 
 use crate::error::CoreError;
+use crate::framing::{generate_framing_nonce, neutralize_closing_tags};
 use crate::permissions::{CanonicalWorkspaceRoot, PermissionDecision};
 
 /// Validates that an HTTP(S) URL strictly targets a local loopback host
@@ -242,10 +243,7 @@ pub fn format_untrusted_mcp_output(server_name: &str, tool_name: &str, payload: 
     let safe_server = sanitize_attr_value(server_name);
     let safe_tool = sanitize_attr_value(tool_name);
     let nonce = generate_framing_nonce();
-    // Neutralize any closing XML tag sequence (`</...`) so untrusted payloads
-    // cannot prematurely close `<untrusted_mcp_tool_output ...>` or inject
-    // forged outer tags.
-    let neutralized = payload.replace("</", "&lt;/");
+    let neutralized = neutralize_closing_tags(payload);
     format!(
         "<untrusted_mcp_tool_output server=\"{safe_server}\" tool=\"{safe_tool}\" nonce=\"{nonce}\">\n{neutralized}\n</untrusted_mcp_tool_output>"
     )
@@ -262,21 +260,6 @@ fn sanitize_attr_value(raw: &str) -> String {
     } else {
         cleaned
     }
-}
-
-fn generate_framing_nonce() -> String {
-    let mut bytes = [0_u8; 8];
-    if getrandom::fill(&mut bytes).is_err() {
-        // Fallback deterministic-free mix only if OS RNG is unavailable.
-        let hash = blake3::hash(&bytes);
-        bytes.copy_from_slice(&hash.as_bytes()[..8]);
-    }
-    let mut hex = String::with_capacity(16);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
 }
 
 /// Maximum number of client-forwarded MCP server names included in notices.

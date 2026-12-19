@@ -10,7 +10,7 @@ use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
 
 use kat0_nexus_context::{Llmlingua2Compressor, NoopCompressor};
 use kat0_nexus_core::capabilities::{ClientIdentity, NegotiatedClientCapabilities};
-use kat0_nexus_core::config::NexusConfig;
+use kat0_nexus_core::config::{CompressionBackend, NexusConfig};
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, WorkspaceRootSet};
 use kat0_nexus_core::redaction::SharedRedactor;
 use kat0_nexus_core::runtime::NativeSessionHandle;
@@ -237,14 +237,9 @@ impl ServerState {
 }
 
 pub(super) fn build_configured_compressor(config: &NexusConfig) -> Arc<dyn PromptCompressor> {
-    if config
-        .context
-        .compression
-        .backend
-        .eq_ignore_ascii_case("noop")
-    {
-        Arc::new(NoopCompressor)
-    } else {
-        Arc::new(Llmlingua2Compressor::local_default())
+    match config.context.compression.backend {
+        CompressionBackend::Lexical => Arc::new(Llmlingua2Compressor::local_default()),
+        // `NexusConfig::validate` rejects `Reference` before a server is built.
+        CompressionBackend::Noop | CompressionBackend::Reference => Arc::new(NoopCompressor),
     }
 }

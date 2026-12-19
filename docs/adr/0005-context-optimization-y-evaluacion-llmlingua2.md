@@ -25,7 +25,7 @@
    - Aislar el adaptador de proceso auxiliar local `ReferenceProcessCompressor` tras el *feature flag* opcional `llmlingua-reference` (`std::process::Command` con argumentos separados, timeout con terminación limpia, redacción previa con `SecretRedactor` y cero dependencias adicionales).
 
 3. **Decisión Go/No-Go #5 para `v0.1.0` (Plan B adoptado):**
-   - Mantener en `v0.1.0` la **optimización estructural** (checkpoints + `blake3` + FTS5/`payload_ref` + MCP progresivo) junto con el pipeline local puro Rust **`Llmlingua2Compressor<LexicalTokenClassifier>`** como backend por defecto.
+   - Mantener en `v0.1.0` la **optimización estructural** (checkpoints + `blake3` + FTS5/`payload_ref` + MCP progresivo) junto con el pipeline local puro Rust **`Llmlingua2Compressor<LexicalTokenClassifier>`** como backend por defecto. **Enmienda (`v0.1.1`):** el clasificador léxico es heurístico y no un modelo LLMLingua-2, por lo que pasa a ser opt-in (`backend = "lexical"`) y el valor por defecto es `"noop"`; el ahorro por defecto procede solo de la optimización estructural.
    - **No** integrar un runtime neuronal C++/FFI obligatorio (`ort` + pesos de ~710 MiB / ~950 MiB RAM) en el binario base de `v0.1.0`; diferir un backend neuronal nativo opcional (`ort` o `candle`/`tract`) a `v0.2+` en un crate o *feature flag* aislado con pesos cuantizados INT8 verificados por SHA-256.
 
 ## Resultados medidos (`kat0-nexus context bench --iterations 10`)

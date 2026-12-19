@@ -26,7 +26,7 @@ use crate::updates::emit_usage_update;
 
 use super::super::prompt_content::truncate_utf8;
 use super::super::state::ServerState;
-use super::handoff::{maybe_spill_large_output, selected_compressor_label};
+use super::handoff::maybe_spill_large_output;
 use super::reserve::PromptPayload;
 use super::sink::{MAX_COMPACT_PREVIEW_BYTES, TurnActivityTracker};
 
@@ -345,6 +345,7 @@ pub(super) async fn record_turn_token_metrics(
     if !state.config.telemetry.tokens.enabled {
         return;
     }
+    let compression = &state.config.context.compression;
     let metric = match active_handoff {
         Some((pkg, backend)) => TokenMetricRecord {
             metric_id: None,
@@ -381,7 +382,10 @@ pub(super) async fn record_turn_token_metrics(
             compression_ms: 0,
             peak_rss_kb: read_peak_rss_kb(),
             used_fallback: false,
-            compressor_backend: selected_compressor_label(&state.config).to_owned(),
+            compressor_backend: compression
+                .backend_for(compression.enabled)
+                .as_str()
+                .to_owned(),
             recorded_at_ms: now_epoch_ms(),
         },
     };

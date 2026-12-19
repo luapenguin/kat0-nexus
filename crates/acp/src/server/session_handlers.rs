@@ -305,7 +305,7 @@ pub(super) async fn handle_session_new(
     let mut selection = SessionSelection::initial(
         &catalog,
         &state.config.orchestrator.default_agent,
-        state.config.context.compression.enabled,
+        state.config.context.compression.is_active(),
     );
     for (config_id, val) in &initial_opts {
         let _ = match val {
@@ -454,7 +454,7 @@ pub(super) async fn handle_session_load(
                 SessionSelection::initial(
                     &catalog,
                     &state.config.orchestrator.default_agent,
-                    state.config.context.compression.enabled,
+                    state.config.context.compression.is_active(),
                 ),
                 has_existing_title,
             )

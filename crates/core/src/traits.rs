@@ -313,7 +313,7 @@ pub trait SessionStore {
     ) -> Result<Vec<SessionId>, CoreError>;
 }
 
-/// Local prompt compression boundary (for LLMLingua-2 or baseline no-op).
+/// Local prompt compression boundary (lexical classifier or baseline no-op).
 pub trait PromptCompressor: Send + Sync {
     /// Compresses non-critical narrative `text` toward `budget`.
     fn compress(&self, text: &str, budget: TokenBudget) -> Result<String, CoreError>;

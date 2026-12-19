@@ -6,14 +6,12 @@
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use agent_client_protocol::v1::schema::{
-    ContentBlock, ContentChunk, Diff, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus,
-    SessionId as AcpSessionId, SessionNotification, SessionUpdate, TextContent, ToolCall,
-    ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
-    ToolKind,
+    ContentBlock, Diff, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, SessionUpdate,
+    TextContent, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, ToolKind,
 };
 use kat0_nexus_core::capabilities::NegotiatedClientCapabilities;
 use kat0_nexus_core::config::PayloadLimits;
-use kat0_nexus_core::jsonrpc::build_notification;
 use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
 use kat0_nexus_core::redaction::SecretRedactor;
 use kat0_nexus_core::runtime::{
@@ -21,13 +19,12 @@ use kat0_nexus_core::runtime::{
     TurnEvent, TurnEventSink,
 };
 use kat0_nexus_core::session::{SessionId, TaskStatus};
-use serde_json::Value;
-use tokio::sync::mpsc;
 
 use crate::fs_bridge::resolve_contained_workspace_path;
 use crate::terminal_stream::AgentTerminalStreamer;
 
 use super::super::prompt_content::truncate_utf8;
+use super::delivery::{Outbox, TextStream};
 
 /// Maximum UTF-8 byte length for synthesized blocked task titles and tool output previews.
 pub(super) const MAX_COMPACT_PREVIEW_BYTES: usize = 160;
@@ -157,185 +154,148 @@ impl TurnActivityTracker {
 
 pub(super) struct TurnSinkContext<'a> {
     pub(super) caps: NegotiatedClientCapabilities,
-    pub(super) out_tx: &'a mpsc::Sender<Value>,
     pub(super) session_id: &'a SessionId,
     pub(super) cwd: &'a CanonicalWorkspaceRoot,
     pub(super) limits: PayloadLimits,
     pub(super) redactor: &'a SecretRedactor,
     pub(super) tracker: &'a TurnActivityTracker,
-    pub(super) message_id: String,
+    pub(super) outbox: Arc<Outbox>,
 }
 
 pub(super) fn make_turn_sink(ctx: TurnSinkContext<'_>) -> TurnEventSink {
-    let TurnSinkContext {
-        caps,
-        out_tx,
-        session_id,
-        cwd,
-        limits,
-        redactor,
-        tracker,
-        message_id,
-    } = ctx;
-    let chunk_tx = out_tx.clone();
-    let acp_session_id = AcpSessionId::new(session_id.as_str());
-    let sink_cwd = cwd.clone();
-    let chunk_redactor = redactor.clone();
-    let tracker = tracker.clone();
-    let mut terminal_streamer = AgentTerminalStreamer::new(
-        caps,
-        session_id.clone(),
-        cwd.clone(),
-        limits.max_terminal_stream_bytes,
-        redactor.clone(),
-        out_tx.clone(),
-    );
-
-    Box::new(move |event: TurnEvent| match event {
-        TurnEvent::TerminalOutputDelta {
-            call_id,
-            terminal_id,
-            chunk,
-        } => {
-            terminal_streamer.on_chunk(&call_id, &terminal_id, &chunk);
-        }
-        TurnEvent::TerminalExited {
-            call_id,
-            terminal_id,
-            exit_code,
-            truncated,
-        } => {
-            terminal_streamer.on_exit(&call_id, &terminal_id, exit_code, truncated);
-        }
-        other => {
-            let (update, attach_message_id) = map_turn_event_to_session_update(
-                other,
-                &sink_cwd,
-                limits,
-                &chunk_redactor,
-                &tracker,
-            );
-            let notif = SessionNotification::new(acp_session_id.clone(), update);
-            if let Ok(mut notif_val) = serde_json::to_value(&notif) {
-                if attach_message_id
-                    && let Some(upd_obj) =
-                        notif_val.get_mut("update").and_then(Value::as_object_mut)
-                {
-                    upd_obj.insert("messageId".to_owned(), Value::String(message_id.clone()));
-                }
-                let _ = chunk_tx.try_send(build_notification("session/update", notif_val));
-            }
-        }
-    })
+    let mut forwarder = TurnEventForwarder {
+        terminals: AgentTerminalStreamer::new(
+            ctx.caps,
+            ctx.session_id.clone(),
+            ctx.cwd.clone(),
+            ctx.limits.max_terminal_stream_bytes,
+            ctx.redactor.clone(),
+        ),
+        cwd: ctx.cwd.clone(),
+        limits: ctx.limits,
+        redactor: ctx.redactor.clone(),
+        tracker: ctx.tracker.clone(),
+        outbox: ctx.outbox,
+    };
+    Box::new(move |event: TurnEvent| forwarder.forward(event))
 }
 
-fn map_turn_event_to_session_update(
-    event: TurnEvent,
-    sink_cwd: &CanonicalWorkspaceRoot,
+/// Maps runtime turn events to redacted ACP updates and hands them to the outbox.
+struct TurnEventForwarder {
+    terminals: AgentTerminalStreamer,
+    cwd: CanonicalWorkspaceRoot,
     limits: PayloadLimits,
-    redactor: &SecretRedactor,
-    tracker: &TurnActivityTracker,
-) -> (SessionUpdate, bool) {
-    match event {
-        TurnEvent::TextDelta(text) => {
-            let safe_text = redactor.redact(&text);
-            (
-                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
-                    TextContent::new(safe_text),
-                ))),
-                true,
-            )
-        }
-        TurnEvent::ThoughtDelta(thought) => {
-            let safe_thought = redactor.redact(&thought);
-            (
-                SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
-                    TextContent::new(safe_thought),
-                ))),
-                false,
-            )
-        }
-        TurnEvent::ToolCallStarted {
-            call_id,
-            title,
-            kind,
-            status,
-            locations,
-            diff,
-        } => {
-            let safe_title = redactor.redact(&title);
-            tracker.record_tool_started(call_id.clone(), safe_title.clone(), status);
-            let mut tc = ToolCall::new(call_id, safe_title)
-                .kind(map_tool_kind_to_acp(kind))
-                .status(map_tool_status_to_acp(status));
-            let safe_locs = sanitize_tool_locations(sink_cwd, locations);
-            if !safe_locs.is_empty() {
-                tc = tc.locations(safe_locs);
+    redactor: SecretRedactor,
+    tracker: TurnActivityTracker,
+    outbox: Arc<Outbox>,
+}
+
+impl TurnEventForwarder {
+    fn forward(&mut self, event: TurnEvent) {
+        match event {
+            TurnEvent::TextDelta(text) => self.outbox.push_text(TextStream::Message, &text),
+            TurnEvent::ThoughtDelta(thought) => {
+                self.outbox.push_text(TextStream::Thought, &thought);
             }
-            if let Some(d) = diff
-                && let Some(content_item) = sanitize_tool_diff(sink_cwd, limits, redactor, d)
-            {
-                tc = tc.content(vec![content_item]);
+            TurnEvent::TerminalOutputDelta {
+                call_id,
+                terminal_id,
+                chunk,
+            } => {
+                for frame in self.terminals.on_chunk(&call_id, &terminal_id, &chunk) {
+                    self.outbox.push_frame(frame);
+                }
             }
-            (SessionUpdate::ToolCall(tc), false)
-        }
-        TurnEvent::ToolCallUpdated {
-            call_id,
-            title,
-            kind,
-            status,
-            output,
-            locations,
-            diff,
-        } => {
-            let safe_title = title.map(|t| redactor.redact(&t));
-            let safe_output = output.map(|o| redactor.redact(&o));
-            tracker.record_tool_updated(
-                &call_id,
-                safe_title.as_deref(),
-                status,
-                safe_output.as_deref(),
-            );
-            let fields = build_tool_call_update_fields(ToolCallUpdateBuild {
-                sink_cwd,
-                limits,
-                redactor,
-                safe_title,
+            TurnEvent::TerminalExited {
+                call_id,
+                terminal_id,
+                exit_code,
+                truncated,
+            } => {
+                for frame in self
+                    .terminals
+                    .on_exit(&call_id, &terminal_id, exit_code, truncated)
+                {
+                    self.outbox.push_frame(frame);
+                }
+            }
+            TurnEvent::ToolCallStarted {
+                call_id,
+                title,
                 kind,
                 status,
-                safe_output,
                 locations,
                 diff,
-            });
-            (
-                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call_id, fields)),
-                false,
-            )
-        }
-        TurnEvent::PlanUpdated(steps) => {
-            let safe_steps: Vec<PlanStep> = steps
-                .into_iter()
-                .map(|mut s| {
-                    s.content = redactor.redact(&s.content);
-                    s
-                })
-                .collect();
-            let entries: Vec<PlanEntry> = safe_steps
-                .iter()
-                .map(|s| {
-                    PlanEntry::new(
-                        s.content.clone(),
-                        map_plan_priority_to_acp(s.priority),
-                        map_task_status_to_acp_plan(s.status),
-                    )
-                })
-                .collect();
-            tracker.record_plan(safe_steps);
-            (SessionUpdate::Plan(Plan::new(entries)), false)
-        }
-        TurnEvent::TerminalOutputDelta { .. } | TurnEvent::TerminalExited { .. } => {
-            // Terminal streaming variants are handled directly in `make_turn_sink`.
-            (SessionUpdate::Plan(Plan::new(Vec::new())), false)
+            } => {
+                let safe_title = self.redactor.redact(&title);
+                self.tracker
+                    .record_tool_started(call_id.clone(), safe_title.clone(), status);
+                let mut tc = ToolCall::new(call_id, safe_title)
+                    .kind(map_tool_kind_to_acp(kind))
+                    .status(map_tool_status_to_acp(status));
+                let safe_locs = sanitize_tool_locations(&self.cwd, locations);
+                if !safe_locs.is_empty() {
+                    tc = tc.locations(safe_locs);
+                }
+                if let Some(d) = diff
+                    && let Some(content_item) =
+                        sanitize_tool_diff(&self.cwd, self.limits, &self.redactor, d)
+                {
+                    tc = tc.content(vec![content_item]);
+                }
+                self.outbox.push_update(SessionUpdate::ToolCall(tc));
+            }
+            TurnEvent::ToolCallUpdated {
+                call_id,
+                title,
+                kind,
+                status,
+                output,
+                locations,
+                diff,
+            } => {
+                let safe_title = title.map(|t| self.redactor.redact(&t));
+                let safe_output = output.map(|o| self.redactor.redact(&o));
+                self.tracker.record_tool_updated(
+                    &call_id,
+                    safe_title.as_deref(),
+                    status,
+                    safe_output.as_deref(),
+                );
+                let fields = build_tool_call_update_fields(ToolCallUpdateBuild {
+                    sink_cwd: &self.cwd,
+                    limits: self.limits,
+                    redactor: &self.redactor,
+                    safe_title,
+                    kind,
+                    status,
+                    safe_output,
+                    locations,
+                    diff,
+                });
+                self.outbox
+                    .push_update(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                        call_id, fields,
+                    )));
+            }
+            TurnEvent::PlanUpdated(mut steps) => {
+                for step in &mut steps {
+                    step.content = self.redactor.redact(&step.content);
+                }
+                let entries: Vec<PlanEntry> = steps
+                    .iter()
+                    .map(|s| {
+                        PlanEntry::new(
+                            s.content.clone(),
+                            map_plan_priority_to_acp(s.priority),
+                            map_task_status_to_acp_plan(s.status),
+                        )
+                    })
+                    .collect();
+                self.tracker.record_plan(steps);
+                self.outbox
+                    .push_update(SessionUpdate::Plan(Plan::new(entries)));
+            }
         }
     }
 }

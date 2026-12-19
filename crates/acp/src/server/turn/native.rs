@@ -9,7 +9,7 @@ use agent_client_protocol::v1::schema::{
     ContentBlock, ContentChunk, SessionId as AcpSessionId, SessionNotification, SessionUpdate,
     TextContent,
 };
-use kat0_nexus_core::capabilities::TraceParent;
+use kat0_nexus_core::capabilities::{NegotiatedClientCapabilities, TraceParent};
 use kat0_nexus_core::config::NexusConfig;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::jsonrpc::{
@@ -32,6 +32,7 @@ use crate::errors::{core_to_rpc, core_to_rpc_with_config};
 use crate::updates::emit_notice_if_supported;
 
 use super::super::state::{ActiveTurn, AnnouncedSessionState, ServerState};
+use super::delivery::{DeliveryFailure, TurnDelivery};
 use super::handoff::{HandoffBuildRequest, build_handoff_if_needed, persist_handoff_event};
 use super::reserve::ReservedTurnPlan;
 use super::sink::{TurnActivityTracker, TurnSinkContext, make_turn_sink};
@@ -465,13 +466,50 @@ fn format_active_model_banner(
     )
 }
 
+/// Result of a turn whose streamed updates were already drained to the client.
+pub(super) struct ExecutedTurn {
+    pub(super) outcome: TurnOutcome,
+    pub(super) activity: TurnActivityTracker,
+    pub(super) delivery: Result<(), DeliveryFailure>,
+}
+
+/// Runs one adapter turn, returning only after every update it streamed was
+/// delivered, whatever its outcome.
+async fn run_turn_delivering_updates(
+    req: &TurnExecutionRequest<'_>,
+    caps: NegotiatedClientCapabilities,
+    input: PromptInput,
+    redactor: &SecretRedactor,
+    tracker: &TurnActivityTracker,
+) -> (Result<TurnOutcome, CoreError>, Result<(), DeliveryFailure>) {
+    let limits = req.state.config.limits;
+    let delivery = TurnDelivery::new(
+        req.out_tx.clone(),
+        req.session_id,
+        req.stream_message_id.clone(),
+        limits,
+        redactor,
+    );
+    let sink = make_turn_sink(TurnSinkContext {
+        caps,
+        session_id: req.session_id,
+        cwd: req.cwd,
+        limits,
+        redactor,
+        tracker,
+        outbox: delivery.outbox(),
+    });
+    let result = delivery.drive(req.adapter.run_turn(input, sink)).await;
+    (result, delivery.finish().await)
+}
+
 /// Runs the turn once, and on `CoreError::NativeSessionLost` performs a single
 /// conservative session reconstruction and retry. Returns `Ok(None)` if the
 /// turn was cancelled before the retry began.
 pub(super) async fn run_turn_with_single_reconstruction(
     req: TurnExecutionRequest<'_>,
     active_handoff: &mut Option<(HandoffPackage, String)>,
-) -> Result<Option<(TurnOutcome, TurnActivityTracker)>, JsonRpcError> {
+) -> Result<Option<ExecutedTurn>, JsonRpcError> {
     let host_mediator: Option<Arc<dyn RuntimeHostMediator>> = req
         .state
         .permission_manager()
@@ -495,28 +533,30 @@ pub(super) async fn run_turn_with_single_reconstruction(
     };
 
     let activity = TurnActivityTracker::default();
-    let first_res = req
-        .adapter
-        .run_turn(
-            input,
-            make_turn_sink(TurnSinkContext {
-                caps: negotiated_caps,
-                out_tx: req.out_tx,
-                session_id: req.session_id,
-                cwd: req.cwd,
-                limits: req.state.config.limits,
-                redactor: req.turn_redactor,
-                tracker: &activity,
-                message_id: req.stream_message_id.clone(),
-            }),
-        )
-        .await;
+    let (first_res, delivery) =
+        run_turn_delivering_updates(&req, negotiated_caps, input, req.turn_redactor, &activity)
+            .await;
 
     match first_res {
-        Ok(outcome) => Ok(Some((outcome, activity))),
+        Ok(outcome) => Ok(Some(ExecutedTurn {
+            outcome,
+            activity,
+            delivery,
+        })),
         Err(CoreError::NativeSessionLost(reason)) => {
-            reconstruct_and_retry_turn(req, negotiated_caps, host_mediator, reason, active_handoff)
-                .await
+            let retried = reconstruct_and_retry_turn(
+                req,
+                negotiated_caps,
+                host_mediator,
+                reason,
+                active_handoff,
+            )
+            .await?;
+            // Both attempts stream into the same client-visible message.
+            Ok(retried.map(|turn| ExecutedTurn {
+                delivery: delivery.and(turn.delivery),
+                ..turn
+            }))
         }
         Err(err) => {
             emit_runtime_turn_error_notice(
@@ -539,11 +579,11 @@ pub(super) async fn run_turn_with_single_reconstruction(
 
 async fn reconstruct_and_retry_turn(
     req: TurnExecutionRequest<'_>,
-    negotiated_caps: kat0_nexus_core::capabilities::NegotiatedClientCapabilities,
+    negotiated_caps: NegotiatedClientCapabilities,
     host_mediator: Option<Arc<dyn RuntimeHostMediator>>,
     reason: String,
     active_handoff: &mut Option<(HandoffPackage, String)>,
-) -> Result<Option<(TurnOutcome, TurnActivityTracker)>, JsonRpcError> {
+) -> Result<Option<ExecutedTurn>, JsonRpcError> {
     tracing::warn!(
         "native session '{}' lost for runtime '{}': {}; reconstructing conservatively",
         req.native_session.native_session_id,
@@ -567,7 +607,7 @@ async fn reconstruct_and_retry_turn(
         .store
         .upsert_runtime_session(
             req.session_id.clone(),
-            req.native_session,
+            req.native_session.clone(),
             RuntimeSessionStatus::Lost,
             now_epoch_ms(),
         )
@@ -624,40 +664,37 @@ async fn reconstruct_and_retry_turn(
         turn_id: req.turn_id.clone(),
         native_session: restarted,
         model_id: req.model.model_id.clone(),
-        reasoning_effort: req.reasoning,
-        mode_id: req.effective_mode,
+        reasoning_effort: req.reasoning.clone(),
+        mode_id: req.effective_mode.clone(),
         handoff_context: retry_handoff_context,
-        prompt: req.prompt_text,
-        images: req.prompt_images,
-        embedded_resources: req.prompt_resources,
+        prompt: req.prompt_text.clone(),
+        images: Arc::clone(&req.prompt_images),
+        embedded_resources: Arc::clone(&req.prompt_resources),
         host_mediator,
-        traceparent: req.traceparent,
+        traceparent: req.traceparent.clone(),
     };
 
     let retry_redactor = req.state.redactor.snapshot();
     let retry_activity = TurnActivityTracker::default();
-    let outcome = req
-        .adapter
-        .run_turn(
-            retry_input,
-            make_turn_sink(TurnSinkContext {
-                caps: negotiated_caps,
-                out_tx: req.out_tx,
-                session_id: req.session_id,
-                cwd: req.cwd,
-                limits: req.state.config.limits,
-                redactor: &retry_redactor,
-                tracker: &retry_activity,
-                message_id: req.stream_message_id,
-            }),
-        )
-        .await
+    let (retry_res, delivery) = run_turn_delivering_updates(
+        &req,
+        negotiated_caps,
+        retry_input,
+        &retry_redactor,
+        &retry_activity,
+    )
+    .await;
+    let outcome = retry_res
         .map_err(|err| core_to_rpc_with_config(&err, &req.state.config, &req.state.redactor))?;
-    Ok(Some((outcome, retry_activity)))
+    Ok(Some(ExecutedTurn {
+        outcome,
+        activity: retry_activity,
+        delivery,
+    }))
 }
 
 async fn emit_runtime_turn_error_notice(
-    caps: kat0_nexus_core::capabilities::NegotiatedClientCapabilities,
+    caps: NegotiatedClientCapabilities,
     out_tx: &mpsc::Sender<Value>,
     session_id: &SessionId,
     config: &NexusConfig,

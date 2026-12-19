@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Local LLMLingua-2 token-classification prompt compression pipeline.
+//! LLMLingua-2 style token-classification prompt compression pipeline.
+//!
+//! The pipeline shipped in the native binary scores tokens with the heuristic
+//! `lexical` classifier; it does not run the LLMLingua-2 model.
 //!
 //! Architecture:
 //! - [`ModelArtifactSpec`] records the exact model metadata, license, footprint,
@@ -15,6 +18,7 @@
 //!   → token-classification scoring → budget selection → verified restoration,
 //!   triggering automatic fallback to uncompressed text on any invariant failure.
 
+use kat0_nexus_core::config::CompressionBackend;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::session::TokenBudget;
 use kat0_nexus_core::traits::PromptCompressor;
@@ -104,7 +108,7 @@ pub struct LexicalTokenClassifier;
 
 impl TokenClassifier for LexicalTokenClassifier {
     fn backend_name(&self) -> &'static str {
-        "llmlingua-2-local"
+        CompressionBackend::Lexical.as_str()
     }
 
     fn score_chunk(&self, tokens: &[&str]) -> Result<Vec<f32>, CoreError> {
@@ -116,7 +120,7 @@ impl TokenClassifier for LexicalTokenClassifier {
     }
 }
 
-/// Local LLMLingua-2 prompt compressor combining verbatim span shielding,
+/// LLMLingua-2 style prompt compressor combining verbatim span shielding,
 /// 512-token chunking, pluggable [`TokenClassifier`] scoring, and strict
 /// restoration verification.
 #[derive(Debug, Clone)]
@@ -127,7 +131,7 @@ pub struct Llmlingua2Compressor<C: TokenClassifier> {
 }
 
 impl Llmlingua2Compressor<LexicalTokenClassifier> {
-    /// Creates the default pure-Rust local LLMLingua-2 pipeline targeting 50%
+    /// Creates the default pure-Rust lexical pipeline targeting 50%
     /// narrative retention (`target_ratio = 0.50`) with 512-token chunking.
     #[must_use]
     pub fn local_default() -> Self {
@@ -163,6 +167,10 @@ impl<C: TokenClassifier> PromptCompressor for Llmlingua2Compressor<C> {
     fn compress(&self, text: &str, budget: TokenBudget) -> Result<String, CoreError> {
         if text.trim().is_empty() {
             return Ok(String::new());
+        }
+        // Lossy compression is never applied to text that already fits.
+        if count_tokens(text) <= budget.max_tokens() {
+            return Ok(text.to_owned());
         }
 
         // 1. Shield code blocks, unified diffs, compiler errors, and commands.
@@ -496,8 +504,10 @@ mod tests {
         );
 
         let compressor = Llmlingua2Compressor::local_default();
-        let compressed = compressor.compress(input, TokenBudget::new(500)?)?;
+        let compressed = compressor.compress(input, TokenBudget::new(60)?)?;
 
+        // Text within budget is returned untouched.
+        assert_eq!(compressor.compress(input, TokenBudget::new(500)?)?, input);
         assert!(count_tokens(&compressed) < count_tokens(input));
         assert!(compressed.contains("nunca"));
         assert!(compressed.contains("debe"));
@@ -530,7 +540,7 @@ mod tests {
         let compressor = Llmlingua2Compressor::new(DroppingClassifier, 0.5);
         let res = compressor.compress(
             "This is a longer sentence with several words for scoring.",
-            TokenBudget::new(100)?,
+            TokenBudget::new(5)?,
         );
         assert!(res.is_err());
         Ok(())

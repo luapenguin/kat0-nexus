@@ -24,6 +24,8 @@ use kat0_nexus_runtimes::WorkspaceSandbox;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use crate::server::truncate_utf8;
+
 /// Bounded backpressure capacity for sandbox -> ACP live terminal chunks.
 const TERMINAL_STREAM_CHANNEL_CAPACITY: usize = 64;
 /// Maximum number of concurrent terminal streams tracked per turn.
@@ -36,14 +38,32 @@ struct TerminalStreamState {
     info_emitted: bool,
 }
 
-/// Per-turn stateful emitter for agent-owned live terminal streams.
+impl TerminalStreamState {
+    /// Returns the part of `text` that still fits in `max_stream_bytes`, marking
+    /// the stream as truncated when some of it does not.
+    fn take_within_budget<'t>(
+        &mut self,
+        text: &'t str,
+        max_stream_bytes: usize,
+    ) -> Option<&'t str> {
+        let remaining = max_stream_bytes.saturating_sub(self.emitted_bytes);
+        let bounded = truncate_utf8(text, remaining);
+        self.truncated |= bounded.len() < text.len();
+        self.emitted_bytes = self.emitted_bytes.saturating_add(bounded.len());
+        (!bounded.is_empty()).then_some(bounded)
+    }
+}
+
+/// Per-turn stateful renderer for agent-owned live terminal streams.
+///
+/// It only builds ordered frames: each caller delivers them under its own
+/// backpressure policy.
 pub(crate) struct AgentTerminalStreamer {
     session_id: SessionId,
     cwd: CanonicalWorkspaceRoot,
     max_stream_bytes: usize,
     base_redactor: SecretRedactor,
     enabled: bool,
-    out_tx: mpsc::Sender<Value>,
     streams: HashMap<String, TerminalStreamState>,
 }
 
@@ -56,7 +76,6 @@ impl AgentTerminalStreamer {
         cwd: CanonicalWorkspaceRoot,
         max_stream_bytes: usize,
         base_redactor: SecretRedactor,
-        out_tx: mpsc::Sender<Value>,
     ) -> Self {
         Self {
             session_id,
@@ -64,7 +83,6 @@ impl AgentTerminalStreamer {
             max_stream_bytes: max_stream_bytes.max(1),
             base_redactor,
             enabled: caps.terminal_output_meta,
-            out_tx,
             streams: HashMap::new(),
         }
     }
@@ -98,11 +116,8 @@ impl AgentTerminalStreamer {
         }
     }
 
-    /// Emits `_meta.terminal_info` once for `(call_id, terminal_id)` when enabled.
-    pub(crate) fn ensure_terminal_info(&mut self, call_id: &str, terminal_id: &str) {
-        if !self.enabled {
-            return;
-        }
+    /// Renders `_meta.terminal_info` the first time `terminal_id` is seen.
+    fn terminal_info_frame(&mut self, call_id: &str, terminal_id: &str) -> Option<Value> {
         self.evict_if_full(terminal_id);
         let entry = self
             .streams
@@ -114,10 +129,10 @@ impl AgentTerminalStreamer {
                 info_emitted: false,
             });
         if entry.info_emitted {
-            return;
+            return None;
         }
         entry.info_emitted = true;
-        let notif = build_notification(
+        Some(build_notification(
             "session/update",
             json!({
                 "sessionId": self.session_id.as_str(),
@@ -138,121 +153,72 @@ impl AgentTerminalStreamer {
                     }
                 }
             }),
-        );
-        send_lifecycle_frame(&self.out_tx, notif);
+        ))
     }
 
     /// Processes a raw output chunk through [`StreamingRedactor`], enforces
-    /// `max_stream_bytes`, and emits `_meta.terminal_output` when bytes are ready.
-    pub(crate) fn on_chunk(&mut self, call_id: &str, terminal_id: &str, raw_chunk: &str) {
+    /// `max_stream_bytes`, and renders `_meta.terminal_output` when bytes are ready.
+    #[must_use]
+    pub(crate) fn on_chunk(
+        &mut self,
+        call_id: &str,
+        terminal_id: &str,
+        raw_chunk: &str,
+    ) -> Vec<Value> {
+        let mut frames = Vec::new();
         if !self.enabled || raw_chunk.is_empty() {
-            return;
+            return frames;
         }
-        self.ensure_terminal_info(call_id, terminal_id);
+        frames.extend(self.terminal_info_frame(call_id, terminal_id));
 
         let Some(entry) = self.streams.get_mut(terminal_id) else {
-            return;
+            return frames;
         };
         if entry.truncated {
-            return;
+            return frames;
         }
         let redacted = entry.redactor.push_chunk(raw_chunk);
-        if redacted.is_empty() {
-            return;
-        }
-        if let Some(bounded) = take_within_budget(
-            &mut entry.emitted_bytes,
-            &mut entry.truncated,
-            &redacted,
-            self.max_stream_bytes,
-        ) {
-            emit_terminal_output_frame(
-                &self.out_tx,
+        if let Some(bounded) = entry.take_within_budget(&redacted, self.max_stream_bytes) {
+            frames.push(build_terminal_output_frame(
                 &self.session_id,
                 call_id,
                 terminal_id,
-                &bounded,
-            );
+                bounded,
+            ));
         }
+        frames
     }
 
-    /// Flushes any buffered [`StreamingRedactor`] overlap suffix and emits
+    /// Renders any buffered [`StreamingRedactor`] suffix followed by
     /// `_meta.terminal_exit`.
+    #[must_use]
     pub(crate) fn on_exit(
         &mut self,
         call_id: &str,
         terminal_id: &str,
         exit_code: Option<i32>,
         upstream_truncated: bool,
-    ) {
-        if let Some((tail_frame, exit_frame)) =
-            self.prepare_exit_frames(call_id, terminal_id, exit_code, upstream_truncated)
-        {
-            if let Some(tail) = tail_frame {
-                let _ = self.out_tx.try_send(tail);
-            }
-            send_lifecycle_frame(&self.out_tx, exit_frame);
-        }
-    }
-
-    /// Async variant of [`Self::on_exit`] guaranteeing delivery of `_meta.terminal_exit`
-    /// under backpressure without dropping lifecycle frames.
-    pub(crate) async fn on_exit_async(
-        &mut self,
-        call_id: &str,
-        terminal_id: &str,
-        exit_code: Option<i32>,
-        upstream_truncated: bool,
-    ) {
-        if let Some((tail_frame, exit_frame)) =
-            self.prepare_exit_frames(call_id, terminal_id, exit_code, upstream_truncated)
-        {
-            if let Some(tail) = tail_frame {
-                let _ = self.out_tx.send(tail).await;
-            }
-            let _ = self.out_tx.send(exit_frame).await;
-        }
-    }
-
-    fn prepare_exit_frames(
-        &mut self,
-        call_id: &str,
-        terminal_id: &str,
-        exit_code: Option<i32>,
-        upstream_truncated: bool,
-    ) -> Option<(Option<Value>, Value)> {
+    ) -> Vec<Value> {
+        let mut frames = Vec::new();
         if !self.enabled {
-            return None;
+            return frames;
         }
         let mut truncated = upstream_truncated;
-        let mut tail_frame = None;
-        if let Some(TerminalStreamState {
-            redactor,
-            mut emitted_bytes,
-            truncated: mut stream_truncated,
-            ..
-        }) = self.streams.remove(terminal_id)
-        {
-            let tail = redactor.finish();
-            if !tail.is_empty()
-                && !stream_truncated
-                && let Some(bounded) = take_within_budget(
-                    &mut emitted_bytes,
-                    &mut stream_truncated,
-                    &tail,
-                    self.max_stream_bytes,
-                )
+        if let Some(mut entry) = self.streams.remove(terminal_id) {
+            let tail = entry.redactor.finish();
+            if !entry.truncated
+                && let Some(bounded) = entry.take_within_budget(&tail, self.max_stream_bytes)
             {
-                tail_frame = Some(build_terminal_output_frame(
+                frames.push(build_terminal_output_frame(
                     &self.session_id,
                     call_id,
                     terminal_id,
-                    &bounded,
+                    bounded,
                 ));
             }
-            truncated |= stream_truncated;
+            truncated |= entry.truncated;
         }
-        let exit_frame = build_notification(
+        frames.push(build_notification(
             "session/update",
             json!({
                 "sessionId": self.session_id.as_str(),
@@ -268,48 +234,8 @@ impl AgentTerminalStreamer {
                     }
                 }
             }),
-        );
-        Some((tail_frame, exit_frame))
-    }
-}
-
-fn send_lifecycle_frame(out_tx: &mpsc::Sender<Value>, notif: Value) {
-    if let Err(mpsc::error::TrySendError::Full(unsent)) = out_tx.try_send(notif) {
-        let tx = out_tx.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _ = tx.send(unsent).await;
-            });
-        }
-    }
-}
-
-fn take_within_budget(
-    emitted_bytes: &mut usize,
-    truncated: &mut bool,
-    text: &str,
-    max_stream_bytes: usize,
-) -> Option<String> {
-    let remaining = max_stream_bytes.saturating_sub(*emitted_bytes);
-    if remaining == 0 {
-        *truncated = true;
-        return None;
-    }
-    if text.len() <= remaining {
-        *emitted_bytes = emitted_bytes.saturating_add(text.len());
-        return Some(text.to_owned());
-    }
-
-    let mut cut = remaining;
-    while cut > 0 && !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    *emitted_bytes = max_stream_bytes;
-    *truncated = true;
-    if cut == 0 {
-        None
-    } else {
-        Some(text[..cut].to_owned())
+        ));
+        frames
     }
 }
 
@@ -335,17 +261,6 @@ fn build_terminal_output_frame(
             }
         }),
     )
-}
-
-fn emit_terminal_output_frame(
-    out_tx: &mpsc::Sender<Value>,
-    session_id: &SessionId,
-    call_id: &str,
-    terminal_id: &str,
-    data: &str,
-) {
-    let notif = build_terminal_output_frame(session_id, call_id, terminal_id, data);
-    let _ = out_tx.try_send(notif);
 }
 
 /// Parameters for [`run_sandbox_command_with_live_terminal`].
@@ -430,84 +345,66 @@ pub(crate) async fn run_sandbox_command_with_live_terminal(
         workspace_root.clone(),
         max_stream_bytes,
         redactor.clone(),
-        out_tx.clone(),
     );
     streamer.mark_terminal_info_emitted(terminal_id);
 
-    let owned_call_id = call_id.to_owned();
-    let owned_term_id = terminal_id.to_owned();
-    let consumer = tokio::spawn(async move {
+    // Awaiting each frame propagates backpressure to the command instead of
+    // silently dropping output. Once the client is gone the receiver is dropped
+    // and the command still runs to completion.
+    let forward_chunks = async {
         while let Some(chunk) = chunk_rx.recv().await {
-            streamer.on_chunk(&owned_call_id, &owned_term_id, &chunk);
+            let frames = streamer.on_chunk(call_id, terminal_id, &chunk);
+            if !send_all(out_tx, frames).await {
+                break;
+            }
         }
-        streamer
-    });
-
-    let run_result = WorkspaceSandbox::run_command_streaming(
-        workspace_root,
-        command,
-        args,
-        timeout,
-        max_output_bytes,
-        Some(chunk_tx),
-    )
-    .await;
-
-    let mut streamer = match consumer.await {
-        Ok(s) => s,
-        Err(_) => AgentTerminalStreamer::new(
-            caps,
-            session_id.clone(),
-            workspace_root.clone(),
-            max_stream_bytes,
-            redactor.clone(),
-            out_tx.clone(),
-        ),
+        drop(chunk_rx);
     };
+    let (run_result, ()) = tokio::join!(
+        WorkspaceSandbox::run_command_streaming(
+            workspace_root,
+            command,
+            args,
+            timeout,
+            max_output_bytes,
+            Some(chunk_tx),
+        ),
+        forward_chunks,
+    );
 
-    match &run_result {
-        Ok(out) => {
-            streamer
-                .on_exit_async(call_id, terminal_id, out.exit_code, out.truncated)
-                .await;
-            let status = if out.exit_code.unwrap_or(0) == 0 {
-                "completed"
-            } else {
-                "failed"
-            };
-            let done_frame = build_notification(
-                "session/update",
-                json!({
-                    "sessionId": session_id.as_str(),
-                    "update": {
-                        "sessionUpdate": "tool_call_update",
-                        "toolCallId": call_id,
-                        "status": status,
-                    }
-                }),
-            );
-            let _ = out_tx.send(done_frame).await;
-        }
-        Err(_) => {
-            streamer
-                .on_exit_async(call_id, terminal_id, None, false)
-                .await;
-            let fail_frame = build_notification(
-                "session/update",
-                json!({
-                    "sessionId": session_id.as_str(),
-                    "update": {
-                        "sessionUpdate": "tool_call_update",
-                        "toolCallId": call_id,
-                        "status": "failed",
-                    }
-                }),
-            );
-            let _ = out_tx.send(fail_frame).await;
-        }
+    let (exit_code, truncated, status) = match &run_result {
+        Ok(out) if out.exit_code.unwrap_or(0) == 0 => (out.exit_code, out.truncated, "completed"),
+        Ok(out) => (out.exit_code, out.truncated, "failed"),
+        Err(_) => (None, false, "failed"),
+    };
+    let mut closing_frames = streamer.on_exit(call_id, terminal_id, exit_code, truncated);
+    closing_frames.push(build_notification(
+        "session/update",
+        json!({
+            "sessionId": session_id.as_str(),
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": call_id,
+                "status": status,
+            }
+        }),
+    ));
+    if !send_all(out_tx, closing_frames).await {
+        tracing::warn!("client disconnected before live terminal output was fully delivered");
     }
 
     run_result
+}
+
+/// Sends `frames` in order, awaiting queue room. Returns `false` once the
+/// outbound channel is closed.
+async fn send_all(out_tx: &mpsc::Sender<Value>, frames: Vec<Value>) -> bool {
+    for frame in frames {
+        if out_tx.send(frame).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(all(test, unix))]

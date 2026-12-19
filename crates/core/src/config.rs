@@ -152,14 +152,10 @@ impl NexusConfig {
                 self.context.compression.execution
             )));
         }
-        if !matches!(
-            self.context.compression.backend.as_str(),
-            "local" | "llmlingua-2-local" | "reference" | "noop"
-        ) {
-            return Err(CoreError::InvalidConfig(format!(
-                "context.compression.backend must be 'local', 'llmlingua-2-local', 'reference', or 'noop', got '{}'",
-                self.context.compression.backend
-            )));
+        if self.context.compression.backend == CompressionBackend::Reference {
+            return Err(CoreError::InvalidConfig(
+                "context.compression.backend 'reference' is an offline evaluation backend and is not available at runtime; use 'noop' or 'lexical'".to_owned(),
+            ));
         }
         if self.context.compression.fallback != "uncompressed" {
             return Err(CoreError::InvalidConfig(format!(
@@ -869,7 +865,36 @@ fn default_fts5() -> String {
     "sqlite-fts5".to_owned()
 }
 
-/// Local LLMLingua-2 compression settings.
+/// Local prompt compression backend.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CompressionBackend {
+    /// Deliver the narrative uncompressed.
+    #[default]
+    Noop,
+    /// Heuristic lexical token classifier (not an LLMLingua-2 model).
+    ///
+    /// `local` and `llmlingua-2-local` are accepted as compatibility aliases for
+    /// configurations written for 0.1.0.
+    #[serde(alias = "local", alias = "llmlingua-2-local")]
+    Lexical,
+    /// Offline evaluation backend; rejected by [`NexusConfig::validate`].
+    Reference,
+}
+
+impl CompressionBackend {
+    /// Stable configuration, telemetry, and diagnostic label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Noop => "noop",
+            Self::Lexical => "lexical",
+            Self::Reference => "reference",
+        }
+    }
+}
+
+/// Local prompt compression settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContextCompressionConfig {
@@ -885,9 +910,9 @@ pub struct ContextCompressionConfig {
     /// Candidate local model identifier.
     #[serde(default = "default_model")]
     pub model: String,
-    /// Backend (`reference`, `ort`, `candle`, `tract`, or `noop`).
-    #[serde(default = "default_backend")]
-    pub backend: String,
+    /// Compression backend (`noop` by default).
+    #[serde(default)]
+    pub backend: CompressionBackend,
     /// Always keep critical content verbatim.
     #[serde(default = "default_true")]
     pub preserve_critical_content: bool,
@@ -903,10 +928,28 @@ impl Default for ContextCompressionConfig {
             engine: default_engine(),
             execution: default_local(),
             model: default_model(),
-            backend: default_backend(),
+            backend: CompressionBackend::default(),
             preserve_critical_content: true,
             fallback: default_fallback(),
         }
+    }
+}
+
+impl ContextCompressionConfig {
+    /// Returns the backend applied to handoffs when the session toggle is `enabled`.
+    #[must_use]
+    pub const fn backend_for(&self, enabled: bool) -> CompressionBackend {
+        if enabled {
+            self.backend
+        } else {
+            CompressionBackend::Noop
+        }
+    }
+
+    /// Returns whether handoffs are compressed by default in new sessions.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.backend_for(self.enabled) != CompressionBackend::Noop
     }
 }
 
@@ -920,10 +963,6 @@ fn default_local() -> String {
 
 fn default_model() -> String {
     "microsoft/llmlingua-2-bert-base-multilingual-cased-meetingbank".to_owned()
-}
-
-fn default_backend() -> String {
-    "local".to_owned()
 }
 
 fn default_fallback() -> String {
@@ -1313,12 +1352,32 @@ mod tests {
         let cfg = NexusConfig::default();
         cfg.validate()?;
         assert_eq!(cfg.context.max_handoff_tokens, 4000);
-        assert_eq!(cfg.context.compression.backend, "local");
+        assert_eq!(cfg.context.compression.backend, CompressionBackend::Noop);
+        assert!(!cfg.context.compression.is_active());
         assert_eq!(cfg.context.compression.execution, "local");
         assert!(cfg.context.compression.preserve_critical_content);
         let serialized = toml::to_string_pretty(&cfg)?;
         let reparsed = NexusConfig::from_toml_str(&serialized)?;
         assert_eq!(cfg, reparsed);
+        Ok(())
+    }
+
+    #[test]
+    fn stage3_compression_backend_aliases_and_explicit_reference_rejection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let with_backend = |backend: &str| {
+            NexusConfig::from_toml_str(&format!("[context.compression]\nbackend = \"{backend}\"\n"))
+        };
+        for alias in ["lexical", "local", "llmlingua-2-local"] {
+            let cfg = with_backend(alias)?;
+            assert_eq!(cfg.context.compression.backend, CompressionBackend::Lexical);
+            assert!(cfg.context.compression.is_active());
+        }
+        let Err(error) = with_backend("reference") else {
+            return Err("reference backend must be rejected".into());
+        };
+        assert!(error.to_string().contains("reference"));
+        assert!(with_backend("remote-api").is_err());
         Ok(())
     }
 

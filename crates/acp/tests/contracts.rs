@@ -10,6 +10,7 @@ mod contracts {
     pub(crate) mod model_switch;
     pub(crate) mod permissions;
     pub(crate) mod resilience;
+    pub(crate) mod streaming;
     pub(crate) mod subagents_multiroot;
     pub(crate) mod terminal_elicitation;
 }

@@ -13,6 +13,7 @@ use url::Url;
 
 use crate::capabilities::TraceParent;
 use crate::error::CoreError;
+use crate::framing::{generate_framing_nonce, neutralize_closing_tags};
 use crate::mcp::McpServerInjection;
 use crate::permissions::{
     CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationKind, PermissionDecision,
@@ -661,13 +662,18 @@ impl std::fmt::Debug for PromptInput {
 impl PromptInput {
     /// Renders the effective wire prompt delivered to the external runtime,
     /// isolating any internal handoff envelope from the current user turn.
+    ///
+    /// When a handoff precedes the prompt, the current turn is framed with a
+    /// fresh nonce and its closing tags are neutralized, so neither side can
+    /// forge the boundary of the other.
     #[must_use]
     pub fn effective_prompt(&self) -> String {
         match &self.handoff_context {
             Some(handoff) if !handoff.trim().is_empty() => {
+                let nonce = generate_framing_nonce();
+                let prompt = neutralize_closing_tags(&self.prompt);
                 format!(
-                    "{handoff}\n\n<current_user_turn>\n{}\n</current_user_turn>",
-                    self.prompt
+                    "{handoff}\n\n<current_user_turn nonce=\"{nonce}\">\n{prompt}\n</current_user_turn>"
                 )
             }
             _ => self.prompt.clone(),

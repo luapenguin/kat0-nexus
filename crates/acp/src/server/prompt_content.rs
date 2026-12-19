@@ -160,7 +160,8 @@ async fn resolve_resource_path(path: &Path) -> io::Result<PathBuf> {
     Err(io::Error::from(io::ErrorKind::NotFound))
 }
 
-pub(super) fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
+/// Returns the longest prefix of `input` within `max_bytes` that ends on a char boundary.
+pub(crate) fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
     if input.len() <= max_bytes {
         return input;
     }

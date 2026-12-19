@@ -75,13 +75,14 @@ async fn run_doctor(paths: &AppPaths, trace_wire: bool) -> Result<bool, CoreErro
     let budget = TokenBudget::new(config.context.max_handoff_tokens)?;
     let _builder = HandoffBuilder::new(budget, config.context.deduplicate);
     let _baseline = NoopCompressor;
+    let compression = &config.context.compression;
     println!(
-        "[ok]   context: strategy={}, max_handoff_tokens={}, compression={} ({}, fallback={}, ref_window={})",
+        "[ok]   context: strategy={}, max_handoff_tokens={}, compression={} (engine={}, fallback={}, ref_window={})",
         config.context.strategy,
         budget.max_tokens(),
-        config.context.compression.engine,
-        config.context.compression.backend,
-        config.context.compression.fallback,
+        compression.backend_for(compression.enabled).as_str(),
+        compression.engine,
+        compression.fallback,
         LLMLINGUA2_MULTILINGUAL_SPEC.max_sequence_tokens,
     );
 
