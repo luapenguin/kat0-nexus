@@ -13,6 +13,7 @@ use kat0_nexus_store::AsyncSqliteStore;
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
 use tokio::sync::Barrier;
+use tokio::task::JoinSet;
 
 use super::migrations::{
     EXPECTED_LATEST_SCHEMA_VERSION, LEGACY_MIGRATION_V1_DDL, LEGACY_SCHEMA_MIGRATIONS_DDL,
@@ -298,5 +299,33 @@ async fn concurrent_open_migrates_legacy_db_atomically_and_preserves_non_app_par
         assert_eq!(app_mode, 0o700);
     }
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_open_creates_a_new_database_at_the_latest_schema()
+-> Result<(), Box<dyn std::error::Error>> {
+    const TASKS: usize = 8;
+    let dir = TempDir::new()?;
+    let db_path = dir.path().join("fresh.db");
+    let barrier = Arc::new(Barrier::new(TASKS));
+    let mut tasks = JoinSet::new();
+    for _ in 0..TASKS {
+        let barrier = Arc::clone(&barrier);
+        let path = db_path.clone();
+        tasks.spawn(async move {
+            barrier.wait().await;
+            AsyncSqliteStore::open(&path).await?.health_check().await
+        });
+    }
+    while let Some(health) = tasks.join_next().await {
+        assert_eq!(health??.schema_version, EXPECTED_LATEST_SCHEMA_VERSION);
+    }
+    let applied: u32 = Connection::open(&db_path)?.query_row(
+        "SELECT COUNT(*) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(applied, EXPECTED_LATEST_SCHEMA_VERSION);
     Ok(())
 }

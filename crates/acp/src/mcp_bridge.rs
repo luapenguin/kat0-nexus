@@ -20,7 +20,7 @@ use kat0_nexus_core::jsonrpc::{JsonRpcError, build_request};
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, PermissionAuditRecord};
 use kat0_nexus_core::redaction::SharedRedactor;
 use kat0_nexus_core::runtime::BoxFuture;
-use kat0_nexus_core::session::{Criticality, EventKind, PayloadBlob};
+use kat0_nexus_core::session::{Criticality, EventKind};
 use kat0_nexus_core::time::now_epoch_ms;
 use kat0_nexus_core::traits::{McpSessionIdentity, McpTurnContext, NewSessionEvent};
 use kat0_nexus_mcp::{
@@ -32,7 +32,7 @@ use tokio::sync::{mpsc, oneshot};
 
 const PERMISSION_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
-use crate::server::{ServerState, TurnLifecycle};
+use crate::server::{ServerState, TurnLifecycle, spill_large_output};
 
 /// Shared outbound-request registry for server -> client ACP RPCs such as
 /// `session/request_permission`.
@@ -359,36 +359,28 @@ impl ToolEventRecorder for AcpMcpEventRecorder {
             }
 
             let safe_output = self.redactor.redact(&framed_output);
-            let stored_output = if safe_output.len() > self.limits.max_tool_output_bytes {
-                let blob = PayloadBlob::from_bytes(safe_output.as_bytes().to_vec(), now_epoch_ms());
-                let hash = blob.blob_hash.clone();
-                if self.store.put_payload_blob(blob).await.is_ok() {
-                    let preview =
-                        truncate_utf8(&safe_output, self.limits.max_tool_output_bytes.min(256));
-                    format!("{preview}...\n[payload_ref:{}]", hash.as_str())
-                } else {
-                    truncate_utf8(&safe_output, self.limits.max_tool_output_bytes).to_owned()
-                }
-            } else {
-                safe_output
-            };
+            let (stored_output, blob) =
+                spill_large_output(safe_output, self.limits.max_tool_output_bytes);
 
             if let Err(err) = self
                 .store
-                .append_event(NewSessionEvent {
-                    session_id: attr.session.session_id,
-                    turn_id: attr.turn_id,
-                    runtime_id: attr.runtime_id,
-                    model_id: Some(attr.model_id),
-                    kind: EventKind::ToolResult,
-                    criticality: if is_error {
-                        Criticality::Critical
-                    } else {
-                        Criticality::Compressible
+                .append_event_with_blobs(
+                    NewSessionEvent {
+                        session_id: attr.session.session_id,
+                        turn_id: attr.turn_id,
+                        runtime_id: attr.runtime_id,
+                        model_id: Some(attr.model_id),
+                        kind: EventKind::ToolResult,
+                        criticality: if is_error {
+                            Criticality::Critical
+                        } else {
+                            Criticality::Compressible
+                        },
+                        content: stored_output,
+                        created_at_ms: now_epoch_ms(),
                     },
-                    content: stored_output,
-                    created_at_ms: now_epoch_ms(),
-                })
+                    blob.into_iter().collect(),
+                )
                 .await
             {
                 tracing::warn!(
@@ -398,17 +390,6 @@ impl ToolEventRecorder for AcpMcpEventRecorder {
             }
         })
     }
-}
-
-fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    &input[..end]
 }
 
 #[cfg(test)]

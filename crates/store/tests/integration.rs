@@ -4,7 +4,9 @@
 
 mod integration {
     pub(crate) mod concurrency;
+    pub(crate) mod events;
     pub(crate) mod fts5;
     pub(crate) mod grants;
     pub(crate) mod migrations;
+    pub(crate) mod plans;
 }

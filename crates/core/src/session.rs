@@ -107,6 +107,9 @@ const MAX_SESSION_TITLE_BYTES: usize = 120;
 /// Hard upper bound on sessions returned per `session/list` page.
 pub const MAX_LIST_PAGE_SIZE: usize = 50;
 
+/// Maximum number of events returned by one Event Store page.
+pub const MAX_EVENT_PAGE_SIZE: usize = 1_000;
+
 /// Maximum encoded byte length accepted for an [`OpaqueListCursor`].
 const MAX_OPAQUE_CURSOR_BYTES: usize = 256;
 
@@ -409,6 +412,30 @@ impl ContentHash {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// Incremental BLAKE3 hasher for content that must not be buffered whole.
+#[derive(Debug, Clone, Default)]
+pub struct ContentHasher(blake3::Hasher);
+
+impl ContentHasher {
+    /// Absorbs raw `bytes`, equivalent to hashing the concatenation of all chunks.
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    /// Absorbs `field` prefixed by its length, so adjacent fields cannot be
+    /// shifted into each other and still produce the same digest.
+    pub fn update_framed(&mut self, field: &[u8]) {
+        self.0.update(&(field.len() as u64).to_le_bytes());
+        self.0.update(field);
+    }
+
+    /// Returns the digest of everything absorbed so far.
+    #[must_use]
+    pub fn finish(&self) -> ContentHash {
+        ContentHash(self.0.finalize().to_hex().to_string())
     }
 }
 
@@ -735,8 +762,11 @@ pub struct WorkspaceSnapshot {
     pub git_status_summary: String,
     /// Output of `git diff --stat`.
     pub diff_stat: String,
-    /// Deterministic BLAKE3 digest over `(git_head, git_status_summary, diff_stat)`.
+    /// Deterministic BLAKE3 digest over `(git_head, git_status_summary, diff_stat)`
+    /// and, when captured, the fingerprint of the modified contents.
     pub content_hash: ContentHash,
+    /// Whether the content fingerprint covers only part of the modified contents.
+    pub snapshot_truncated: bool,
     /// Capture timestamp in Unix epoch milliseconds.
     pub recorded_at_ms: i64,
 }
@@ -768,8 +798,23 @@ impl WorkspaceSnapshot {
             git_status_summary,
             diff_stat,
             content_hash,
+            snapshot_truncated: false,
             recorded_at_ms,
         }
+    }
+
+    /// Folds a digest of the modified contents into the drift hash, so edits that
+    /// leave the status and line counts unchanged are still detected.
+    ///
+    /// Only the digest is kept: the underlying diff may hold sensitive data.
+    #[must_use]
+    pub fn with_content_fingerprint(mut self, fingerprint: &ContentHash, truncated: bool) -> Self {
+        let mut hasher = ContentHasher::default();
+        hasher.update_framed(self.content_hash.as_str().as_bytes());
+        hasher.update_framed(fingerprint.as_str().as_bytes());
+        self.content_hash = hasher.finish();
+        self.snapshot_truncated = truncated;
+        self
     }
 
     /// Formats a concise human- and model-readable summary for `<workspace_diff>`.
@@ -788,6 +833,9 @@ impl WorkspaceSnapshot {
         }
         if !self.diff_stat.trim().is_empty() {
             lines.push(format!("diff_stat:\n{}", self.diff_stat.trim_end()));
+        }
+        if self.snapshot_truncated {
+            lines.push("snapshot_truncated: true (some edits may go undetected)".to_owned());
         }
         lines.join("\n")
     }

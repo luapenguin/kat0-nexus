@@ -253,11 +253,12 @@ impl WorkspaceSandbox {
         }
         self.reject_special_node(&resolved)
             .map_err(std::io::Error::other)?;
-        self.open_resolved_read_target(&resolved)
+        self.open_without_following(&resolved)
     }
 
+    /// Opens `resolved` for reading, refusing symlinks in every component.
     #[cfg(unix)]
-    fn open_resolved_read_target(&self, resolved: &Path) -> std::io::Result<std::fs::File> {
+    pub(crate) fn open_without_following(&self, resolved: &Path) -> std::io::Result<std::fs::File> {
         use rustix::fs::{Mode, OFlags, openat};
 
         // Open each verified component relative to its pinned parent. Refuse any
@@ -282,8 +283,9 @@ impl WorkspaceSandbox {
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::PermissionDenied))
     }
 
+    /// Opens `resolved` for reading, confined to the workspace root.
     #[cfg(not(unix))]
-    fn open_resolved_read_target(&self, resolved: &Path) -> std::io::Result<std::fs::File> {
+    pub(crate) fn open_without_following(&self, resolved: &Path) -> std::io::Result<std::fs::File> {
         self.dir.open(resolved).map(cap_std::fs::File::into_std)
     }
 

@@ -59,6 +59,9 @@ use crate::{
     PROGRESSIVE_SEARCH_TOOL, RESOLVE_PAYLOAD_REF_TOOL, SESSION_RECALL_TOOL,
 };
 
+/// Bytes of the longest UTF-8 encoded character.
+const MAX_UTF8_CHAR_BYTES: usize = 4;
+
 const MAX_BROKER_INFLIGHT_REQUESTS: usize = 64;
 const BROKER_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_ACTIVE_SESSION_TOKENS: usize = 256;
@@ -882,7 +885,12 @@ impl McpBrokerService {
 
         let raw_text = String::from_utf8_lossy(&blob.content_bytes);
         let redacted_content = self.redact_str(&raw_text);
-        let limit_cap = self.config.limits.max_tool_output_bytes.max(1);
+        // A window must fit any character, or pagination could never advance.
+        let limit_cap = self
+            .config
+            .limits
+            .max_tool_output_bytes
+            .max(MAX_UTF8_CHAR_BYTES);
         let requested_max = arguments
             .as_ref()
             .and_then(|m| m.get("max_bytes"))
@@ -898,7 +906,12 @@ impl McpBrokerService {
             .unwrap_or(0);
 
         let (slice, start_byte, end_byte) =
-            slice_utf8_window(&redacted_content, offset, requested_max);
+            slice_utf8_window(&redacted_content, offset, requested_max).map_err(|min_bytes| {
+                ErrorData::invalid_params(
+                    format!("'max_bytes' must be at least {min_bytes} at offset {offset}"),
+                    None,
+                )
+            })?;
         let has_more = end_byte < redacted_content.len();
         let body = format!(
             "payload_ref:{} total_bytes={} slice={}..{} has_more={}\n{}",
@@ -1560,16 +1573,51 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
     &input[..end]
 }
 
-fn slice_utf8_window(input: &str, offset: usize, max_bytes: usize) -> (&str, usize, usize) {
-    if offset >= input.len() {
-        return ("", input.len(), input.len());
-    }
-    let mut start = offset;
-    while start < input.len() && !input.is_char_boundary(start) {
+/// Returns the slice of at most `max_bytes` starting at the first character at or
+/// after `offset`, with its bounds.
+///
+/// Fails with the minimum `max_bytes` when the next character does not fit, so a
+/// successful window always advances until the end of `input`.
+fn slice_utf8_window(
+    input: &str,
+    offset: usize,
+    max_bytes: usize,
+) -> Result<(&str, usize, usize), usize> {
+    let mut start = offset.min(input.len());
+    while !input.is_char_boundary(start) {
         start += 1;
     }
     let tail = &input[start..];
     let slice = truncate_utf8(tail, max_bytes);
-    let end = start + slice.len();
-    (slice, start, end)
+    if slice.is_empty()
+        && let Some(next) = tail.chars().next()
+    {
+        return Err(next.len_utf8());
+    }
+    Ok((slice, start, start + slice.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slice_utf8_window;
+
+    #[test]
+    fn utf8_window_advances_or_reports_the_bytes_it_needs() {
+        assert_eq!(slice_utf8_window("é", 0, 1), Err(2));
+        assert_eq!(slice_utf8_window("🚀", 0, 1), Err(4));
+        assert_eq!(slice_utf8_window("", 0, 1), Ok(("", 0, 0)));
+        assert_eq!(slice_utf8_window("é", 9, 1), Ok(("", 2, 2)));
+
+        let text = "aé🚀z";
+        let (mut offset, mut rebuilt) = (0, String::new());
+        while offset < text.len() {
+            let Ok((slice, start, end)) = slice_utf8_window(text, offset, 4) else {
+                unreachable!("four bytes fit any character");
+            };
+            assert!(end > start);
+            rebuilt.push_str(slice);
+            offset = end;
+        }
+        assert_eq!(rebuilt, text);
+    }
 }

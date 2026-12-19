@@ -32,7 +32,7 @@ use crate::config_options::{SessionSelection, build_config_options_json};
 use crate::errors::core_to_rpc;
 use crate::updates::{build_ephemeral_notice, emit_usage_update};
 
-use super::prompt_content::{canonicalize_cwd, random_session_nonce};
+use super::prompt_content::{canonicalize_cwd, random_id_nonce};
 use super::state::{LogicalSessionState, ServerState};
 
 enum InitialConfigVal {
@@ -315,7 +315,7 @@ pub(super) async fn handle_session_new(
     }
 
     let seq = state.next_session_seq.fetch_add(1, Ordering::Relaxed);
-    let nonce = random_session_nonce().map_err(|err| core_to_rpc(&err, &state.redactor))?;
+    let nonce = random_id_nonce().map_err(|err| core_to_rpc(&err, &state.redactor))?;
     let session_id = SessionId::new(format!("nexus-s{seq}-{}-{nonce}", now_epoch_ms()))
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
     if let Some(ref tp) = traceparent {
@@ -428,12 +428,18 @@ pub(super) async fn handle_session_load(
         })?;
     crate::session_lifecycle::verify_session_workspace_root(&summary, &cwd)?;
 
-    let events = state
+    let mut pages = state
         .store
-        .list_events_after(session_id.clone(), None)
+        .event_pages(session_id.clone(), None)
         .await
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
-    replay_persisted_events(out_tx, &session_id, events).await;
+    while let Some(events) = pages
+        .next_page()
+        .await
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?
+    {
+        replay_persisted_events(out_tx, &session_id, events).await;
+    }
 
     let persisted_runtime_sessions = state
         .store

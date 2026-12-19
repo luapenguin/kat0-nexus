@@ -20,8 +20,8 @@ use std::collections::HashSet;
 
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::session::{
-    Checkpoint, Criticality, EventId, EventKind, PayloadBlob, RuntimeId, SessionId, TokenBudget,
-    ToolOutputRef, TurnId,
+    Checkpoint, Criticality, EventId, EventKind, MAX_EVENT_PAGE_SIZE, PayloadBlob, RuntimeId,
+    SessionId, TokenBudget, ToolOutputRef, TurnId,
 };
 use kat0_nexus_core::traits::{NewSessionEvent, SessionStore};
 use serde::{Deserialize, Serialize};
@@ -199,6 +199,7 @@ pub fn run_retrieval_benchmark(
         ts += 100;
 
         let mut spilled_ref_opt: Option<ToolOutputRef> = None;
+        let mut spilled_blob_opt: Option<PayloadBlob> = None;
         let mut blob_hash_str = String::new();
         if let Some(blob_bytes) = &spec.spilled_blob {
             let blob = PayloadBlob::from_bytes(blob_bytes.clone(), ts);
@@ -210,7 +211,7 @@ pub fn run_retrieval_benchmark(
                 byte_len: blob.content_bytes.len(),
                 preview,
             });
-            store.put_payload_blob(&blob)?;
+            spilled_blob_opt = Some(blob);
             ts += 50;
         }
 
@@ -224,7 +225,13 @@ pub fn run_retrieval_benchmark(
             } else {
                 item.content.replace("{BLOB_HASH}", &blob_hash_str)
             };
-            let persisted = store.append_event(&NewSessionEvent {
+            let cited_blobs = spilled_blob_opt
+                .as_slice()
+                .iter()
+                .filter(|blob| content.contains(blob.blob_hash.as_str()))
+                .cloned()
+                .collect::<Vec<_>>();
+            let event = NewSessionEvent {
                 session_id: sid.clone(),
                 turn_id: turn,
                 runtime_id: runtime_src.clone(),
@@ -233,7 +240,8 @@ pub fn run_retrieval_benchmark(
                 criticality: item.criticality,
                 content,
                 created_at_ms: ts,
-            })?;
+            };
+            let persisted = store.append_event_with_blobs(&event, &cited_blobs)?;
             ts += 100;
             last_pre_id = persisted.event_id;
             if item.is_relevant {
@@ -294,7 +302,8 @@ pub fn run_retrieval_benchmark(
         let reciprocal_rank = first_relevant_rank.map_or(0.0, |r| 1.0 / (r as f64));
 
         // End-to-end handoff comparison across the 3 strategies.
-        let all_events = store.list_events_after(&sid, None)?;
+        let last_event_id = store.latest_event_id(&sid)?.unwrap_or(last_pre_id);
+        let all_events = store.list_events_page(&sid, None, last_event_id, MAX_EVENT_PAGE_SIZE)?;
         let tool_refs_slice: Vec<ToolOutputRef> = spilled_ref_opt.into_iter().collect();
 
         // 1) Full history replay (baseline).
@@ -308,7 +317,7 @@ pub fn run_retrieval_benchmark(
                 latest_workspace: None,
                 retrieved_events: &[],
                 tool_output_refs: &tool_refs_slice,
-                baseline_full_history_tokens: None,
+                confirmed_history_tokens: 0,
                 spilled_payload_saved_tokens: 0,
                 mcp_progressive_saved_tokens: 0,
             },
@@ -329,7 +338,7 @@ pub fn run_retrieval_benchmark(
                 latest_workspace: None,
                 retrieved_events: &[],
                 tool_output_refs: &[],
-                baseline_full_history_tokens: None,
+                confirmed_history_tokens: 0,
                 spilled_payload_saved_tokens: 0,
                 mcp_progressive_saved_tokens: 0,
             },
@@ -350,7 +359,7 @@ pub fn run_retrieval_benchmark(
                 latest_workspace: None,
                 retrieved_events: &retrieved,
                 tool_output_refs: &tool_refs_slice,
-                baseline_full_history_tokens: None,
+                confirmed_history_tokens: 0,
                 spilled_payload_saved_tokens: 0,
                 mcp_progressive_saved_tokens: 0,
             },

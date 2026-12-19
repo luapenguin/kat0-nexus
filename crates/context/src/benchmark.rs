@@ -265,7 +265,7 @@ fn evaluate_builder(
                     latest_workspace: sc.workspace.as_ref(),
                     retrieved_events: &sc.retrieved,
                     tool_output_refs: &sc.tool_refs,
-                    baseline_full_history_tokens: None,
+                    confirmed_history_tokens: 0,
                     spilled_payload_saved_tokens: sc.spilled_payload_saved_tokens,
                     mcp_progressive_saved_tokens: sc.mcp_progressive_saved_tokens,
                 },

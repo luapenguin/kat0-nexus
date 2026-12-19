@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Async workspace path canonicalization, prompt block validation, and
-//! cryptographic session nonce helpers.
+//! cryptographic session nonce, and oversized text spilling helpers.
 
 use std::fmt::Write as _;
 use std::io;
@@ -17,6 +17,11 @@ use kat0_nexus_core::redaction::SecretRedactor;
 use kat0_nexus_core::runtime::{
     MAX_PROMPT_IMAGES, MAX_PROMPT_RESOURCES, PromptImage, PromptResource, extract_file_uri_path,
 };
+use kat0_nexus_core::session::PayloadBlob;
+use kat0_nexus_core::time::now_epoch_ms;
+
+/// Maximum UTF-8 byte length of the preview left in place of a spilled text.
+const MAX_SPILL_PREVIEW_BYTES: usize = 256;
 
 pub(super) async fn extract_prompt_content(
     blocks: &[ContentBlock],
@@ -172,6 +177,18 @@ pub(crate) fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
     &input[..end]
 }
 
+/// Replaces `text` longer than `max_bytes` by a preview citing a `payload_ref`,
+/// returning the payload that must be persisted along with the citing event.
+pub(crate) fn spill_large_output(text: String, max_bytes: usize) -> (String, Option<PayloadBlob>) {
+    if text.len() <= max_bytes {
+        return (text, None);
+    }
+    let preview = truncate_utf8(&text, max_bytes.min(MAX_SPILL_PREVIEW_BYTES));
+    let blob = PayloadBlob::from_bytes(text.as_bytes().to_vec(), now_epoch_ms());
+    let content = format!("{preview}...\n[payload_ref:{}]", blob.blob_hash.as_str());
+    (content, Some(blob))
+}
+
 /// Validates and canonicalizes an ACP `cwd` without blocking Tokio worker threads.
 pub(crate) async fn canonicalize_cwd(path: &Path) -> Result<CanonicalWorkspaceRoot, JsonRpcError> {
     if !path.is_absolute() {
@@ -197,10 +214,11 @@ pub(crate) async fn canonicalize_cwd(path: &Path) -> Result<CanonicalWorkspaceRo
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))
 }
 
-pub(crate) fn random_session_nonce() -> Result<String, CoreError> {
+/// Returns 64 random bits in hexadecimal, making session and turn identifiers unique.
+pub(crate) fn random_id_nonce() -> Result<String, CoreError> {
     let mut bytes = [0_u8; 8];
     getrandom::fill(&mut bytes)
-        .map_err(|err| CoreError::Runtime(format!("CSPRNG failed for session id: {err}")))?;
+        .map_err(|err| CoreError::Runtime(format!("CSPRNG failed for identifier nonce: {err}")))?;
     let mut out = String::with_capacity(16);
     for b in bytes {
         let _ = write!(&mut out, "{b:02x}");

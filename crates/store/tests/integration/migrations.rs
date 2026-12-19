@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Schema migration integration tests (`v1..=v8`, future rejection, backfill, pagination).
+//! Schema migration integration tests (`v1..=v9`, future rejection, backfill, pagination).
 
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, TrustScope};
 use kat0_nexus_core::session::{
@@ -13,7 +13,7 @@ use rusqlite::{Connection, params};
 use tempfile::TempDir;
 
 /// Expected latest SQLite schema version supported by this release.
-pub(crate) const EXPECTED_LATEST_SCHEMA_VERSION: u32 = 8;
+pub(crate) const EXPECTED_LATEST_SCHEMA_VERSION: u32 = 9;
 
 /// Frozen historical `schema_migrations` ledger DDL for legacy migration tests.
 pub(crate) const LEGACY_SCHEMA_MIGRATIONS_DDL: &str = r#"

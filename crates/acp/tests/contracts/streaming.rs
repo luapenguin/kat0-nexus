@@ -150,7 +150,10 @@ async fn run_scripted_turn(
     Ok((response, reply, thoughts))
 }
 
-async fn new_session(client: &mut FakeAcpClient, workspace: &TempDir) -> TestResult<String> {
+pub(super) async fn new_session(
+    client: &mut FakeAcpClient,
+    workspace: &TempDir,
+) -> TestResult<String> {
     let response = client.session_new(workspace.path(), json!([])).await?;
     Ok(response["result"]["sessionId"]
         .as_str()
@@ -158,7 +161,7 @@ async fn new_session(client: &mut FakeAcpClient, workspace: &TempDir) -> TestRes
         .to_owned())
 }
 
-async fn prompt(
+pub(super) async fn prompt(
     client: &mut FakeAcpClient,
     session_id: &str,
     text: &str,
@@ -246,11 +249,13 @@ async fn stage3_split_secrets_never_leak_and_withheld_text_survives_cancel() -> 
 }
 
 /// Seeds `events` into a fresh session and returns the handoff it produces,
-/// together with the updates streamed by that turn.
+/// together with the updates streamed by that turn. Each of `blobs` is owned by the
+/// events that cite it.
 async fn handoff_for_seeded_events(
     max_handoff_tokens: usize,
     store: &AsyncSqliteStore,
     events: Vec<(EventKind, Criticality, String)>,
+    blobs: &[PayloadBlob],
     prompt_text: &str,
 ) -> TestResult<(String, Vec<Value>)> {
     let (codex, _agy) = build_multi_runtime_adapters()?;
@@ -269,17 +274,25 @@ async fn handoff_for_seeded_events(
     let workspace = TempDir::new()?;
     let session_id = new_session(&mut client, &workspace).await?;
     for (index, (kind, criticality, content)) in events.into_iter().enumerate() {
+        let cited = blobs
+            .iter()
+            .filter(|blob| content.contains(blob.blob_hash.as_str()))
+            .cloned()
+            .collect();
         store
-            .append_event(NewSessionEvent {
-                session_id: SessionId::new(&session_id)?,
-                turn_id: TurnId::new(format!("seed-{index}"))?,
-                runtime_id: RuntimeId::new("antigravity")?,
-                model_id: None,
-                kind,
-                criticality,
-                content,
-                created_at_ms: 1_000,
-            })
+            .append_event_with_blobs(
+                NewSessionEvent {
+                    session_id: SessionId::new(&session_id)?,
+                    turn_id: TurnId::new(format!("seed-{index}"))?,
+                    runtime_id: RuntimeId::new("antigravity")?,
+                    model_id: None,
+                    kind,
+                    criticality,
+                    content,
+                    created_at_ms: 1_000,
+                },
+                cited,
+            )
             .await?;
     }
     let (response, updates) = prompt(&mut client, &session_id, prompt_text).await?;
@@ -309,7 +322,7 @@ async fn stage3_trimmed_history_is_recovered_by_search_without_a_checkpoint() ->
         )
     }));
     let (handoff, _) =
-        handoff_for_seeded_events(500, &store, events, "which port does zanzibar use").await?;
+        handoff_for_seeded_events(500, &store, events, &[], "which port does zanzibar use").await?;
     let (_, refs) = handoff
         .split_once("<tool_output_refs")
         .ok_or("missing refs section")?;
@@ -330,7 +343,8 @@ async fn stage3_oversized_critical_output_degrades_to_a_resolvable_ref_with_noti
         ),
         (EventKind::ToolResult, Criticality::Critical, failure),
     ];
-    let (handoff, updates) = handoff_for_seeded_events(400, &store, events, "continue").await?;
+    let (handoff, updates) =
+        handoff_for_seeded_events(400, &store, events, &[], "continue").await?;
     assert!(handoff.contains("Never touch the public API"));
     let hash = handoff
         .split_once("[payload_ref:")
@@ -353,10 +367,11 @@ async fn stage3_oversized_critical_output_degrades_to_a_resolvable_ref_with_noti
 async fn stage3_payload_refs_are_distinct_and_capped_per_handoff() -> TestResult<()> {
     let store = AsyncSqliteStore::open_in_memory().await?;
     let mut events = Vec::new();
+    let mut blobs = Vec::new();
     for index in 0..40 {
         let blob = PayloadBlob::from_bytes(format!("payload {index}").into_bytes(), 1_000);
         let content = format!("output [payload_ref:{}]", blob.blob_hash.as_str());
-        store.put_payload_blob(blob).await?;
+        blobs.push(blob);
         // Every payload is referenced twice.
         events.push((
             EventKind::ToolResult,
@@ -365,7 +380,8 @@ async fn stage3_payload_refs_are_distinct_and_capped_per_handoff() -> TestResult
         ));
         events.push((EventKind::ToolResult, Criticality::Compressible, content));
     }
-    let (handoff, _) = handoff_for_seeded_events(100_000, &store, events, "summarize").await?;
+    let (handoff, _) =
+        handoff_for_seeded_events(100_000, &store, events, &blobs, "summarize").await?;
     let (_, refs) = handoff
         .split_once("<tool_output_refs")
         .ok_or("missing refs section")?;

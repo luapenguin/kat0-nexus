@@ -145,16 +145,7 @@ async fn start_and_register_native_session(
             ));
         }
     };
-    if let Err(err) = state
-        .store
-        .upsert_runtime_session(
-            session_id.clone(),
-            started.clone(),
-            RuntimeSessionStatus::Active,
-            now_epoch_ms(),
-        )
-        .await
-    {
+    if let Err(err) = persist_started_session(state, session_id, &started).await {
         cleanup_failed_start(state, adapter, session_id).await;
         return Err(core_to_rpc(&err, &state.redactor));
     }
@@ -172,6 +163,28 @@ async fn start_and_register_native_session(
         ERR_INVALID_PARAMS,
         "session was closed during runtime startup",
     ))
+}
+
+/// Records `started` as the active native session. It knows nothing about the
+/// history confirmed by its predecessor, so that checkpoint is discarded.
+async fn persist_started_session(
+    state: &ServerState,
+    session_id: &SessionId,
+    started: &NativeSessionHandle,
+) -> Result<(), CoreError> {
+    state
+        .store
+        .reset_checkpoint(session_id.clone(), started.runtime_id.clone())
+        .await?;
+    state
+        .store
+        .upsert_runtime_session(
+            session_id.clone(),
+            started.clone(),
+            RuntimeSessionStatus::Active,
+            now_epoch_ms(),
+        )
+        .await
 }
 
 async fn cleanup_failed_start(

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Incremental handoff building, CPU-offloaded token counting/compression,
-//! and oversized payload spilling (`payload_blobs`).
+//! and collection of the payloads owned by the session.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -37,6 +37,11 @@ const PROGRESSIVE_DISCOVERY_META_TOOL_COUNT: usize = 3;
 const ESTIMATED_TOKENS_PER_MCP_SCHEMA: usize = 120;
 /// Maximum UTF-8 byte length for spilled payload previews included in handoffs.
 const MAX_PAYLOAD_REF_PREVIEW_BYTES: usize = 120;
+/// Maximum distinct citations whose ownership is checked by a single handoff, so
+/// forged ones can neither displace the owned payloads nor cost unbounded queries.
+const MAX_PAYLOAD_REF_CANDIDATES: usize = 1_024;
+/// Average UTF-8 bytes per token used to estimate history that is not loaded.
+const ESTIMATED_BYTES_PER_TOKEN: u64 = 4;
 /// Maximum distinct payloads loaded and referenced by a single handoff.
 const MAX_PAYLOAD_REFS_PER_HANDOFF: usize = 32;
 /// Maximum payload bytes loaded and tokenized by a single handoff.
@@ -53,6 +58,8 @@ pub(super) struct HandoffBuildRequest<'a> {
     pub(super) exclude_event_id: Option<EventId>,
 }
 
+/// Records `pkg` with the critical content it replaced by a `payload_ref`, so a
+/// handoff whose references cannot be resolved is never delivered.
 pub(super) async fn persist_handoff_event(
     state: &Arc<ServerState>,
     session_id: &SessionId,
@@ -61,19 +68,27 @@ pub(super) async fn persist_handoff_event(
     model_id: &str,
     pkg: &HandoffPackage,
 ) -> Result<(), JsonRpcError> {
-    let redacted_handoff = state.redactor.redact(&pkg.rendered);
+    let now_ms = now_epoch_ms();
+    let degraded_blobs = pkg
+        .degraded_payloads
+        .iter()
+        .map(|payload| PayloadBlob::from_bytes(payload.as_bytes().to_vec(), now_ms))
+        .collect();
     state
         .store
-        .append_event(NewSessionEvent {
-            session_id: session_id.clone(),
-            turn_id: turn_id.clone(),
-            runtime_id: runtime_id.clone(),
-            model_id: Some(model_id.to_owned()),
-            kind: EventKind::Handoff,
-            criticality: Criticality::Critical,
-            content: redacted_handoff,
-            created_at_ms: now_epoch_ms(),
-        })
+        .append_event_with_blobs(
+            NewSessionEvent {
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                runtime_id: runtime_id.clone(),
+                model_id: Some(model_id.to_owned()),
+                kind: EventKind::Handoff,
+                criticality: Criticality::Critical,
+                content: state.redactor.redact(&pkg.rendered),
+                created_at_ms: now_ms,
+            },
+            degraded_blobs,
+        )
         .await
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
     Ok(())
@@ -108,25 +123,20 @@ pub(super) async fn build_handoff_if_needed(
             .map_err(|err| core_to_rpc(&err, &state.redactor))?
     };
 
-    let min_confirmed = checkpoint
-        .as_ref()
-        .map(|c| c.last_confirmed_event_id.0)
-        .unwrap_or(0);
+    let confirmed_through = checkpoint.as_ref().map(|cp| cp.last_confirmed_event_id);
 
-    let mut all_events = state
+    let mut delta = state
         .store
-        .list_events_after(session_id.clone(), None)
+        .list_events_after(session_id.clone(), confirmed_through)
         .await
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
-
     if let Some(excluded) = exclude_event_id {
-        all_events.retain(|ev| ev.event_id != excluded);
+        delta.retain(|ev| ev.event_id != excluded);
     }
 
-    let has_meaningful_delta = all_events.iter().any(|ev| {
-        ev.event_id.0 > min_confirmed
-            && !matches!(ev.kind, EventKind::Handoff | EventKind::PermissionDecision)
-    });
+    let has_meaningful_delta = delta
+        .iter()
+        .any(|ev| !matches!(ev.kind, EventKind::Handoff | EventKind::PermissionDecision));
     if !has_meaningful_delta {
         return Ok(None);
     }
@@ -142,28 +152,32 @@ pub(super) async fn build_handoff_if_needed(
         .await
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
-    let history_bound = EventId(min_confirmed);
-    let retrieved_events = if min_confirmed == 0 {
-        Vec::new()
-    } else {
-        fetch_retrieved_events(
-            state,
-            session_id,
-            prompt_text,
-            history_bound,
-            exclude_event_id,
-        )
-        .await
+    let (retrieved_events, confirmed_history_tokens) = match confirmed_through {
+        Some(history_bound) => {
+            let confirmed_bytes = state
+                .store
+                .history_bytes_up_to(session_id.clone(), history_bound)
+                .await
+                .map_err(|err| core_to_rpc(&err, &state.redactor))?;
+            let retrieved = fetch_retrieved_events(
+                state,
+                session_id,
+                prompt_text,
+                history_bound,
+                exclude_event_id,
+            )
+            .await;
+            (retrieved, estimate_tokens(confirmed_bytes))
+        }
+        None => (Vec::new(), 0),
     };
 
-    let delta_start = all_events.partition_point(|ev| ev.event_id <= history_bound);
-    let delta = &all_events[delta_start..];
     let protected_critical_count = delta
         .iter()
         .filter(|ev| ev.criticality == Criticality::Critical)
         .count();
     let (tool_output_refs, spilled_payload_saved_tokens) =
-        collect_payload_refs_from_events(&state.store, delta).await;
+        collect_payload_refs_from_events(&state.store, session_id, &delta).await;
     let payload_ref_count = tool_output_refs.len();
     let delta_has_workspace_diff = delta.iter().any(|ev| ev.kind == EventKind::WorkspaceDiff);
 
@@ -184,13 +198,14 @@ pub(super) async fn build_handoff_if_needed(
         session_id: session_id.clone(),
         target_runtime: runtime_id.clone(),
         checkpoint,
-        events: all_events,
+        events: delta,
         tasks,
         // Already redacted: a degraded snapshot is persisted exactly as rendered.
         workspace: active_workspace
             .filter(|_| !delta_has_workspace_diff)
             .map(|snapshot| redact_snapshot(snapshot, &state.redactor)),
         tool_output_refs,
+        confirmed_history_tokens,
         spilled_payload_saved_tokens,
         mcp_progressive_saved_tokens: compute_mcp_progressive_savings(state),
     });
@@ -198,7 +213,7 @@ pub(super) async fn build_handoff_if_needed(
     let mut pkg = build_offloaded(&sources, retrieved_events).await?;
     // Without a checkpoint there is no history outside the delta, so what the
     // budget trimmed from its start is only reachable through full-text recovery.
-    if min_confirmed == 0
+    if confirmed_through.is_none()
         && let Some(trimmed_through) = pkg.trimmed_through_event_id
     {
         let recovered = fetch_retrieved_events(
@@ -213,7 +228,6 @@ pub(super) async fn build_handoff_if_needed(
             pkg = build_offloaded(&sources, recovered).await?;
         }
     }
-    persist_degraded_payloads(state, &pkg).await?;
 
     emit_handoff_compaction_outcome(CompactionOutcomeParams {
         state,
@@ -238,10 +252,12 @@ struct HandoffSources {
     session_id: SessionId,
     target_runtime: RuntimeId,
     checkpoint: Option<Checkpoint>,
+    /// Events after `checkpoint`; earlier ones are only estimated.
     events: Vec<SessionEvent>,
     tasks: Vec<TaskItem>,
     workspace: Option<WorkspaceSnapshot>,
     tool_output_refs: Vec<ToolOutputRef>,
+    confirmed_history_tokens: usize,
     spilled_payload_saved_tokens: usize,
     mcp_progressive_saved_tokens: usize,
 }
@@ -258,7 +274,7 @@ impl HandoffSources {
                 latest_workspace: self.workspace.as_ref(),
                 retrieved_events,
                 tool_output_refs: &self.tool_output_refs,
-                baseline_full_history_tokens: None,
+                confirmed_history_tokens: self.confirmed_history_tokens,
                 spilled_payload_saved_tokens: self.spilled_payload_saved_tokens,
                 mcp_progressive_saved_tokens: self.mcp_progressive_saved_tokens,
             },
@@ -290,21 +306,9 @@ fn redact_snapshot(snapshot: &WorkspaceSnapshot, redactor: &SharedRedactor) -> W
     }
 }
 
-/// Stores the critical content `pkg` replaced by a `payload_ref`. A handoff whose
-/// references cannot be resolved must never be delivered.
-async fn persist_degraded_payloads(
-    state: &ServerState,
-    pkg: &HandoffPackage,
-) -> Result<(), JsonRpcError> {
-    for payload in &pkg.degraded_payloads {
-        let blob = PayloadBlob::from_bytes(payload.as_bytes().to_vec(), now_epoch_ms());
-        state
-            .store
-            .put_payload_blob(blob)
-            .await
-            .map_err(|err| core_to_rpc(&err, &state.redactor))?;
-    }
-    Ok(())
+/// Approximates the tokens of confirmed history from its size, without loading it.
+fn estimate_tokens(content_bytes: u64) -> usize {
+    usize::try_from(content_bytes.div_ceil(ESTIMATED_BYTES_PER_TOKEN)).unwrap_or(usize::MAX)
 }
 
 /// Searches up to five events no newer than `through_event_id` matching the prompt.
@@ -437,29 +441,13 @@ async fn emit_handoff_compaction_outcome(params: CompactionOutcomeParams<'_>) {
     }
 }
 
-pub(super) async fn maybe_spill_large_output(
-    store: &AsyncSqliteStore,
-    redacted_text: String,
-    max_bytes: usize,
-) -> Result<String, JsonRpcError> {
-    if redacted_text.len() <= max_bytes {
-        return Ok(redacted_text);
-    }
-    let blob = PayloadBlob::from_bytes(redacted_text.as_bytes().to_vec(), now_epoch_ms());
-    let hash = blob.blob_hash.clone();
-    store
-        .put_payload_blob(blob)
-        .await
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
-    let preview_cap = max_bytes.min(256);
-    let preview = truncate_utf8(&redacted_text, preview_cap);
-    Ok(format!("{preview}...\n[payload_ref:{}]", hash.as_str()))
-}
-
 /// Collects the distinct payloads referenced by `events`, newest first, within
 /// [`MAX_PAYLOAD_REFS_PER_HANDOFF`] and [`MAX_PAYLOAD_REF_BYTES_PER_HANDOFF`].
+///
+/// A citation is untrusted text: only payloads owned by `session_id` are loaded.
 async fn collect_payload_refs_from_events(
     store: &AsyncSqliteStore,
+    session_id: &SessionId,
     events: &[SessionEvent],
 ) -> (Vec<ToolOutputRef>, usize) {
     let mut seen: HashSet<ContentHash> = HashSet::new();
@@ -470,12 +458,22 @@ async fn collect_payload_refs_from_events(
         .filter(|event| event.kind != EventKind::Handoff)
         .flat_map(|event| payload_ref_hashes(&event.content))
         .filter(|hash| seen.insert(hash.clone()))
-        .take(MAX_PAYLOAD_REFS_PER_HANDOFF)
+        .take(MAX_PAYLOAD_REF_CANDIDATES)
         .collect();
 
     let mut remaining_bytes = MAX_PAYLOAD_REF_BYTES_PER_HANDOFF;
-    let mut fetched_blobs: Vec<(ContentHash, Vec<u8>)> = Vec::with_capacity(hashes.len());
+    let mut fetched_blobs: Vec<(ContentHash, Vec<u8>)> = Vec::new();
     for hash in hashes {
+        if fetched_blobs.len() == MAX_PAYLOAD_REFS_PER_HANDOFF {
+            break;
+        }
+        let owned = store
+            .session_references_blob(session_id.clone(), hash.clone())
+            .await
+            .unwrap_or(false);
+        if !owned {
+            continue;
+        }
         if let Ok(Some(blob)) = store.get_payload_blob(hash.clone()).await
             && blob.content_bytes.len() <= remaining_bytes
         {

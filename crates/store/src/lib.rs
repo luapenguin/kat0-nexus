@@ -14,7 +14,7 @@ mod async_store;
 mod migrations;
 mod sqlite;
 
-pub use async_store::AsyncSqliteStore;
+pub use async_store::{AsyncSqliteStore, EventPages};
 pub use sqlite::StoreHealth;
 
 /// Runs a synchronous callback against a fresh in-memory SQLite store
