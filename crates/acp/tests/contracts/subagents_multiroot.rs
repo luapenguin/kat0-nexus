@@ -817,11 +817,53 @@ async fn stage6_two_hop_debug_log_permissions_ring_bound_correlation_and_zero_bl
     Ok(())
 }
 
-/// Stage 6 Item 21B: validates the ACP Agent Registry manifests
-/// (`registry/kat0-nexus/agent.json`, `icon.svg`, `registry/registry.json`)
-/// against the ACP Registry schema and verifies `linux-x86_64` SHA-256
-/// coherence with `SHA256SUMS.txt`.
+fn validate_registry_release(agent: &Value) -> TestResult<&serde_json::Map<String, Value>> {
+    let version = env!("CARGO_PKG_VERSION");
+    if agent["version"] != version {
+        return Err(
+            format!("agent.json version must match Cargo package version {version}").into(),
+        );
+    }
 
+    // Must use native binary distribution only (no npx/uvx) across macOS and Linux.
+    let dist = agent["distribution"]
+        .as_object()
+        .ok_or("missing distribution object")?;
+    assert!(!dist.contains_key("npx"), "must not depend on Node.js npx");
+    assert!(!dist.contains_key("uvx"), "must not depend on Python uvx");
+    let binary = dist["binary"]
+        .as_object()
+        .ok_or("missing distribution.binary")?;
+    assert_eq!(binary.len(), 4);
+    for (target, triple) in [
+        ("darwin-aarch64", "aarch64-apple-darwin"),
+        ("darwin-x86_64", "x86_64-apple-darwin"),
+        ("linux-aarch64", "aarch64-unknown-linux-gnu"),
+        ("linux-x86_64", "x86_64-unknown-linux-gnu"),
+    ] {
+        let entry = binary
+            .get(target)
+            .ok_or_else(|| format!("missing binary target {target}"))?;
+        let expected_path =
+            format!("/releases/download/v{version}/kat0-nexus-v{version}-{triple}.tar.gz");
+        let archive = entry["archive"]
+            .as_str()
+            .and_then(|url| url.strip_prefix("https://"));
+        let release_location = archive.and_then(|url| url.strip_suffix(&expected_path));
+        if !release_location
+            .is_some_and(|location| !location.is_empty() && !location.contains(['?', '#']))
+        {
+            return Err(format!(
+                "archive for {target} must use an HTTPS release URL ending in {expected_path}"
+            )
+            .into());
+        }
+        assert!(entry["cmd"].as_str().is_some_and(|c| !c.is_empty()));
+    }
+    Ok(binary)
+}
+
+/// Validates the ACP registry manifests, icon, release URLs and checksum metadata.
 #[test]
 fn stage6_acp_registry_manifest_validates_schema_icon_and_sha256_coherence() -> TestResult<()> {
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -838,33 +880,7 @@ fn stage6_acp_registry_manifest_validates_schema_icon_and_sha256_coherence() -> 
             .as_str()
             .is_some_and(|u| u.ends_with("/LICENSE"))
     );
-
-    // Must use native binary distribution only (no npx/uvx) across macOS and Linux.
-    let dist = agent["distribution"]
-        .as_object()
-        .ok_or("missing distribution object")?;
-    assert!(!dist.contains_key("npx"), "must not depend on Node.js npx");
-    assert!(!dist.contains_key("uvx"), "must not depend on Python uvx");
-    let binary = dist["binary"]
-        .as_object()
-        .ok_or("missing distribution.binary")?;
-    assert_eq!(binary.len(), 4);
-    for required_target in [
-        "darwin-aarch64",
-        "darwin-x86_64",
-        "linux-aarch64",
-        "linux-x86_64",
-    ] {
-        let entry = binary
-            .get(required_target)
-            .ok_or(format!("missing binary target {required_target}"))?;
-        assert!(
-            entry["archive"]
-                .as_str()
-                .is_some_and(|u| u.starts_with("https://"))
-        );
-        assert!(entry["cmd"].as_str().is_some_and(|c| !c.is_empty()));
-    }
+    let binary = validate_registry_release(&agent)?;
 
     // Icon must be a 16x16 monochrome SVG using currentColor.
     let icon_svg = std::fs::read_to_string(repo_root.join("registry/kat0-nexus/icon.svg"))?;
@@ -906,6 +922,50 @@ fn stage6_acp_registry_manifest_validates_schema_icon_and_sha256_coherence() -> 
         }
     }
 
+    Ok(())
+}
+
+#[test]
+fn acp_registry_release_rejects_version_tag_filename_and_platform_drift() -> TestResult<()> {
+    let mut agent: Value =
+        serde_json::from_str(include_str!("../../../../registry/kat0-nexus/agent.json"))?;
+    validate_registry_release(&agent)?;
+
+    let version = env!("CARGO_PKG_VERSION");
+    agent["version"] = json!(format!("{version}-wrong"));
+    assert!(
+        validate_registry_release(&agent).is_err(),
+        "mismatched manifest version"
+    );
+    agent["version"] = json!(version);
+
+    let archives = &agent["distribution"]["binary"];
+    let linux = archives["linux-x86_64"]["archive"]
+        .as_str()
+        .ok_or("missing Linux archive")?
+        .to_owned();
+    let darwin = archives["darwin-x86_64"]["archive"].clone();
+    for (original, replacement) in [
+        (format!("/v{version}/"), format!("/v{version}-wrong/")),
+        (
+            format!("kat0-nexus-v{version}-"),
+            format!("kat0-nexus-v{version}-wrong-"),
+        ),
+    ] {
+        agent["distribution"]["binary"]["linux-x86_64"]["archive"] =
+            json!(linux.replace(&original, &replacement));
+        assert!(
+            validate_registry_release(&agent).is_err(),
+            "mismatched {original}"
+        );
+    }
+
+    agent["distribution"]["binary"]["linux-x86_64"]["archive"] = darwin;
+    agent["distribution"]["binary"]["darwin-x86_64"]["archive"] = json!(linux);
+    assert!(
+        validate_registry_release(&agent).is_err(),
+        "swapped platform archives"
+    );
     Ok(())
 }
 
