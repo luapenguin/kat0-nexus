@@ -1,0 +1,14 @@
+# Placeholder GitLab release sub-workflow (disabled via publish_gitlab = false in release.toml)
+schema_version = 1
+title = "GitLab Release (Disabled)"
+description = "Unused placeholder required by kat0-pipeline export-release layout"
+workers = 1
+fail_fast = true
+default_timeout_ms = 60000
+
+[jobs.disabled]
+title = "GitLab publishing disabled"
+stage = "Publish"
+steps = [
+  { id = "noop", title = "Disabled in release.toml", command = ["true"] },
+]

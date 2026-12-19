@@ -1,0 +1,52 @@
+# Release verification sub-workflow invoked by release.yml (verify job)
+schema_version = 1
+title = "kat0-nexus Release Verification"
+description = "Verify release version, changelog, formatting, lints, rustdoc, cargo-deny, and workspace tests"
+workers = 2
+fail_fast = true
+default_timeout_ms = 600000
+
+[jobs.release-metadata]
+title = "Release version & changelog"
+stage = "Preflight"
+steps = [
+  { id = "verify-release", title = "Validate tag, extract CHANGELOG notes, record tool versions", command = ["cargo", "run", "--locked", "-p", "xtask", "--", "verify-release"] },
+]
+
+[jobs.fmt]
+title = "Format check"
+stage = "Quality"
+steps = [
+  { id = "rustfmt", title = "cargo fmt --check", command = ["cargo", "fmt", "--all", "--", "--check"] },
+]
+
+[jobs.clippy]
+title = "Clippy lints & dead code"
+stage = "Quality"
+steps = [
+  { id = "clippy", title = "cargo clippy --all-targets --all-features", command = ["cargo", "clippy", "--workspace", "--all-targets", "--all-features", "--locked", "--", "-D", "warnings", "-D", "dead_code", "-D", "unused_imports", "-D", "unused_variables", "-D", "unused_mut"] },
+]
+
+[jobs.doc]
+title = "Rustdoc verification"
+stage = "Quality"
+env = { RUSTDOCFLAGS = "-D warnings" }
+steps = [
+  { id = "rustdoc", title = "cargo doc --all-features --no-deps", command = ["cargo", "doc", "--workspace", "--all-features", "--locked", "--no-deps"] },
+]
+
+[jobs.deny]
+title = "Supply chain & license audit"
+stage = "Security"
+steps = [
+  { id = "cargo-deny", title = "cargo deny check", command = ["cargo", "deny", "--locked", "check"] },
+]
+
+[jobs.test]
+title = "Workspace unit, contract & doc tests"
+stage = "Verify"
+needs = ["release-metadata", "fmt", "clippy", "doc", "deny"]
+steps = [
+  { id = "cargo-test", title = "cargo test --workspace --all-features", command = ["cargo", "test", "--workspace", "--all-targets", "--all-features", "--locked"] },
+  { id = "cargo-doctest", title = "cargo test --doc --workspace", command = ["cargo", "test", "--doc", "--workspace", "--locked"] },
+]

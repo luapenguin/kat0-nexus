@@ -1,0 +1,14 @@
+# Release archive verification and SHA256SUMS.txt generation sub-workflow
+schema_version = 1
+title = "kat0-nexus Release Gate"
+description = "Verify all target archives and sidecar SHA-256 digests and generate SHA256SUMS.txt"
+workers = 1
+fail_fast = true
+default_timeout_ms = 300000
+
+[jobs.gate]
+title = "Verify release archives and generate SHA256SUMS.txt"
+stage = "Gate"
+steps = [
+  { id = "gate-release", title = "xtask gate-release", command = ["cargo", "run", "--locked", "-p", "xtask", "--", "gate-release"] },
+]

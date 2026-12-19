@@ -1,0 +1,14 @@
+# Release target build, smoke test, and packaging sub-workflow
+schema_version = 1
+title = "kat0-nexus Release Target Build"
+description = "Build locked release binary for KAT0_RELEASE_TARGET, run native smoke test if enabled, and package archive"
+workers = 1
+fail_fast = true
+default_timeout_ms = 1200000
+
+[jobs.build]
+title = "Build and package target binary"
+stage = "Build"
+steps = [
+  { id = "build-release", title = "Build, smoke-test, and package kat0-nexus", command = ["cargo", "run", "--locked", "-p", "xtask", "--", "build-release"] },
+]

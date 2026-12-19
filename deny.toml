@@ -41,6 +41,7 @@ exceptions = [
     { crate = "kat0-nexus-mcp", allow = ["AGPL-3.0-only"] },
     { crate = "kat0-nexus-runtimes", allow = ["AGPL-3.0-only"] },
     { crate = "kat0-nexus-store", allow = ["AGPL-3.0-only"] },
+    { crate = "xtask", allow = ["AGPL-3.0-only"] },
 ]
 
 [bans]

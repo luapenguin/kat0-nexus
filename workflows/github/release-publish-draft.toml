@@ -1,0 +1,14 @@
+# Stage verified draft GitHub Release using precompiled xtask binary
+schema_version = 1
+title = "Stage Draft GitHub Release"
+description = "Create or update draft GitHub Release with verified assets and release notes"
+workers = 1
+fail_fast = true
+default_timeout_ms = 300000
+
+[jobs.publish-draft]
+title = "Stage draft GitHub Release"
+stage = "Publish"
+steps = [
+  { id = "publish-draft", title = "xtask publish-draft", command = ["target/debug/xtask", "publish-draft"] },
+]

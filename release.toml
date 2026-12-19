@@ -1,0 +1,59 @@
+# Declarative release workflow for kat0-nexus (source of truth for .github/workflows/release.yml)
+# Validate: kat0-pipeline check --strict-portable release.toml
+# Export:   kat0-pipeline export-release --github --force
+# Verify:   kat0-pipeline export-release --github --check
+schema_version = 1
+title = "Release kat0-nexus"
+description = "Declarative multi-platform release orchestration for kat0-nexus"
+workers = 2
+fail_fast = true
+default_timeout_ms = 900000
+
+[ci.release]
+provider_environment = "release"
+kat0_from = "release"
+kat0_verify = "sha256"
+publish_github = true
+publish_gitlab = false
+publish_crates = false
+publish_on_tag_prefix = "v"
+
+[ci.release.supply_chain]
+sbom = false
+attest_provenance = true
+cosign = false
+
+[ci.release.kat0_digests]
+"x86_64-unknown-linux-gnu" = "31a688ee4ef94252c35c60d340c0621f0cdb06873c73dc40a469b0d45e1423a8"
+
+[[ci.release.targets]]
+triple = "x86_64-unknown-linux-gnu"
+os = "linux"
+archive = "tar.gz"
+native_smoke = true
+
+[[ci.release.targets]]
+triple = "aarch64-unknown-linux-gnu"
+os = "linux"
+archive = "tar.gz"
+native_smoke = false
+cross_apt = ["gcc-aarch64-linux-gnu", "g++-aarch64-linux-gnu"]
+
+[[ci.release.targets]]
+triple = "aarch64-apple-darwin"
+os = "macos"
+archive = "tar.gz"
+native_smoke = true
+
+[[ci.release.targets]]
+triple = "x86_64-apple-darwin"
+os = "macos"
+archive = "tar.gz"
+native_smoke = false
+
+[jobs.verify-release]
+title = "Validate release metadata and changelog"
+stage = "Release"
+steps = [
+  { id = "verify-release", title = "xtask verify-release", command = ["cargo", "run", "--locked", "-p", "xtask", "--", "verify-release"] },
+]

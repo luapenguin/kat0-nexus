@@ -243,6 +243,8 @@ impl WorkspaceSandbox {
     }
 
     fn open_read_target(&self, rel: &Path) -> std::io::Result<std::fs::File> {
+        self.reject_special_node(rel)
+            .map_err(std::io::Error::other)?;
         let resolved = self.dir.canonicalize(rel)?;
         let absolute = Path::new(self.root.as_str()).join(&resolved);
         if targets_personal_credentials(&absolute.to_string_lossy()) {
@@ -621,10 +623,16 @@ mod tests {
 
         // L2: FIFO inside workspace must be rejected immediately without blocking.
         let fifo_path = dir.path().join("hang.fifo");
-        let mkfifo_ok = std::process::Command::new("mkfifo")
-            .arg(&fifo_path)
-            .status()
-            .is_ok_and(|s| s.success());
+        let mkfifo_ok = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|s| s.success());
         if mkfifo_ok {
             assert!(
                 sandbox.read_text_file("hang.fifo", 1024).is_err(),

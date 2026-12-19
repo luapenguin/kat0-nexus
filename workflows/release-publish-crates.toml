@@ -1,0 +1,14 @@
+# Crates.io publish sub-workflow (disabled via publish_crates = false in release.toml)
+schema_version = 1
+title = "Publish to crates.io"
+description = "Publish workspace crates in dependency order when publish_crates = true"
+workers = 1
+fail_fast = true
+default_timeout_ms = 600000
+
+[jobs.publish-crates]
+title = "Publish workspace to crates.io"
+stage = "Publish"
+steps = [
+  { id = "publish-workspace", title = "cargo publish --workspace --locked", command = ["cargo", "publish", "--workspace", "--locked"] },
+]

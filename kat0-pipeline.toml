@@ -29,7 +29,7 @@ cancel_in_progress = true
 [jobs.fmt]
 title = "Format check"
 stage = "Quality"
-paths = ["Cargo.toml", "Cargo.lock", "crates/**/*.rs"]
+paths = ["Cargo.toml", "Cargo.lock", "crates/**/*.rs", "xtask/**/*.rs"]
 steps = [
   { id = "rustfmt", title = "cargo fmt --check", command = ["cargo", "fmt", "--all", "--", "--check"] },
 ]
@@ -37,7 +37,7 @@ steps = [
 [jobs.clippy]
 title = "Clippy lints & dead code"
 stage = "Quality"
-paths = ["Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml", "crates/**/*.rs"]
+paths = ["Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml", "crates/**/*.rs", "xtask/Cargo.toml", "xtask/**/*.rs"]
 steps = [
   { id = "clippy", title = "cargo clippy --all-targets --all-features", command = ["cargo", "clippy", "--workspace", "--all-targets", "--all-features", "--locked", "--", "-D", "warnings", "-D", "dead_code", "-D", "unused_imports", "-D", "unused_variables", "-D", "unused_mut"] },
 ]
@@ -45,7 +45,7 @@ steps = [
 [jobs.doc]
 title = "Rustdoc verification"
 stage = "Quality"
-paths = ["Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml", "crates/**/*.rs"]
+paths = ["Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml", "crates/**/*.rs", "xtask/Cargo.toml", "xtask/**/*.rs"]
 env = { RUSTDOCFLAGS = "-D warnings" }
 steps = [
   { id = "rustdoc", title = "cargo doc --all-features --no-deps", command = ["cargo", "doc", "--workspace", "--all-features", "--locked", "--no-deps"] },
@@ -64,7 +64,7 @@ steps = [
 title = "Workspace unit, contract & doc tests"
 stage = "Verify"
 needs = ["fmt", "clippy", "doc", "deny"]
-paths = ["Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml", "crates/**/*.rs", "registry/**"]
+paths = ["Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml", "crates/**/*.rs", "xtask/Cargo.toml", "xtask/**/*.rs", "registry/**"]
 steps = [
   { id = "cargo-test", title = "cargo test --workspace --all-features", command = ["cargo", "test", "--workspace", "--all-targets", "--all-features", "--locked"] },
   { id = "cargo-doctest", title = "cargo test --doc --workspace", command = ["cargo", "test", "--doc", "--workspace", "--locked"] },

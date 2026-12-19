@@ -1,0 +1,14 @@
+# Promote verified draft GitHub Release to public using precompiled xtask binary
+schema_version = 1
+title = "Promote GitHub Release"
+description = "Publish the staged draft GitHub Release"
+workers = 1
+fail_fast = true
+default_timeout_ms = 300000
+
+[jobs.promote]
+title = "Promote draft GitHub Release"
+stage = "Promote"
+steps = [
+  { id = "promote-release", title = "xtask promote-release", command = ["target/debug/xtask", "promote-release"] },
+]
