@@ -413,7 +413,7 @@ impl ContentHash {
 }
 
 /// Structural classification of an observable event in the Event Store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
     /// Direct user prompt or constraint.
@@ -904,7 +904,7 @@ pub struct TokenMetricRecord {
     pub peak_rss_kb: Option<u64>,
     /// `true` when local compression failed/skipped and safe uncompressed fallback ran.
     pub used_fallback: bool,
-    /// Compression backend label (`noop`, `llmlingua-2-local`, `llmlingua-reference`).
+    /// Compression backend label (`noop`, `lexical`, or a legacy stored label).
     pub compressor_backend: String,
     /// Timestamp in Unix epoch milliseconds.
     pub recorded_at_ms: i64,
@@ -939,6 +939,17 @@ pub struct HandoffPackage {
     pub used_fallback: bool,
     /// `true` when rebuilt conservatively without relying on a prior checkpoint.
     pub reconstructed: bool,
+    /// Newest narrative event trimmed from the delta to respect the token budget.
+    ///
+    /// Every compressible event up to it may be missing from `rendered`, so it is
+    /// the inclusive upper bound for a full-text recovery pass.
+    pub trimmed_through_event_id: Option<EventId>,
+    /// Critical diffs and failure summaries replaced by a `payload_ref` in
+    /// `rendered`. The caller must persist them before delivering the handoff.
+    pub degraded_payloads: Vec<String>,
+    /// `true` when user directives and tasks alone exceed the token budget (they
+    /// are never truncated).
+    pub critical_overflow: bool,
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ pub mod capabilities;
 pub mod config;
 pub mod elicitation;
 pub mod error;
+pub mod framing;
 pub mod jsonrpc;
 pub mod mcp;
 pub mod permissions;

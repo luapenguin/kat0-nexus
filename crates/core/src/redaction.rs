@@ -11,6 +11,9 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::error::CoreError;
 
+/// Text replacing every registered secret.
+const REDACTED_MARKER: &str = "[REDACTED]";
+
 /// Redactor that masks registered secrets before persistence, logging, or handoff.
 ///
 /// # Examples
@@ -97,7 +100,29 @@ impl SecretRedactor {
             return input.to_owned();
         }
 
+        let spans = self.masked_spans(input, 0);
+        if spans.is_empty() {
+            return input.to_owned();
+        }
+
+        let mut output = String::with_capacity(input.len());
+        let mut cursor = 0_usize;
+        for (start, end) in spans {
+            output.push_str(&input[cursor..start]);
+            output.push_str(REDACTED_MARKER);
+            cursor = end;
+        }
+        output.push_str(&input[cursor..]);
+        output
+    }
+
+    /// Returns the merged byte intervals of `input` covered by registered
+    /// secrets, seeded with an already masked prefix of `masked_prefix` bytes.
+    fn masked_spans(&self, input: &str, masked_prefix: usize) -> Vec<(usize, usize)> {
         let mut spans: Vec<(usize, usize)> = Vec::new();
+        if masked_prefix > 0 {
+            spans.push((0, masked_prefix));
+        }
         for secret in self.secrets.iter().chain(&self.ephemeral) {
             let needle = secret.expose_secret();
             if needle.is_empty() || needle.len() > input.len() {
@@ -107,10 +132,6 @@ impl SecretRedactor {
                 spans.push((start, start + matched.len()));
             }
         }
-        if spans.is_empty() {
-            return input.to_owned();
-        }
-
         spans.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
 
         let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
@@ -118,23 +139,32 @@ impl SecretRedactor {
             if let Some(last) = merged.last_mut()
                 && start < last.1
             {
-                if end > last.1 {
-                    last.1 = end;
-                }
+                last.1 = last.1.max(end);
             } else {
                 merged.push((start, end));
             }
         }
+        merged
+    }
 
-        let mut output = String::with_capacity(input.len());
-        let mut cursor = 0_usize;
-        for (start, end) in merged {
-            output.push_str(&input[cursor..start]);
-            output.push_str("[REDACTED]");
-            cursor = end;
+    /// Returns the offset of the longest suffix of `input` that could still grow
+    /// into a registered secret (`input.len()` when no suffix can).
+    fn incomplete_match_start(&self, input: &str) -> usize {
+        let mut window_start = input.len().saturating_sub(self.max_secret_len());
+        while !input.is_char_boundary(window_start) {
+            window_start += 1;
         }
-        output.push_str(&input[cursor..]);
-        output
+        input[window_start..]
+            .char_indices()
+            .map(|(offset, _)| window_start + offset)
+            .find(|start| {
+                let suffix = &input[*start..];
+                self.secrets.iter().chain(&self.ephemeral).any(|secret| {
+                    let secret = secret.expose_secret();
+                    secret.len() > suffix.len() && secret.starts_with(suffix)
+                })
+            })
+            .unwrap_or(input.len())
     }
 
     /// Returns the byte length of the longest registered secret (`0` if empty).
@@ -288,70 +318,81 @@ impl SharedRedactor {
     }
 }
 
-/// Stateful streaming redactor with a bounded overlap window (`max_secret_len - 1`
-/// bytes) preventing registered secrets split across chunk boundaries from
-/// leaking unredacted.
+/// Stateful streaming redactor preventing registered secrets split across chunk
+/// boundaries from leaking unredacted.
+///
+/// Only the trailing bytes that could still grow into a registered secret are
+/// retained (always fewer than `max_secret_len`), so ordinary text is emitted
+/// without delay and keeps its order relative to other turn events.
 pub struct StreamingRedactor {
     redactor: SecretRedactor,
+    /// Raw retained suffix; never emitted before it is proven safe.
     pending: String,
-    overlap_bytes: usize,
+    /// Leading bytes of `pending` already represented by an emitted marker.
+    masked_prefix: usize,
 }
 
 impl StreamingRedactor {
     /// Creates a new [`StreamingRedactor`] backed by `redactor`.
     #[must_use]
     pub fn new(redactor: SecretRedactor) -> Self {
-        let overlap_bytes = redactor.max_secret_len().saturating_sub(1);
         Self {
             redactor,
             pending: String::new(),
-            overlap_bytes,
+            masked_prefix: 0,
         }
     }
 
     /// Feeds the next UTF-8 text chunk and returns the guaranteed-safe redacted
-    /// prefix ready for immediate emission, retaining at most `max_secret_len - 1`
-    /// trailing bytes (aligned to a UTF-8 char boundary) for overlap matching.
+    /// prefix ready for immediate emission.
     #[must_use]
     pub fn push_chunk(&mut self, chunk: &str) -> String {
         if chunk.is_empty() {
             return String::new();
         }
-        if self.overlap_bytes == 0 {
-            return self.redactor.redact(chunk);
-        }
-
         self.pending.push_str(chunk);
-        let redacted = self.redactor.redact(&self.pending);
-        if redacted.len() <= self.overlap_bytes {
-            self.pending = redacted;
-            return String::new();
-        }
-
-        let mut cut = redacted.len() - self.overlap_bytes;
-        while cut > 0 && !redacted.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        let emit = redacted[..cut].to_owned();
-        self.pending = redacted[cut..].to_owned();
-        emit
+        let cut = self.redactor.incomplete_match_start(&self.pending);
+        self.drain_until(cut)
     }
 
-    /// Flushes and redacts any remaining buffered overlap bytes at end-of-stream.
+    /// Flushes and redacts any remaining buffered bytes at end-of-stream,
+    /// leaving the redactor ready for a new stream.
     #[must_use]
-    pub fn finish(mut self) -> String {
-        if self.pending.is_empty() {
+    pub fn finish(&mut self) -> String {
+        self.drain_until(self.pending.len())
+    }
+
+    fn drain_until(&mut self, cut: usize) -> String {
+        if cut == 0 {
             return String::new();
         }
-        let remaining = std::mem::take(&mut self.pending);
-        self.redactor.redact(&remaining)
+        let mut output = String::with_capacity(cut);
+        let mut cursor = 0_usize;
+        for (start, end) in self
+            .redactor
+            .masked_spans(&self.pending, self.masked_prefix)
+        {
+            if start >= cut {
+                break;
+            }
+            output.push_str(&self.pending[cursor..start]);
+            if start > 0 || self.masked_prefix == 0 {
+                output.push_str(REDACTED_MARKER);
+            }
+            cursor = end;
+        }
+        if cursor < cut {
+            output.push_str(&self.pending[cursor..cut]);
+        }
+        self.masked_prefix = cursor.saturating_sub(cut);
+        self.pending.drain(..cut);
+        output
     }
 }
 
 impl fmt::Debug for StreamingRedactor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StreamingRedactor")
-            .field("overlap_bytes", &self.overlap_bytes)
             .field("pending_len", &self.pending.len())
             .finish()
     }
@@ -616,9 +657,40 @@ mod tests {
             "prefix áéíóú 🚀 [REDACTED] middle [REDACTED] 漢字 suffix"
         );
 
+        // Text that cannot grow into a secret is never delayed.
+        assert_eq!(char_stream.push_chunk("plain text"), "plain text");
+
         // Debug representation must stay opaque.
         let dbg_str = format!("{:?}", StreamingRedactor::new(base));
         assert!(!dbg_str.contains(secret));
+    }
+
+    #[test]
+    fn stage3_streaming_redactor_matches_batch_for_overlapping_and_prefix_secrets() {
+        let mut base = SecretRedactor::new();
+        for secret in ["abcd", "cdef", "tok", "token-long", "añb"] {
+            base.register(SecretString::from(secret.to_owned()));
+        }
+        for payload in [
+            "x abcdef y",
+            "x abcdcdefx",
+            "abcdx tok token-lon token-long",
+            "cdabcd añ añb",
+            "ab",
+        ] {
+            let expected = base.redact(payload);
+            let cuts: Vec<usize> = payload.char_indices().map(|(index, _)| index).collect();
+            for first in &cuts {
+                for second in cuts.iter().filter(|second| *second >= first) {
+                    let mut stream = StreamingRedactor::new(base.clone());
+                    let mut out = stream.push_chunk(&payload[..*first]);
+                    out.push_str(&stream.push_chunk(&payload[*first..*second]));
+                    out.push_str(&stream.push_chunk(&payload[*second..]));
+                    out.push_str(&stream.finish());
+                    assert_eq!(out, expected, "payload={payload:?} cuts={first},{second}");
+                }
+            }
+        }
     }
 
     #[test]

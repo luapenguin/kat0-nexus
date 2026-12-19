@@ -9,7 +9,7 @@
 Para cerrar el MVP `v0.1.0`, el archivo de configuración `~/.config/kat0-nexus/kat0-nexus.toml` debe consolidar un contrato estable, estricto y validado en los bordes (`#[serde(deny_unknown_fields)]`, `schema_version = 1`), calibrado con las mediciones reales de las Etapas 1 a 5:
 
 - Presupuesto por defecto `context.max_handoff_tokens` calibrado con el benchmark de la Etapa 5 (`ADR-0005`).
-- Modo de compresión local por defecto (`backend = "local"`, `execution = "local"`, `fallback = "uncompressed"`, `preserve_critical_content = true`).
+- Modo de compresión local por defecto (`backend = "noop"` desde `v0.1.1`, `execution = "local"`, `fallback = "uncompressed"`, `preserve_critical_content = true`).
 - Perfiles de permisos explícitos (`workspace-write` | `read-only`) sin permitir perfiles sin contención (`danger-full-access`).
 - Gestión local de MCPs completamente opcional (`servers = {}` por defecto; `local-broker` o `local-individual`, siempre estrictamente local STDIO o loopback HTTP) y resolución de credenciales GUI compatible con entornos de escritorio (`keyring_service`/`keyring_account`, `token_file` con permisos `0600`, `token_command` sin shell y `token_env`).
 
@@ -22,7 +22,7 @@ Se congela el esquema `schema_version = 1` de `kat0-nexus.toml` para `v0.1.0` co
    - En el benchmark reproducible (`kat0-nexus context bench --iterations 10`), tres escenarios multilingües acumularon `915` tokens tras optimización (~305 tokens por handoff). Un límite por defecto de `4000` tokens ofrece más de `10x` de holgura para sesiones intensas en código y diffs, evitando a la vez inflar el contexto de entrada de los runtimes.
 2. **Compresión estrictamente local y segura:**
    - `context.compression.execution` solo acepta `"local"` (se rechazan APIs remotas de compresión).
-   - `context.compression.backend` por defecto es `"local"` (`Llmlingua2Compressor<LexicalTokenClassifier>`); también acepta `"llmlingua-2-local"`, `"reference"` (tras `--features llmlingua-reference`) y `"noop"`.
+   - `context.compression.backend` por defecto es `"noop"` (en `v0.1.0` era `"local"`); también acepta `"lexical"` (`Llmlingua2Compressor<LexicalTokenClassifier>`), con `"local"` y `"llmlingua-2-local"` como alias de compatibilidad. `"reference"` se rechaza en `NexusConfig::validate()`: es un backend de evaluación offline, no del servidor.
    - `context.compression.fallback` debe permanecer `"uncompressed"`.
    - `context.compression.preserve_critical_content` debe permanecer `true` siempre que `enabled = true`.
 3. **Perfiles de permisos acotados:**
@@ -54,7 +54,7 @@ deduplicate = true
 enabled = true
 engine = "llmlingua-2"
 execution = "local"
-backend = "local"
+backend = "noop"
 preserve_critical_content = true
 fallback = "uncompressed"
 

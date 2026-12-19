@@ -3,18 +3,21 @@
 //! Incremental handoff building, CPU-offloaded token counting/compression,
 //! and oversized payload spilling (`payload_blobs`).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use kat0_nexus_context::{HandoffBuilder, HandoffInput, NoopCompressor, count_tokens};
-use kat0_nexus_core::config::{NexusConfig, ToolDiscoveryMode};
+use kat0_nexus_core::config::{CompressionBackend, ToolDiscoveryMode};
 use kat0_nexus_core::jsonrpc::{ERR_INTERNAL, JsonRpcError};
+use kat0_nexus_core::redaction::SharedRedactor;
 use kat0_nexus_core::session::{
-    ContentHash, Criticality, EventId, EventKind, HandoffPackage, PayloadBlob, RuntimeId,
-    SessionEvent, SessionId, TokenBudget, ToolOutputRef, TurnId, WorkspaceSnapshot,
+    Checkpoint, ContentHash, Criticality, EventId, EventKind, HandoffPackage, PayloadBlob,
+    RuntimeId, SessionEvent, SessionId, TaskItem, TokenBudget, ToolOutputRef, TurnId,
+    WorkspaceSnapshot,
 };
 use kat0_nexus_core::time::now_epoch_ms;
-use kat0_nexus_core::traits::NewSessionEvent;
+use kat0_nexus_core::traits::{NewSessionEvent, PromptCompressor};
 use kat0_nexus_store::AsyncSqliteStore;
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -34,6 +37,10 @@ const PROGRESSIVE_DISCOVERY_META_TOOL_COUNT: usize = 3;
 const ESTIMATED_TOKENS_PER_MCP_SCHEMA: usize = 120;
 /// Maximum UTF-8 byte length for spilled payload previews included in handoffs.
 const MAX_PAYLOAD_REF_PREVIEW_BYTES: usize = 120;
+/// Maximum distinct payloads loaded and referenced by a single handoff.
+const MAX_PAYLOAD_REFS_PER_HANDOFF: usize = 32;
+/// Maximum payload bytes loaded and tokenized by a single handoff.
+const MAX_PAYLOAD_REF_BYTES_PER_HANDOFF: usize = 8 * 1024 * 1024;
 
 pub(super) struct HandoffBuildRequest<'a> {
     pub(super) session_id: &'a SessionId,
@@ -44,15 +51,6 @@ pub(super) struct HandoffBuildRequest<'a> {
     pub(super) ignore_checkpoint: bool,
     pub(super) compression_enabled: bool,
     pub(super) exclude_event_id: Option<EventId>,
-}
-
-pub(super) fn selected_compressor_label(config: &NexusConfig) -> &'static str {
-    let comp = &config.context.compression;
-    if !comp.enabled || comp.backend.eq_ignore_ascii_case("noop") {
-        "noop"
-    } else {
-        "llmlingua-2-local"
-    }
 }
 
 pub(super) async fn persist_handoff_event(
@@ -144,81 +142,78 @@ pub(super) async fn build_handoff_if_needed(
         .await
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
-    let retrieved_events = fetch_retrieved_events(
-        state,
-        session_id,
-        prompt_text,
-        min_confirmed,
-        exclude_event_id,
-    )
-    .await;
+    let history_bound = EventId(min_confirmed);
+    let retrieved_events = if min_confirmed == 0 {
+        Vec::new()
+    } else {
+        fetch_retrieved_events(
+            state,
+            session_id,
+            prompt_text,
+            history_bound,
+            exclude_event_id,
+        )
+        .await
+    };
 
-    let delta_slice: Vec<SessionEvent> = all_events
-        .iter()
-        .filter(|ev| ev.event_id.0 > min_confirmed)
-        .cloned()
-        .collect();
-    let protected_critical_count = delta_slice
+    let delta_start = all_events.partition_point(|ev| ev.event_id <= history_bound);
+    let delta = &all_events[delta_start..];
+    let protected_critical_count = delta
         .iter()
         .filter(|ev| ev.criticality == Criticality::Critical)
         .count();
     let (tool_output_refs, spilled_payload_saved_tokens) =
-        collect_payload_refs_from_events(&state.store, &delta_slice).await;
+        collect_payload_refs_from_events(&state.store, delta).await;
     let payload_ref_count = tool_output_refs.len();
-    let delta_has_workspace_diff = delta_slice
-        .iter()
-        .any(|ev| ev.kind == EventKind::WorkspaceDiff);
-
-    let mcp_progressive_saved_tokens = compute_mcp_progressive_savings(state);
+    let delta_has_workspace_diff = delta.iter().any(|ev| ev.kind == EventKind::WorkspaceDiff);
 
     let budget = TokenBudget::new(state.config.context.max_handoff_tokens)
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
-    let deduplicate = state.config.context.deduplicate;
-    let use_local_llmlingua = compression_enabled
-        && !state
-            .config
-            .context
-            .compression
-            .backend
-            .eq_ignore_ascii_case("noop");
-    let backend_label = if use_local_llmlingua {
-        "llmlingua-2-local".to_owned()
-    } else {
-        "noop".to_owned()
-    };
-    let injected_compressor = Arc::clone(&state.compressor);
-    let session_id_owned = session_id.clone();
-    let runtime_id_owned = runtime_id.clone();
-    let workspace_owned = if delta_has_workspace_diff {
-        None
-    } else {
-        active_workspace.cloned()
-    };
-
-    // Offload CPU-bound BPE token counting & local compression to Tokio's blocking pool.
-    let pkg = tokio::task::spawn_blocking(move || {
-        let builder = HandoffBuilder::new(budget, deduplicate);
-        let input = HandoffInput {
-            session_id: session_id_owned,
-            target_runtime: runtime_id_owned,
-            checkpoint: checkpoint.as_ref(),
-            events: &all_events,
-            tasks: &tasks,
-            latest_workspace: workspace_owned.as_ref(),
-            retrieved_events: &retrieved_events,
-            tool_output_refs: &tool_output_refs,
-            baseline_full_history_tokens: None,
-            spilled_payload_saved_tokens,
-            mcp_progressive_saved_tokens,
-        };
-        if use_local_llmlingua {
-            builder.build(input, injected_compressor.as_ref())
+    let backend = state
+        .config
+        .context
+        .compression
+        .backend_for(compression_enabled);
+    let sources = Arc::new(HandoffSources {
+        builder: HandoffBuilder::new(budget, state.config.context.deduplicate),
+        compressor: if backend == CompressionBackend::Noop {
+            Arc::new(NoopCompressor)
         } else {
-            builder.build(input, &NoopCompressor)
+            Arc::clone(&state.compressor)
+        },
+        session_id: session_id.clone(),
+        target_runtime: runtime_id.clone(),
+        checkpoint,
+        events: all_events,
+        tasks,
+        // Already redacted: a degraded snapshot is persisted exactly as rendered.
+        workspace: active_workspace
+            .filter(|_| !delta_has_workspace_diff)
+            .map(|snapshot| redact_snapshot(snapshot, &state.redactor)),
+        tool_output_refs,
+        spilled_payload_saved_tokens,
+        mcp_progressive_saved_tokens: compute_mcp_progressive_savings(state),
+    });
+
+    let mut pkg = build_offloaded(&sources, retrieved_events).await?;
+    // Without a checkpoint there is no history outside the delta, so what the
+    // budget trimmed from its start is only reachable through full-text recovery.
+    if min_confirmed == 0
+        && let Some(trimmed_through) = pkg.trimmed_through_event_id
+    {
+        let recovered = fetch_retrieved_events(
+            state,
+            session_id,
+            prompt_text,
+            trimmed_through,
+            exclude_event_id,
+        )
+        .await;
+        if !recovered.is_empty() {
+            pkg = build_offloaded(&sources, recovered).await?;
         }
-    })
-    .await
-    .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("handoff worker join error: {err}")))?;
+    }
+    persist_degraded_payloads(state, &pkg).await?;
 
     emit_handoff_compaction_outcome(CompactionOutcomeParams {
         state,
@@ -233,17 +228,94 @@ pub(super) async fn build_handoff_if_needed(
     })
     .await;
 
-    Ok(Some((pkg, backend_label)))
+    Ok(Some((pkg, backend.as_str().to_owned())))
 }
 
+/// Owned inputs shared by the successive builds of a single handoff.
+struct HandoffSources {
+    builder: HandoffBuilder,
+    compressor: Arc<dyn PromptCompressor>,
+    session_id: SessionId,
+    target_runtime: RuntimeId,
+    checkpoint: Option<Checkpoint>,
+    events: Vec<SessionEvent>,
+    tasks: Vec<TaskItem>,
+    workspace: Option<WorkspaceSnapshot>,
+    tool_output_refs: Vec<ToolOutputRef>,
+    spilled_payload_saved_tokens: usize,
+    mcp_progressive_saved_tokens: usize,
+}
+
+impl HandoffSources {
+    fn build(&self, retrieved_events: &[SessionEvent]) -> HandoffPackage {
+        self.builder.build(
+            HandoffInput {
+                session_id: self.session_id.clone(),
+                target_runtime: self.target_runtime.clone(),
+                checkpoint: self.checkpoint.as_ref(),
+                events: &self.events,
+                tasks: &self.tasks,
+                latest_workspace: self.workspace.as_ref(),
+                retrieved_events,
+                tool_output_refs: &self.tool_output_refs,
+                baseline_full_history_tokens: None,
+                spilled_payload_saved_tokens: self.spilled_payload_saved_tokens,
+                mcp_progressive_saved_tokens: self.mcp_progressive_saved_tokens,
+            },
+            self.compressor.as_ref(),
+        )
+    }
+}
+
+/// Offloads CPU-bound BPE token counting and compression to the blocking pool.
+async fn build_offloaded(
+    sources: &Arc<HandoffSources>,
+    retrieved_events: Vec<SessionEvent>,
+) -> Result<HandoffPackage, JsonRpcError> {
+    let sources = Arc::clone(sources);
+    tokio::task::spawn_blocking(move || sources.build(&retrieved_events))
+        .await
+        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("handoff worker join error: {err}")))
+}
+
+fn redact_snapshot(snapshot: &WorkspaceSnapshot, redactor: &SharedRedactor) -> WorkspaceSnapshot {
+    WorkspaceSnapshot {
+        git_head: snapshot
+            .git_head
+            .as_deref()
+            .map(|head| redactor.redact(head)),
+        git_status_summary: redactor.redact(&snapshot.git_status_summary),
+        diff_stat: redactor.redact(&snapshot.diff_stat),
+        ..snapshot.clone()
+    }
+}
+
+/// Stores the critical content `pkg` replaced by a `payload_ref`. A handoff whose
+/// references cannot be resolved must never be delivered.
+async fn persist_degraded_payloads(
+    state: &ServerState,
+    pkg: &HandoffPackage,
+) -> Result<(), JsonRpcError> {
+    for payload in &pkg.degraded_payloads {
+        let blob = PayloadBlob::from_bytes(payload.as_bytes().to_vec(), now_epoch_ms());
+        state
+            .store
+            .put_payload_blob(blob)
+            .await
+            .map_err(|err| core_to_rpc(&err, &state.redactor))?;
+    }
+    Ok(())
+}
+
+/// Searches up to five events no newer than `through_event_id` matching the prompt.
 async fn fetch_retrieved_events(
     state: &ServerState,
     session_id: &SessionId,
     prompt_text: &str,
-    min_confirmed: u64,
+    through_event_id: EventId,
     exclude_event_id: Option<EventId>,
 ) -> Vec<SessionEvent> {
-    if !state.config.context.retrieval.enabled || min_confirmed == 0 {
+    if !state.config.context.retrieval.enabled {
         return Vec::new();
     }
     state
@@ -252,13 +324,13 @@ async fn fetch_retrieved_events(
             session_id.clone(),
             prompt_text.to_owned(),
             5,
-            Some(EventId(min_confirmed)),
+            Some(through_event_id),
         )
         .await
         .unwrap_or_default()
         .into_iter()
         .filter(|ev| {
-            ev.event_id.0 <= min_confirmed
+            ev.event_id <= through_event_id
                 && Some(ev.event_id) != exclude_event_id
                 && !matches!(ev.kind, EventKind::Handoff | EventKind::PermissionDecision)
         })
@@ -311,7 +383,7 @@ async fn emit_handoff_compaction_outcome(params: CompactionOutcomeParams<'_>) {
             out_tx,
             session_id,
             compaction_id,
-            "Local LLMLingua-2 compression degraded safely (fallback = uncompressed)",
+            "Lexical compression degraded safely (fallback = uncompressed)",
             &redactor,
         )
         .await;
@@ -321,7 +393,7 @@ async fn emit_handoff_compaction_outcome(params: CompactionOutcomeParams<'_>) {
             session_id,
             "warning",
             "Context compression fallback",
-            "Local LLMLingua-2 compression fell back to uncompressed handoff within token budget.",
+            "Lexical compression fell back to uncompressed handoff within token budget.",
             &redactor,
         )
         .await;
@@ -341,6 +413,27 @@ async fn emit_handoff_compaction_outcome(params: CompactionOutcomeParams<'_>) {
         );
         emit_compaction_completed(caps, out_tx, session_id, compaction_id, &summary, &redactor)
             .await;
+    }
+
+    let overflow_detail = if pkg.critical_overflow {
+        " User directives and tasks alone exceed the handoff budget and were kept verbatim."
+    } else {
+        ""
+    };
+    if pkg.critical_overflow || !pkg.degraded_payloads.is_empty() {
+        emit_notice_if_supported(
+            caps,
+            out_tx,
+            session_id,
+            "warning",
+            "Handoff budget exceeded by critical content",
+            &format!(
+                "{} critical payload(s) moved to a recoverable payload_ref (resolve_payload_ref).{overflow_detail}",
+                pkg.degraded_payloads.len()
+            ),
+            &redactor,
+        )
+        .await;
     }
 }
 
@@ -363,26 +456,31 @@ pub(super) async fn maybe_spill_large_output(
     Ok(format!("{preview}...\n[payload_ref:{}]", hash.as_str()))
 }
 
+/// Collects the distinct payloads referenced by `events`, newest first, within
+/// [`MAX_PAYLOAD_REFS_PER_HANDOFF`] and [`MAX_PAYLOAD_REF_BYTES_PER_HANDOFF`].
 async fn collect_payload_refs_from_events(
     store: &AsyncSqliteStore,
     events: &[SessionEvent],
 ) -> (Vec<ToolOutputRef>, usize) {
-    const PREFIX: &str = "[payload_ref:";
-    let mut fetched_blobs: Vec<(ContentHash, Vec<u8>)> = Vec::new();
-    for event in events {
-        let mut rest = event.content.as_str();
-        while let Some(pos) = rest.find(PREFIX) {
-            let after = &rest[pos + PREFIX.len()..];
-            let Some(end) = after.find(']') else {
-                break;
-            };
-            let hex = &after[..end];
-            if let Ok(hash) = ContentHash::from_hex(hex.to_owned())
-                && let Ok(Some(blob)) = store.get_payload_blob(hash.clone()).await
-            {
-                fetched_blobs.push((hash, blob.content_bytes));
-            }
-            rest = &after[end + 1..];
+    let mut seen: HashSet<ContentHash> = HashSet::new();
+    let hashes: Vec<ContentHash> = events
+        .iter()
+        .rev()
+        // Prior handoffs only repeat references owned by the events themselves.
+        .filter(|event| event.kind != EventKind::Handoff)
+        .flat_map(|event| payload_ref_hashes(&event.content))
+        .filter(|hash| seen.insert(hash.clone()))
+        .take(MAX_PAYLOAD_REFS_PER_HANDOFF)
+        .collect();
+
+    let mut remaining_bytes = MAX_PAYLOAD_REF_BYTES_PER_HANDOFF;
+    let mut fetched_blobs: Vec<(ContentHash, Vec<u8>)> = Vec::with_capacity(hashes.len());
+    for hash in hashes {
+        if let Ok(Some(blob)) = store.get_payload_blob(hash.clone()).await
+            && blob.content_bytes.len() <= remaining_bytes
+        {
+            remaining_bytes -= blob.content_bytes.len();
+            fetched_blobs.push((hash, blob.content_bytes));
         }
     }
     if fetched_blobs.is_empty() {
@@ -409,4 +507,13 @@ async fn collect_payload_refs_from_events(
     })
     .await
     .unwrap_or_default()
+}
+
+/// Yields every well-formed `[payload_ref:<hash>]` found in `content`.
+fn payload_ref_hashes(content: &str) -> impl Iterator<Item = ContentHash> + '_ {
+    content
+        .split("[payload_ref:")
+        .skip(1)
+        .filter_map(|rest| rest.split_once(']'))
+        .filter_map(|(hex, _)| ContentHash::from_hex(hex.to_owned()).ok())
 }

@@ -4,6 +4,32 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-19
+
+### Security
+- Handoffs separate user directives from tool output, escape embedded delimiters, and mark the current user turn with a per-prompt nonce, so hostile output can no longer close a section or pose as an instruction.
+- Secrets split across streamed assistant or thought deltas are redacted before reaching the client or local history.
+- `session/load`, `session/resume`, and `session/fork` require the workspace the session was created in.
+- `permissions.profile = "read-only"` blocks every mutating command and MCP tool, even when an `allow` rule matches.
+- Credential files (`.env`, `.netrc`, `.npmrc`, private keys, and similar) are blocked by path component, through symlinks, and in `@` mentions.
+- MCP broker tokens are scoped to one session and workspace. Tool calls without a session identity are refused, and tokens are released when the session closes.
+
+### Changed
+- `context.compression.backend` defaults to `"noop"`. Set `"lexical"` to opt in to the heuristic compressor; `"local"` and `"llmlingua-2-local"` remain accepted as aliases. `"reference"` is now rejected at startup.
+- The `nexus_compression` toggle has an effect only when the `lexical` backend is configured.
+- `session.persist_history = false` is rejected at startup because an in-memory mode is not supported.
+- Windows binaries are not published for `v0.1.x`; supported platforms are Linux and macOS (x86-64 and ARM64).
+
+### Fixed
+- Streamed updates are delivered in full before `end_turn`. If the client stops reading and the bounded backlog is exceeded, the turn returns an error instead of silently losing text.
+- `context.max_handoff_tokens` is enforced for the whole handoff. Critical content that does not fit is moved to a recoverable `payload_ref` and reported with a notice.
+- Long narrative blocks are trimmed instead of dropped, and deduplication keeps the most recent occurrence.
+- A tool that failed and later passed is no longer reported as a pending failure.
+- The first handoff to a runtime recovers trimmed history through full-text search even without a checkpoint.
+- Handoffs cap the number and total size of referenced payloads.
+- Revoking one workspace no longer disconnects MCP sessions in others.
+- Concurrent sessions on the same runtime no longer block each other or delay shutdown, and early cancellation reaches Codex.
+
 ## [0.1.0] - 2026-12-18
 
 ### Added

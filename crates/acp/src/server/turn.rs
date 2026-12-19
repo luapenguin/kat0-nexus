@@ -4,6 +4,7 @@
 //! reservation → drift snapshot → handoff → prompt persistence → native execution
 //! (with conservative single reconstruction) → outcome & metrics persistence.
 
+mod delivery;
 mod handoff;
 mod native;
 mod persist;
@@ -34,7 +35,7 @@ use super::state::ServerState;
 
 use self::handoff::{HandoffBuildRequest, build_handoff_if_needed, persist_handoff_event};
 use self::native::{
-    PrepareNativeSessionRequest, TurnExecutionRequest, emit_model_banner_if_changed,
+    ExecutedTurn, PrepareNativeSessionRequest, TurnExecutionRequest, emit_model_banner_if_changed,
     ensure_or_reconstruct_native_session, run_turn_with_single_reconstruction, set_active_turn,
 };
 use self::persist::{
@@ -305,7 +306,12 @@ async fn execute_reserved_prompt(
     )
     .await?;
 
-    let Some((outcome, activity)) = exec_result else {
+    let Some(ExecutedTurn {
+        outcome,
+        activity,
+        delivery,
+    }) = exec_result
+    else {
         return serde_json::to_value(PromptResponse::new(StopReason::Cancelled))
             .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")));
     };
@@ -351,6 +357,11 @@ async fn execute_reserved_prompt(
         TurnState::Cancelled => StopReason::Cancelled,
         TurnState::Failed | TurnState::Uncertain | TurnState::Running => StopReason::Refusal,
     };
+    // The outcome is already persisted, but the client must never take truncated
+    // output for a finished turn. ACP requires `cancelled` to win after a cancel.
+    if stop_reason != StopReason::Cancelled {
+        delivery?;
+    }
 
     serde_json::to_value(PromptResponse::new(stop_reason))
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))
@@ -360,7 +371,7 @@ async fn execute_reserved_prompt(
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
-    use kat0_nexus_core::config::NexusConfig;
+    use kat0_nexus_core::config::{CompressionBackend, NexusConfig};
     use kat0_nexus_core::error::CoreError;
     use kat0_nexus_core::redaction::{SharedRedactor, WireTracer};
     use kat0_nexus_core::session::{Criticality, EventKind, RuntimeId, TokenBudget};
@@ -391,16 +402,12 @@ mod tests {
         let redactor = SharedRedactor::default();
         let tracer = WireTracer::new(false, 2048, redactor.clone())?;
         let calls = Arc::new(AtomicUsize::new(0));
-        let server = AcpServer::new(
-            NexusConfig::default(),
-            store.clone(),
-            registry,
-            redactor,
-            tracer,
-        )
-        .with_compressor(Arc::new(CountingCompressor {
-            calls: Arc::clone(&calls),
-        }));
+        let mut config = NexusConfig::default();
+        config.context.compression.backend = CompressionBackend::Lexical;
+        let server = AcpServer::new(config, store.clone(), registry, redactor, tracer)
+            .with_compressor(Arc::new(CountingCompressor {
+                calls: Arc::clone(&calls),
+            }));
 
         let sid = SessionId::new("sess-injected-comp")?;
         let rt = RuntimeId::new("codex")?;

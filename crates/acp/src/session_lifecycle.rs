@@ -343,7 +343,7 @@ pub(crate) async fn handle_session_resume(
                 SessionSelection::initial(
                     &catalog,
                     &state.config.orchestrator.default_agent,
-                    state.config.context.compression.enabled,
+                    state.config.context.compression.is_active(),
                 ),
                 summary.title.is_some(),
             )
@@ -583,7 +583,7 @@ pub(crate) async fn handle_session_fork(
                 SessionSelection::initial(
                     &catalog,
                     &state.config.orchestrator.default_agent,
-                    state.config.context.compression.enabled,
+                    state.config.context.compression.is_active(),
                 )
             })
     };

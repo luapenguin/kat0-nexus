@@ -11,7 +11,7 @@ use kat0_nexus_store::with_in_memory_store;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ContextAction {
-    /// Run the reproducible multilingual Context Optimization benchmark (Baseline vs Structural vs Local LLMLingua-2).
+    /// Run the reproducible multilingual Context Optimization benchmark (Baseline vs Structural vs Lexical compression).
     Bench {
         /// Number of timed iterations per strategy (1..=50).
         #[arg(long, default_value_t = 5)]
@@ -74,7 +74,7 @@ mod tests {
         let bench = run_context_benchmark(2)?;
         let table = bench.render_text();
         assert!(table.contains("Baseline (no optimization)"));
-        assert!(table.contains("Structural + Local LLMLingua-2"));
+        assert!(table.contains("Structural + Lexical compression"));
         assert!(table.contains("critical_preserved=100.0%"));
         Ok(())
     }

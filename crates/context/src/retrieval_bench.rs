@@ -13,8 +13,8 @@
 //!   file paths, architecture decisions, and spilled `payload_ref` logs.
 //! - End-to-end handoff comparison across three strategies:
 //!   1. **Full history replay** (no optimization — baseline tokens & fact coverage).
-//!   2. **Optimized WITHOUT retrieval** (checkpoints + dedup + LLMLingua-2, no FTS5).
-//!   3. **Optimized WITH retrieval** (checkpoints + dedup + LLMLingua-2 + FTS5 v4 + 20% reserve).
+//!   2. **Optimized WITHOUT retrieval** (checkpoints + dedup + lexical compression, no FTS5).
+//!   3. **Optimized WITH retrieval** (checkpoints + dedup + lexical compression + FTS5 v4 + 20% reserve).
 
 use std::collections::HashSet;
 
@@ -398,7 +398,8 @@ pub fn run_retrieval_benchmark(
             mean_fact_coverage_pct: full_cov_sum / n,
         },
         EndToEndRetrievalStrategy {
-            strategy_name: "Optimized WITHOUT retrieval (checkpoint + LLMLingua-2)".to_owned(),
+            strategy_name: "Optimized WITHOUT retrieval (checkpoint + lexical compression)"
+                .to_owned(),
             total_delivered_tokens: no_ret_tokens_total,
             net_savings_pct: savings_vs_full(no_ret_tokens_total),
             mean_fact_coverage_pct: no_ret_cov_sum / n,

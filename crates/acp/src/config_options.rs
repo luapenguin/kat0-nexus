@@ -22,7 +22,7 @@ pub(crate) const CONFIG_ID_MODEL: &str = "model";
 pub(crate) const CONFIG_ID_REASONING: &str = "reasoning";
 /// Config option ID used for native execution/collaboration mode selection.
 pub(crate) const CONFIG_ID_MODE: &str = "mode";
-/// Config option ID toggling local LLMLingua-2 compression for the active session.
+/// Config option ID toggling lexical handoff compression for the active session.
 pub(crate) const CONFIG_ID_COMPRESSION: &str = "nexus_compression";
 /// Config option ID requesting a full clean handoff reconstruction on the next turn.
 pub(crate) const CONFIG_ID_FRESH_HANDOFF: &str = "nexus_fresh_handoff";
@@ -36,7 +36,7 @@ pub(crate) struct SessionSelection {
     pub(crate) reasoning: Option<String>,
     /// Selected native mode identifier for the current runtime, if supported.
     pub(crate) mode: Option<String>,
-    /// Whether local LLMLingua-2 context compression is enabled for this session.
+    /// Whether lexical context compression is enabled for this session.
     pub(crate) compression_enabled: bool,
     /// When `true`, forces a clean full handoff reconstruction on the next turn
     /// (auto-resets to `false` after being consumed).
@@ -333,8 +333,8 @@ pub(crate) fn build_config_options_json(
     if selection.model.is_some() {
         out.push(build_toggle_option_json(
             CONFIG_ID_COMPRESSION,
-            "LLMLingua-2 Compression",
-            "Toggle local LLMLingua-2 context compression for cross-runtime handoffs",
+            "Lexical Compression",
+            "Toggle lexical context compression for cross-runtime handoffs (requires a non-noop compression backend)",
             selection.compression_enabled,
             caps.config_options_boolean,
         ));
