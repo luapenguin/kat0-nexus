@@ -50,7 +50,46 @@ impl WorkspacePolicyEvaluator {
         operation: &OperationKind,
         runtime_decision: PermissionDecision,
     ) -> PolicyEvaluation {
-        let (category, base_decision, reason) = match operation {
+        let (category, base_decision, reason) = self.classify_operation(workspace_root, operation);
+
+        if is_unconditional_hard_block(category) {
+            return denied_evaluation(category, reason, None);
+        }
+        if self.violates_read_only_profile(operation, category) {
+            return denied_evaluation(
+                category,
+                "read-only workspace profile denies operations that may modify state".to_owned(),
+                None,
+            );
+        }
+
+        // Evaluate immutable declarative `[permissions.rules]` (`deny > confirm > allow`).
+        let matched_rule = self.config.rules.evaluate(workspace_root, operation);
+        let (rule_adjusted_base, rule_note) =
+            match apply_rule_match(base_decision, matched_rule.as_ref()) {
+                Ok(adjusted) => adjusted,
+                Err(deny_reason) => return denied_evaluation(category, deny_reason, matched_rule),
+            };
+
+        let effective = rule_adjusted_base
+            .intersect(trust_gate(trust))
+            .intersect(runtime_decision);
+        let final_reason = format_final_reason(workspace_root, trust, effective, rule_note, reason);
+
+        PolicyEvaluation {
+            category,
+            decision: effective,
+            reason: final_reason,
+            matched_rule,
+        }
+    }
+
+    fn classify_operation(
+        &self,
+        workspace_root: &CanonicalWorkspaceRoot,
+        operation: &OperationKind,
+    ) -> (OperationCategory, PermissionDecision, String) {
+        match operation {
             OperationKind::FilesystemRead { path } => {
                 self.classify_filesystem(workspace_root, path, false)
             }
@@ -65,140 +104,157 @@ impl WorkspacePolicyEvaluator {
                 tool_name,
                 sensitive,
                 external_resource,
-            } => {
-                let mut d = self.config.mcp.unknown_tool;
-                if *sensitive {
-                    d = d.intersect(self.config.mcp.sensitive_operation);
-                }
-                if *external_resource {
-                    d = d.intersect(self.config.mcp.external_resource);
-                }
-                (
-                    OperationCategory::McpToolCall,
-                    d,
-                    format!(
-                        "MCP tool '{tool_name}' on server '{server_name}' evaluated independently of workspace trust"
-                    ),
-                )
-            }
-        };
-
-        // Unconditional hard blocks: personal credentials, privilege escalation,
-        // `.git` metadata writes, and arbitrary Unix socket access (`AF_UNIX`).
-        if matches!(
-            category,
-            OperationCategory::PersonalCredentialAccess
-                | OperationCategory::TerminalSudo
-                | OperationCategory::GitMetadataWrite
-                | OperationCategory::UnixSocketAccess
-        ) {
-            return PolicyEvaluation {
-                category,
-                decision: PermissionDecision::Deny,
-                reason,
-                matched_rule: None,
-            };
+            } => self.classify_mcp_tool(server_name, tool_name, *sensitive, *external_resource),
         }
+    }
 
-        if self.config.profile == "read-only" {
-            let is_read_only = match operation {
-                OperationKind::FilesystemRead { .. } => true,
-                OperationKind::McpTool {
-                    sensitive,
-                    external_resource,
-                    ..
-                } => !sensitive && !external_resource,
-                OperationKind::TerminalCommand { args, .. } => {
-                    category == OperationCategory::GitRead && is_read_only_git_query(args)
-                }
-                OperationKind::FilesystemWrite { .. } => false,
-            };
-            if !is_read_only {
-                return PolicyEvaluation {
-                    category,
-                    decision: PermissionDecision::Deny,
-                    reason: "read-only workspace profile denies operations that may modify state"
-                        .to_owned(),
-                    matched_rule: None,
-                };
-            }
+    fn classify_mcp_tool(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+        sensitive: bool,
+        external_resource: bool,
+    ) -> (OperationCategory, PermissionDecision, String) {
+        let mut decision = self.config.mcp.unknown_tool;
+        if sensitive {
+            decision = decision.intersect(self.config.mcp.sensitive_operation);
         }
-
-        // Workspace trust gate: cwd alone never grants implicit trust.
-        let trust_gate = match trust {
-            Some(TrustScope::Session | TrustScope::Persistent) => PermissionDecision::Allow,
-            Some(TrustScope::Denied) => PermissionDecision::Deny,
-            None => PermissionDecision::Ask,
-        };
-
-        // Evaluate immutable declarative `[permissions.rules]` (`deny > confirm > allow`).
-        let matched_rule = self.config.rules.evaluate(workspace_root, operation);
-        let (rule_adjusted_base, rule_note) = match &matched_rule {
-            Some(m) if m.decision == PermissionDecision::Deny => {
-                return PolicyEvaluation {
-                    category,
-                    decision: PermissionDecision::Deny,
-                    reason: format!("denied by rule '{}' ({})", m.rule_id, m.pattern),
-                    matched_rule,
-                };
-            }
-            Some(m) if m.decision == PermissionDecision::Ask => (
-                base_decision.intersect(PermissionDecision::Ask),
-                Some(format!(
-                    "confirm required by rule '{}' ({})",
-                    m.rule_id, m.pattern
-                )),
-            ),
-            Some(m) => (
-                if base_decision == PermissionDecision::Deny {
-                    PermissionDecision::Deny
-                } else {
-                    PermissionDecision::Allow
-                },
-                Some(if base_decision == PermissionDecision::Deny {
-                    format!(
-                        "base policy denied operation despite allow rule '{}' ({})",
-                        m.rule_id, m.pattern
-                    )
-                } else {
-                    format!("allowed by rule '{}' ({})", m.rule_id, m.pattern)
-                }),
-            ),
-            None => (base_decision, None),
-        };
-
-        let effective = rule_adjusted_base
-            .intersect(trust_gate)
-            .intersect(runtime_decision);
-
-        let final_reason = if matches!(trust, Some(TrustScope::Denied)) {
+        if external_resource {
+            decision = decision.intersect(self.config.mcp.external_resource);
+        }
+        (
+            OperationCategory::McpToolCall,
+            decision,
             format!(
-                "workspace '{}' is explicitly denied",
-                workspace_root.as_str()
-            )
-        } else if let Some(note) = rule_note {
-            if trust.is_none() && effective == PermissionDecision::Ask {
-                format!(
-                    "workspace '{}' is not yet trusted ({note})",
-                    workspace_root.as_str()
-                )
-            } else {
-                note
-            }
-        } else if trust.is_none() && effective == PermissionDecision::Ask {
-            format!(
-                "workspace '{}' is not yet trusted ({reason})",
-                workspace_root.as_str()
-            )
-        } else {
-            reason
-        };
+                "MCP tool '{tool_name}' on server '{server_name}' evaluated independently of workspace trust"
+            ),
+        )
+    }
 
-        PolicyEvaluation {
-            category,
-            decision: effective,
-            reason: final_reason,
-            matched_rule,
+    fn violates_read_only_profile(
+        &self,
+        operation: &OperationKind,
+        category: OperationCategory,
+    ) -> bool {
+        self.config.profile == "read-only" && !is_read_only_operation(operation, category)
+    }
+}
+
+fn denied_evaluation(
+    category: OperationCategory,
+    reason: String,
+    matched_rule: Option<RuleMatch>,
+) -> PolicyEvaluation {
+    PolicyEvaluation {
+        category,
+        decision: PermissionDecision::Deny,
+        reason,
+        matched_rule,
+    }
+}
+
+/// Unconditional hard blocks: personal credentials, privilege escalation,
+/// `.git` metadata writes, and arbitrary Unix socket access (`AF_UNIX`).
+const fn is_unconditional_hard_block(category: OperationCategory) -> bool {
+    matches!(
+        category,
+        OperationCategory::PersonalCredentialAccess
+            | OperationCategory::TerminalSudo
+            | OperationCategory::GitMetadataWrite
+            | OperationCategory::UnixSocketAccess
+    )
+}
+
+fn is_read_only_operation(operation: &OperationKind, category: OperationCategory) -> bool {
+    match operation {
+        OperationKind::FilesystemRead { .. } => true,
+        OperationKind::McpTool {
+            sensitive,
+            external_resource,
+            ..
+        } => !sensitive && !external_resource,
+        OperationKind::TerminalCommand { args, .. } => {
+            category == OperationCategory::GitRead && is_read_only_git_query(args)
         }
+        OperationKind::FilesystemWrite { .. } => false,
+    }
+}
+
+/// Workspace trust gate: cwd alone never grants implicit trust.
+const fn trust_gate(trust: Option<TrustScope>) -> PermissionDecision {
+    match trust {
+        Some(TrustScope::Session | TrustScope::Persistent) => PermissionDecision::Allow,
+        Some(TrustScope::Denied) => PermissionDecision::Deny,
+        None => PermissionDecision::Ask,
+    }
+}
+
+fn apply_rule_match(
+    base_decision: PermissionDecision,
+    matched_rule: Option<&RuleMatch>,
+) -> Result<(PermissionDecision, Option<String>), String> {
+    let Some(rule) = matched_rule else {
+        return Ok((base_decision, None));
+    };
+    match rule.decision {
+        PermissionDecision::Deny => Err(format!(
+            "denied by rule '{}' ({})",
+            rule.rule_id, rule.pattern
+        )),
+        PermissionDecision::Ask => Ok((
+            base_decision.intersect(PermissionDecision::Ask),
+            Some(format!(
+                "confirm required by rule '{}' ({})",
+                rule.rule_id, rule.pattern
+            )),
+        )),
+        PermissionDecision::Allow => Ok(apply_allow_rule(base_decision, rule)),
+    }
+}
+
+fn apply_allow_rule(
+    base_decision: PermissionDecision,
+    rule: &RuleMatch,
+) -> (PermissionDecision, Option<String>) {
+    if base_decision == PermissionDecision::Deny {
+        (
+            PermissionDecision::Deny,
+            Some(format!(
+                "base policy denied operation despite allow rule '{}' ({})",
+                rule.rule_id, rule.pattern
+            )),
+        )
+    } else {
+        (
+            PermissionDecision::Allow,
+            Some(format!(
+                "allowed by rule '{}' ({})",
+                rule.rule_id, rule.pattern
+            )),
+        )
+    }
+}
+
+fn format_final_reason(
+    workspace_root: &CanonicalWorkspaceRoot,
+    trust: Option<TrustScope>,
+    effective: PermissionDecision,
+    rule_note: Option<String>,
+    base_reason: String,
+) -> String {
+    if matches!(trust, Some(TrustScope::Denied)) {
+        return format!(
+            "workspace '{}' is explicitly denied",
+            workspace_root.as_str()
+        );
+    }
+    let detail = rule_note.unwrap_or(base_reason);
+    if trust.is_none() && effective == PermissionDecision::Ask {
+        format!(
+            "workspace '{}' is not yet trusted ({detail})",
+            workspace_root.as_str()
+        )
+    } else {
+        detail
     }
 }

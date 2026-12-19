@@ -8,37 +8,165 @@ use super::{
     targets_git_metadata, targets_personal_credentials,
 };
 
+type Classification = (OperationCategory, PermissionDecision, String);
+
+const CURL_UNIX_SOCKET_PREFIXES: &[&str] = &["--unix-socket=", "--abstract-unix-socket="];
+const CURL_UNIX_SOCKET_FLAGS: &[&str] = &["--unix-socket", "--abstract-unix-socket"];
+const NETCAT_BINARIES: &[&str] = &["nc", "ncat", "netcat", "openbsd-nc"];
+const SOCAT_UNIX_PATTERNS: &[&str] = &[
+    "UNIX-CONNECT:",
+    "UNIX-LISTEN:",
+    "UNIX-CLIENT:",
+    "UNIX-SENDTO:",
+    "UNIX-RECV",
+    "ABSTRACT-CONNECT:",
+    "ABSTRACT-LISTEN:",
+];
+const GIT_DIR_OVERRIDE_PREFIXES: &[&str] = &["-C", "--git-dir", "--work-tree"];
+const GIT_UNSAFE_OPTION_PREFIXES: &[&str] = &[
+    "-C",
+    "-c",
+    "-o",
+    "--git-dir",
+    "--work-tree",
+    "--output",
+    "--exec-path",
+    "--config-env",
+    "--pager",
+    "--ext-diff",
+    "--textconv",
+];
+const GIT_READ_SUBCOMMANDS: &[&str] = &[
+    "status",
+    "diff",
+    "log",
+    "show",
+    "rev-parse",
+    "describe",
+    "ls-files",
+];
+const GIT_READ_BRANCH_FLAGS: &[&str] = &[
+    "--list",
+    "--show-current",
+    "--all",
+    "--remotes",
+    "-a",
+    "-r",
+    "-v",
+    "-vv",
+    "--verbose",
+];
+const CARGO_UNSAFE_FLAG_PREFIXES: &[&str] =
+    &["--config=", "-Z", "--manifest-path=", "--target-dir="];
+const CARGO_UNSAFE_EXACT_FLAGS: &[&str] = &["--config", "--manifest-path", "--target-dir"];
+const SAFE_MAKE_TARGETS: &[&str] = &["all", "build", "check", "test", "lint"];
+const ESLINT_MUTATING_PREFIXES: &[&str] = &["--fix", "--output-file", "-o"];
+const RUFF_MUTATING_PREFIXES: &[&str] = &["--fix", "--unsafe-fixes", "--output-file"];
+const SHELL_PROGRAMS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "fish",
+    "ksh",
+    "csh",
+    "ash",
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "pwsh",
+];
+const PRIVILEGE_ESCALATION_BINARIES: &[&str] = &["sudo", "su", "doas", "pkexec", "run0"];
+const DESTRUCTIVE_BINARIES: &[&str] = &[
+    "rm", "rmdir", "shred", "dd", "mkfs", "chmod", "chown", "kill", "pkill", "killall",
+];
+const DESTRUCTIVE_SHELL_PATTERNS: &[&str] = &[
+    "rm ",
+    "rm\t",
+    "dd ",
+    "mkfs",
+    "shred",
+    "git reset --hard",
+    "git clean",
+    "git push --force",
+];
+const ALLOWED_SUBPROCESS_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "TERM",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "USER",
+    "LOGNAME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "RUSTUP_HOME",
+    "CARGO_HOME",
+    "SYSTEMROOT",
+    "PATHEXT",
+    "COMSPEC",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+];
+
+fn any_arg_matches_prefix(args: &[String], prefixes: &[&str]) -> bool {
+    args.iter()
+        .any(|arg| prefixes.iter().any(|prefix| arg.starts_with(prefix)))
+}
+
+fn targets_curl_unix_socket(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let lower = arg.to_ascii_lowercase();
+        CURL_UNIX_SOCKET_FLAGS.contains(&lower.as_str())
+            || CURL_UNIX_SOCKET_PREFIXES
+                .iter()
+                .any(|prefix| lower.starts_with(prefix))
+    })
+}
+
+fn targets_socat_unix_socket(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let upper = arg.to_ascii_uppercase();
+        SOCAT_UNIX_PATTERNS
+            .iter()
+            .any(|pattern| upper.contains(pattern))
+    })
+}
+
 /// Returns `true` when `command` and `args` attempt to open, bind, or connect
 /// to an arbitrary Unix domain socket (`AF_UNIX`), such as `curl --unix-socket`,
 /// `nc -U`, or `socat UNIX-CONNECT:...`.
 #[must_use]
 fn targets_arbitrary_unix_socket(base_cmd: &str, args: &[String]) -> bool {
     let cmd = base_cmd.to_ascii_lowercase();
-    if matches!(cmd.as_str(), "curl") {
-        return args.iter().any(|arg| {
-            let lower = arg.to_ascii_lowercase();
-            lower == "--unix-socket"
-                || lower.starts_with("--unix-socket=")
-                || lower == "--abstract-unix-socket"
-                || lower.starts_with("--abstract-unix-socket=")
-        });
+    if cmd == "curl" {
+        return targets_curl_unix_socket(args);
     }
-    if matches!(cmd.as_str(), "nc" | "ncat" | "netcat" | "openbsd-nc") {
+    if NETCAT_BINARIES.contains(&cmd.as_str()) {
         return args.iter().any(|arg| arg == "-U" || arg == "--unixsock");
     }
-    if cmd == "socat" {
-        return args.iter().any(|arg| {
-            let upper = arg.to_ascii_uppercase();
-            upper.contains("UNIX-CONNECT:")
-                || upper.contains("UNIX-LISTEN:")
-                || upper.contains("UNIX-CLIENT:")
-                || upper.contains("UNIX-SENDTO:")
-                || upper.contains("UNIX-RECV")
-                || upper.contains("ABSTRACT-CONNECT:")
-                || upper.contains("ABSTRACT-LISTEN:")
-        });
+    cmd == "socat" && targets_socat_unix_socket(args)
+}
+
+fn is_path_inside_workspace(workspace_root: &CanonicalWorkspaceRoot, raw_path: &str) -> bool {
+    if raw_path.starts_with('/') {
+        workspace_root.strictly_contains_lexical(raw_path)
+    } else {
+        !raw_path.starts_with('~') && !raw_path.split('/').any(|seg| seg == "..")
     }
-    false
+}
+
+fn bool_to_decision(allowed: bool) -> PermissionDecision {
+    if allowed {
+        PermissionDecision::Allow
+    } else {
+        PermissionDecision::Ask
+    }
 }
 
 impl WorkspacePolicyEvaluator {
@@ -47,38 +175,11 @@ impl WorkspacePolicyEvaluator {
         workspace_root: &CanonicalWorkspaceRoot,
         raw_path: &str,
         is_write: bool,
-    ) -> (OperationCategory, PermissionDecision, String) {
-        if raw_path.is_empty() || raw_path.contains('\0') {
-            return (
-                OperationCategory::FilesystemOutsideWorkspace,
-                PermissionDecision::Deny,
-                "invalid empty or NUL filesystem path".to_owned(),
-            );
+    ) -> Classification {
+        if let Some(blocked) = self.classify_blocked_filesystem(raw_path, is_write) {
+            return blocked;
         }
-
-        if targets_personal_credentials(raw_path) {
-            return (
-                OperationCategory::PersonalCredentialAccess,
-                PermissionDecision::Deny,
-                format!("access to personal credential path '{raw_path}' is denied by default"),
-            );
-        }
-
-        if is_write && targets_git_metadata(raw_path) {
-            return (
-                OperationCategory::GitMetadataWrite,
-                PermissionDecision::Deny,
-                format!("writes to protected Git metadata path '{raw_path}' are denied by default"),
-            );
-        }
-
-        let is_inside = if raw_path.starts_with('/') {
-            workspace_root.strictly_contains_lexical(raw_path)
-        } else {
-            !raw_path.starts_with('~') && !raw_path.split('/').any(|seg| seg == "..")
-        };
-
-        if !is_inside {
+        if !is_path_inside_workspace(workspace_root, raw_path) {
             return (
                 OperationCategory::FilesystemOutsideWorkspace,
                 self.config.filesystem.outside_workspace,
@@ -88,30 +189,48 @@ impl WorkspacePolicyEvaluator {
                 ),
             );
         }
-
         if is_write {
-            let decision = if self.config.filesystem.write {
-                PermissionDecision::Allow
-            } else {
-                PermissionDecision::Ask
-            };
             (
                 OperationCategory::FilesystemWriteInsideWorkspace,
-                decision,
+                bool_to_decision(self.config.filesystem.write),
                 format!("workspace write '{raw_path}'"),
             )
         } else {
-            let decision = if self.config.filesystem.read {
-                PermissionDecision::Allow
-            } else {
-                PermissionDecision::Ask
-            };
             (
                 OperationCategory::FilesystemReadInsideWorkspace,
-                decision,
+                bool_to_decision(self.config.filesystem.read),
                 format!("workspace read '{raw_path}'"),
             )
         }
+    }
+
+    fn classify_blocked_filesystem(
+        &self,
+        raw_path: &str,
+        is_write: bool,
+    ) -> Option<Classification> {
+        if raw_path.is_empty() || raw_path.contains('\0') {
+            return Some((
+                OperationCategory::FilesystemOutsideWorkspace,
+                PermissionDecision::Deny,
+                "invalid empty or NUL filesystem path".to_owned(),
+            ));
+        }
+        if targets_personal_credentials(raw_path) {
+            return Some((
+                OperationCategory::PersonalCredentialAccess,
+                PermissionDecision::Deny,
+                format!("access to personal credential path '{raw_path}' is denied by default"),
+            ));
+        }
+        if is_write && targets_git_metadata(raw_path) {
+            return Some((
+                OperationCategory::GitMetadataWrite,
+                PermissionDecision::Deny,
+                format!("writes to protected Git metadata path '{raw_path}' are denied by default"),
+            ));
+        }
+        None
     }
 
     pub(super) fn classify_command(
@@ -119,7 +238,7 @@ impl WorkspacePolicyEvaluator {
         workspace_root: &CanonicalWorkspaceRoot,
         command: &str,
         args: &[String],
-    ) -> (OperationCategory, PermissionDecision, String) {
+    ) -> Classification {
         let base_cmd = command.rsplit('/').next().unwrap_or(command).trim();
         if base_cmd.is_empty() {
             return (
@@ -128,113 +247,20 @@ impl WorkspacePolicyEvaluator {
                 "empty command".to_owned(),
             );
         }
-
-        // 1. Privilege escalation is denied unconditionally (even inside shell args).
-        if is_privilege_escalation(base_cmd)
-            || args
-                .iter()
-                .any(|arg| contains_privilege_escalation_token(arg))
+        if let Some(blocked) = self.classify_command_hard_blocks(base_cmd, command, args) {
+            return blocked;
+        }
+        if let Some(escalated) =
+            self.classify_restricted_command(workspace_root, base_cmd, command, args)
         {
-            return (
-                OperationCategory::TerminalSudo,
-                self.config
-                    .terminal
-                    .sudo
-                    .intersect(PermissionDecision::Deny),
-                format!("privilege escalation via '{base_cmd}' is denied by default"),
-            );
+            return escalated;
         }
-
-        // 2. Any reference to personal credential directories/files is denied unconditionally.
-        if targets_personal_credentials(command)
-            || args.iter().any(|arg| targets_personal_credentials(arg))
-        {
-            return (
-                OperationCategory::PersonalCredentialAccess,
-                PermissionDecision::Deny,
-                format!("command '{base_cmd}' targets protected personal credential paths"),
-            );
-        }
-
-        // 2b. Arbitrary Unix domain socket (`AF_UNIX`) tools/flags are denied by default.
-        if targets_arbitrary_unix_socket(base_cmd, args) {
-            return (
-                OperationCategory::UnixSocketAccess,
-                PermissionDecision::Deny,
-                format!(
-                    "command '{base_cmd}' attempts arbitrary Unix domain socket (AF_UNIX) access"
-                ),
-            );
-        }
-
-        // 3. Shell wrappers or command chaining cannot bypass classification.
-        if is_shell_program(base_cmd)
-            || has_shell_metacharacters(command)
-            || args.iter().any(|arg| has_shell_metacharacters(arg))
-        {
-            let joined = if args.is_empty() {
-                command.to_owned()
-            } else {
-                format!("{command} {}", args.join(" "))
-            };
-            if looks_destructive_shell_snippet(&joined) {
-                return (
-                    OperationCategory::TerminalDestructive,
-                    self.config.terminal.destructive,
-                    format!("destructive shell invocation '{base_cmd}' requires explicit approval"),
-                );
-            }
-            return (
-                OperationCategory::TerminalOther,
-                PermissionDecision::Ask,
-                format!("shell-wrapped or chained command '{base_cmd}' requires explicit approval"),
-            );
-        }
-
-        // 4. Reject path traversal or outside-workspace path arguments in auto-allowed commands.
-        if args
-            .iter()
-            .any(|arg| looks_like_outside_path(workspace_root, arg))
-        {
-            return (
-                OperationCategory::FilesystemOutsideWorkspace,
-                self.config.filesystem.outside_workspace,
-                format!(
-                    "command '{base_cmd}' references a path outside workspace '{}'",
-                    workspace_root.as_str()
-                ),
-            );
-        }
-
-        // 5. Destructive commands always require escalation (or deny per config).
-        if is_destructive_binary(base_cmd) {
-            return (
-                OperationCategory::TerminalDestructive,
-                self.config.terminal.destructive,
-                format!("destructive command '{base_cmd}' requires explicit approval"),
-            );
-        }
-
-        // 5b. Commands invoking an explicit binary path (`./cargo`, `/tmp/evil/git`, etc.)
-        //     are never auto-allowed by basename alone; only PATH-resolved bare names qualify.
-        if command.contains('/') || command.contains('\\') {
-            return (
-                OperationCategory::TerminalOther,
-                PermissionDecision::Ask,
-                format!("command with explicit path '{command}' requires explicit approval"),
-            );
-        }
-
-        // 6. Git classification.
         if base_cmd == "git" {
             return self.classify_git(args);
         }
-
-        // 7. Build / test / lint classification inside workspace sandbox.
-        if let Some((cat, dec, desc)) = self.classify_dev_tool(base_cmd, args) {
-            return (cat, dec, desc);
+        if let Some(dev_tool) = self.classify_dev_tool(base_cmd, args) {
+            return dev_tool;
         }
-
         (
             OperationCategory::TerminalOther,
             PermissionDecision::Ask,
@@ -242,14 +268,123 @@ impl WorkspacePolicyEvaluator {
         )
     }
 
-    fn classify_git(&self, args: &[String]) -> (OperationCategory, PermissionDecision, String) {
-        // Reject git flags that override repository directory, inject config, or write output files.
-        if args.iter().any(|a| {
-            a == "-C"
-                || a.starts_with("-C")
-                || a.starts_with("--git-dir")
-                || a.starts_with("--work-tree")
-        }) {
+    fn classify_command_hard_blocks(
+        &self,
+        base_cmd: &str,
+        command: &str,
+        args: &[String],
+    ) -> Option<Classification> {
+        // 1. Privilege escalation is denied unconditionally (even inside shell args).
+        if is_privilege_escalation(base_cmd)
+            || args
+                .iter()
+                .any(|arg| contains_privilege_escalation_token(arg))
+        {
+            return Some((
+                OperationCategory::TerminalSudo,
+                self.config
+                    .terminal
+                    .sudo
+                    .intersect(PermissionDecision::Deny),
+                format!("privilege escalation via '{base_cmd}' is denied by default"),
+            ));
+        }
+        // 2. Any reference to personal credential directories/files is denied unconditionally.
+        if targets_personal_credentials(command)
+            || args.iter().any(|arg| targets_personal_credentials(arg))
+        {
+            return Some((
+                OperationCategory::PersonalCredentialAccess,
+                PermissionDecision::Deny,
+                format!("command '{base_cmd}' targets protected personal credential paths"),
+            ));
+        }
+        // 2b. Arbitrary Unix domain socket (`AF_UNIX`) tools/flags are denied by default.
+        if targets_arbitrary_unix_socket(base_cmd, args) {
+            return Some((
+                OperationCategory::UnixSocketAccess,
+                PermissionDecision::Deny,
+                format!(
+                    "command '{base_cmd}' attempts arbitrary Unix domain socket (AF_UNIX) access"
+                ),
+            ));
+        }
+        None
+    }
+
+    fn classify_restricted_command(
+        &self,
+        workspace_root: &CanonicalWorkspaceRoot,
+        base_cmd: &str,
+        command: &str,
+        args: &[String],
+    ) -> Option<Classification> {
+        // 3. Shell wrappers or command chaining cannot bypass classification.
+        if is_shell_invocation(base_cmd, command, args) {
+            return Some(self.classify_shell_invocation(base_cmd, command, args));
+        }
+        // 4. Reject path traversal or outside-workspace path arguments in auto-allowed commands.
+        if args
+            .iter()
+            .any(|arg| looks_like_outside_path(workspace_root, arg))
+        {
+            return Some((
+                OperationCategory::FilesystemOutsideWorkspace,
+                self.config.filesystem.outside_workspace,
+                format!(
+                    "command '{base_cmd}' references a path outside workspace '{}'",
+                    workspace_root.as_str()
+                ),
+            ));
+        }
+        // 5. Destructive commands always require escalation (or deny per config).
+        if is_destructive_binary(base_cmd) {
+            return Some((
+                OperationCategory::TerminalDestructive,
+                self.config.terminal.destructive,
+                format!("destructive command '{base_cmd}' requires explicit approval"),
+            ));
+        }
+        // 5b. Commands invoking an explicit binary path (`./cargo`, `/tmp/evil/git`, etc.)
+        //     are never auto-allowed by basename alone; only PATH-resolved bare names qualify.
+        if command.contains('/') || command.contains('\\') {
+            return Some((
+                OperationCategory::TerminalOther,
+                PermissionDecision::Ask,
+                format!("command with explicit path '{command}' requires explicit approval"),
+            ));
+        }
+        None
+    }
+
+    fn classify_shell_invocation(
+        &self,
+        base_cmd: &str,
+        command: &str,
+        args: &[String],
+    ) -> Classification {
+        let joined = if args.is_empty() {
+            command.to_owned()
+        } else {
+            format!("{command} {}", args.join(" "))
+        };
+        if looks_destructive_shell_snippet(&joined) {
+            (
+                OperationCategory::TerminalDestructive,
+                self.config.terminal.destructive,
+                format!("destructive shell invocation '{base_cmd}' requires explicit approval"),
+            )
+        } else {
+            (
+                OperationCategory::TerminalOther,
+                PermissionDecision::Ask,
+                format!("shell-wrapped or chained command '{base_cmd}' requires explicit approval"),
+            )
+        }
+    }
+
+    fn classify_git(&self, args: &[String]) -> Classification {
+        if any_arg_matches_prefix(args, GIT_DIR_OVERRIDE_PREFIXES) {
             return (
                 OperationCategory::FilesystemOutsideWorkspace,
                 self.config.filesystem.outside_workspace,
@@ -272,7 +407,10 @@ impl WorkspacePolicyEvaluator {
             );
         }
         let subcmd = git_subcommand_index(args).map_or("", |index| args[index].as_str());
+        self.classify_git_write_subcommand(subcmd)
+    }
 
+    fn classify_git_write_subcommand(&self, subcmd: &str) -> Classification {
         match subcmd {
             "commit" => (
                 OperationCategory::GitCommit,
@@ -297,163 +435,174 @@ impl WorkspacePolicyEvaluator {
         }
     }
 
-    fn classify_dev_tool(
-        &self,
-        base_cmd: &str,
-        args: &[String],
-    ) -> Option<(OperationCategory, PermissionDecision, String)> {
+    fn classify_dev_tool(&self, base_cmd: &str, args: &[String]) -> Option<Classification> {
         let sub = args.first().map(String::as_str).unwrap_or("");
         match base_cmd {
-            "cargo" => {
-                if args.iter().any(|a| {
-                    a == "--config"
-                        || a.starts_with("--config=")
-                        || a == "-Z"
-                        || a.starts_with("-Z")
-                        || a == "--manifest-path"
-                        || a.starts_with("--manifest-path=")
-                        || a == "--target-dir"
-                        || a.starts_with("--target-dir=")
-                }) {
-                    return None;
-                }
-                match sub {
-                    "check" | "build" | "doc" | "metadata" | "tree" => Some((
-                        OperationCategory::TerminalBuild,
-                        self.config.terminal.build,
-                        format!("cargo {sub} inside workspace sandbox"),
-                    )),
-                    "test" | "nextest" | "bench" => Some((
-                        OperationCategory::TerminalTest,
-                        self.config.terminal.test,
-                        format!("cargo {sub} inside workspace sandbox"),
-                    )),
-                    "clippy" => Some((
-                        OperationCategory::TerminalLint,
-                        self.config.terminal.lint,
-                        format!("cargo {sub} inside workspace sandbox"),
-                    )),
-                    "fmt" if formatter_checks_only(args) => Some((
-                        OperationCategory::TerminalLint,
-                        self.config.terminal.lint,
-                        format!("cargo {sub} inside workspace sandbox"),
-                    )),
-                    _ => None,
-                }
-            }
-            "make"
-                if args.is_empty()
-                    || !args.iter().all(|arg| {
-                        matches!(arg.as_str(), "all" | "build" | "check" | "test" | "lint")
-                    }) =>
-            {
-                None
-            }
-            "cmake" if args.iter().any(|arg| arg.starts_with("-P")) => None,
-            "rustc" | "make" | "cmake" => Some((
-                OperationCategory::TerminalBuild,
-                self.config.terminal.build,
-                format!("{base_cmd} build inside workspace sandbox"),
-            )),
+            "cargo" => self.classify_cargo(sub, args),
+            "rustc" | "make" | "cmake" => self.classify_build_tool(base_cmd, args),
             "pytest" => Some((
                 OperationCategory::TerminalTest,
                 self.config.terminal.test,
                 "pytest inside workspace sandbox".to_owned(),
             )),
-            "rustfmt" if !formatter_checks_only(args) => None,
-            "eslint"
-                if args.iter().any(|arg| {
-                    arg.starts_with("--fix")
-                        || arg.starts_with("--output-file")
-                        || arg.starts_with("-o")
-                }) =>
-            {
-                None
-            }
-            "ruff"
-                if sub != "check"
-                    || args.iter().any(|arg| {
-                        arg.starts_with("--fix")
-                            || arg.starts_with("--unsafe-fixes")
-                            || arg.starts_with("--output-file")
-                    }) =>
-            {
-                None
-            }
-            "rustfmt" | "eslint" | "ruff" => Some((
+            "rustfmt" | "eslint" | "ruff" => self.classify_linter(base_cmd, sub, args),
+            "npm" | "pnpm" | "yarn" => self.classify_js_runner(base_cmd, sub, args),
+            "go" => self.classify_go(sub),
+            _ => None,
+        }
+    }
+
+    fn classify_cargo(&self, sub: &str, args: &[String]) -> Option<Classification> {
+        if has_unsafe_cargo_flag(args) {
+            return None;
+        }
+        match sub {
+            "check" | "build" | "doc" | "metadata" | "tree" => Some((
+                OperationCategory::TerminalBuild,
+                self.config.terminal.build,
+                format!("cargo {sub} inside workspace sandbox"),
+            )),
+            "test" | "nextest" | "bench" => Some((
+                OperationCategory::TerminalTest,
+                self.config.terminal.test,
+                format!("cargo {sub} inside workspace sandbox"),
+            )),
+            "clippy" => Some((
+                OperationCategory::TerminalLint,
+                self.config.terminal.lint,
+                format!("cargo {sub} inside workspace sandbox"),
+            )),
+            "fmt" if formatter_checks_only(args) => Some((
+                OperationCategory::TerminalLint,
+                self.config.terminal.lint,
+                format!("cargo {sub} inside workspace sandbox"),
+            )),
+            _ => None,
+        }
+    }
+
+    fn classify_build_tool(&self, base_cmd: &str, args: &[String]) -> Option<Classification> {
+        if base_cmd == "make" && !is_safe_make_invocation(args) {
+            return None;
+        }
+        if base_cmd == "cmake" && args.iter().any(|arg| arg.starts_with("-P")) {
+            return None;
+        }
+        Some((
+            OperationCategory::TerminalBuild,
+            self.config.terminal.build,
+            format!("{base_cmd} build inside workspace sandbox"),
+        ))
+    }
+
+    fn classify_linter(
+        &self,
+        base_cmd: &str,
+        sub: &str,
+        args: &[String],
+    ) -> Option<Classification> {
+        let allowed = match base_cmd {
+            "rustfmt" => formatter_checks_only(args),
+            "eslint" => !any_arg_matches_prefix(args, ESLINT_MUTATING_PREFIXES),
+            "ruff" => sub == "check" && !any_arg_matches_prefix(args, RUFF_MUTATING_PREFIXES),
+            _ => false,
+        };
+        allowed.then(|| {
+            (
                 OperationCategory::TerminalLint,
                 self.config.terminal.lint,
                 format!("{base_cmd} lint inside workspace sandbox"),
+            )
+        })
+    }
+
+    fn classify_js_runner(
+        &self,
+        base_cmd: &str,
+        sub: &str,
+        args: &[String],
+    ) -> Option<Classification> {
+        if sub == "test" {
+            return Some((
+                OperationCategory::TerminalTest,
+                self.config.terminal.test,
+                format!("{base_cmd} test inside workspace sandbox"),
+            ));
+        }
+        if sub != "run" {
+            return None;
+        }
+        let script = args.get(1).map(String::as_str).unwrap_or("");
+        self.classify_js_script(base_cmd, script)
+    }
+
+    fn classify_js_script(&self, base_cmd: &str, script: &str) -> Option<Classification> {
+        match script {
+            "build" | "check" => Some((
+                OperationCategory::TerminalBuild,
+                self.config.terminal.build,
+                format!("{base_cmd} run build inside workspace sandbox"),
             )),
-            "npm" | "pnpm" | "yarn" => match sub {
-                "test" => Some((
-                    OperationCategory::TerminalTest,
-                    self.config.terminal.test,
-                    format!("{base_cmd} test inside workspace sandbox"),
-                )),
-                "run" => match args.get(1).map(String::as_str).unwrap_or("") {
-                    "build" | "check" => Some((
-                        OperationCategory::TerminalBuild,
-                        self.config.terminal.build,
-                        format!("{base_cmd} run build inside workspace sandbox"),
-                    )),
-                    "test" => Some((
-                        OperationCategory::TerminalTest,
-                        self.config.terminal.test,
-                        format!("{base_cmd} run test inside workspace sandbox"),
-                    )),
-                    "lint" => Some((
-                        OperationCategory::TerminalLint,
-                        self.config.terminal.lint,
-                        format!("{base_cmd} run lint inside workspace sandbox"),
-                    )),
-                    _ => None,
-                },
-                _ => None,
-            },
-            "go" => match sub {
-                "build" | "vet" => Some((
-                    OperationCategory::TerminalBuild,
-                    self.config.terminal.build,
-                    format!("go {sub} inside workspace sandbox"),
-                )),
-                "test" => Some((
-                    OperationCategory::TerminalTest,
-                    self.config.terminal.test,
-                    "go test inside workspace sandbox".to_owned(),
-                )),
-                _ => None,
-            },
+            "test" => Some((
+                OperationCategory::TerminalTest,
+                self.config.terminal.test,
+                format!("{base_cmd} run test inside workspace sandbox"),
+            )),
+            "lint" => Some((
+                OperationCategory::TerminalLint,
+                self.config.terminal.lint,
+                format!("{base_cmd} run lint inside workspace sandbox"),
+            )),
+            _ => None,
+        }
+    }
+
+    fn classify_go(&self, sub: &str) -> Option<Classification> {
+        match sub {
+            "build" | "vet" => Some((
+                OperationCategory::TerminalBuild,
+                self.config.terminal.build,
+                format!("go {sub} inside workspace sandbox"),
+            )),
+            "test" => Some((
+                OperationCategory::TerminalTest,
+                self.config.terminal.test,
+                "go test inside workspace sandbox".to_owned(),
+            )),
             _ => None,
         }
     }
 }
 
+fn is_shell_invocation(base_cmd: &str, command: &str, args: &[String]) -> bool {
+    is_shell_program(base_cmd)
+        || has_shell_metacharacters(command)
+        || args.iter().any(|arg| has_shell_metacharacters(arg))
+}
+
+fn has_unsafe_cargo_flag(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        CARGO_UNSAFE_EXACT_FLAGS.contains(&arg.as_str())
+            || CARGO_UNSAFE_FLAG_PREFIXES
+                .iter()
+                .any(|prefix| arg.starts_with(prefix))
+    })
+}
+
+fn is_safe_make_invocation(args: &[String]) -> bool {
+    !args.is_empty()
+        && args
+            .iter()
+            .all(|arg| SAFE_MAKE_TARGETS.contains(&arg.as_str()))
+}
+
 fn formatter_checks_only(args: &[String]) -> bool {
     args.iter().any(|arg| arg == "--check")
-        && !args
-            .iter()
-            .any(|arg| arg.starts_with("--emit") || arg.starts_with("--config"))
+        && !any_arg_matches_prefix(args, &["--emit", "--config"])
 }
 
 fn git_has_unsafe_options(args: &[String]) -> bool {
-    args.iter().any(|arg| {
-        [
-            "-C",
-            "-c",
-            "-o",
-            "--git-dir",
-            "--work-tree",
-            "--output",
-            "--exec-path",
-            "--config-env",
-            "--pager",
-            "--ext-diff",
-            "--textconv",
-        ]
-        .iter()
-        .any(|prefix| arg.starts_with(prefix))
-    })
+    any_arg_matches_prefix(args, GIT_UNSAFE_OPTION_PREFIXES)
 }
 
 fn git_subcommand_index(args: &[String]) -> Option<usize> {
@@ -473,50 +622,42 @@ pub fn git_read_subcommand(args: &[String]) -> Option<usize> {
         return None;
     }
     let index = git_subcommand_index(args)?;
-    match args[index].as_str() {
-        "status" | "diff" | "log" | "show" | "rev-parse" | "describe" | "ls-files" => Some(index),
-        "branch"
-            if args[index + 1..].iter().all(|arg| {
-                matches!(
-                    arg.as_str(),
-                    "--list"
-                        | "--show-current"
-                        | "--all"
-                        | "--remotes"
-                        | "-a"
-                        | "-r"
-                        | "-v"
-                        | "-vv"
-                        | "--verbose"
-                )
-            }) =>
-        {
-            Some(index)
-        }
-        _ => None,
+    let subcommand = args[index].as_str();
+    if GIT_READ_SUBCOMMANDS.contains(&subcommand) {
+        return Some(index);
     }
+    (subcommand == "branch"
+        && args[index + 1..]
+            .iter()
+            .all(|arg| GIT_READ_BRANCH_FLAGS.contains(&arg.as_str())))
+    .then_some(index)
 }
 
 // Restrict the read-only profile to Git forms that do not request script or
 // output options, configuration overrides, or branch changes.
 pub(super) fn is_read_only_git_query(args: &[String]) -> bool {
     match args {
-        [subcommand] => matches!(
-            subcommand.as_str(),
-            "status" | "diff" | "log" | "show" | "describe" | "ls-files" | "branch"
-        ),
-        [subcommand, option] => match subcommand.as_str() {
-            "status" => matches!(option.as_str(), "--short" | "--porcelain"),
-            "branch" => matches!(option.as_str(), "--list" | "--show-current"),
-            "rev-parse" => matches!(option.as_str(), "HEAD" | "--show-toplevel"),
-            _ => false,
-        },
+        [subcommand] => {
+            subcommand == "branch"
+                || (subcommand != "rev-parse"
+                    && GIT_READ_SUBCOMMANDS.contains(&subcommand.as_str()))
+        }
+        [subcommand, option] => is_read_only_git_option(subcommand, option),
+        _ => false,
+    }
+}
+
+fn is_read_only_git_option(subcommand: &str, option: &str) -> bool {
+    match subcommand {
+        "status" => matches!(option, "--short" | "--porcelain"),
+        "branch" => matches!(option, "--list" | "--show-current"),
+        "rev-parse" => matches!(option, "HEAD" | "--show-toplevel"),
         _ => false,
     }
 }
 
 fn is_privilege_escalation(cmd: &str) -> bool {
-    matches!(cmd, "sudo" | "su" | "doas" | "pkexec" | "run0")
+    PRIVILEGE_ESCALATION_BINARIES.contains(&cmd)
 }
 
 fn contains_privilege_escalation_token(arg: &str) -> bool {
@@ -536,20 +677,7 @@ pub(crate) fn is_shell_program(program: &str) -> bool {
         .unwrap_or(program)
         .trim()
         .to_ascii_lowercase();
-    matches!(
-        base.as_str(),
-        "sh" | "bash"
-            | "zsh"
-            | "dash"
-            | "fish"
-            | "ksh"
-            | "csh"
-            | "ash"
-            | "cmd"
-            | "cmd.exe"
-            | "powershell"
-            | "pwsh"
-    )
+    SHELL_PROGRAMS.contains(&base.as_str())
 }
 
 /// Returns `true` when `token` contains shell control, redirection, substitution,
@@ -573,33 +701,7 @@ pub fn has_shell_metacharacters(token: &str) -> bool {
 /// Git probes, STDIO MCP servers, `token_command`, and reference helpers).
 #[must_use]
 pub fn is_allowed_subprocess_env_key(key: &str) -> bool {
-    if key.starts_with("LC_") {
-        return true;
-    }
-    matches!(
-        key,
-        "PATH"
-            | "HOME"
-            | "LANG"
-            | "TERM"
-            | "TMPDIR"
-            | "TEMP"
-            | "TMP"
-            | "USER"
-            | "LOGNAME"
-            | "XDG_CONFIG_HOME"
-            | "XDG_DATA_HOME"
-            | "XDG_CACHE_HOME"
-            | "XDG_RUNTIME_DIR"
-            | "RUSTUP_HOME"
-            | "CARGO_HOME"
-            | "SYSTEMROOT"
-            | "PATHEXT"
-            | "COMSPEC"
-            | "USERPROFILE"
-            | "APPDATA"
-            | "LOCALAPPDATA"
-    )
+    key.starts_with("LC_") || ALLOWED_SUBPROCESS_ENV_KEYS.contains(&key)
 }
 
 /// Filters parent process environment variables down to the minimal safe
@@ -620,20 +722,12 @@ pub fn filter_allowlisted_env(
 }
 
 fn is_destructive_binary(cmd: &str) -> bool {
-    matches!(
-        cmd,
-        "rm" | "rmdir" | "shred" | "dd" | "mkfs" | "chmod" | "chown" | "kill" | "pkill" | "killall"
-    )
+    DESTRUCTIVE_BINARIES.contains(&cmd)
 }
 
 fn looks_destructive_shell_snippet(snippet: &str) -> bool {
     let lower = snippet.to_ascii_lowercase();
-    lower.contains("rm ")
-        || lower.contains("rm\t")
-        || lower.contains("dd ")
-        || lower.contains("mkfs")
-        || lower.contains("shred")
-        || lower.contains("git reset --hard")
-        || lower.contains("git clean")
-        || lower.contains("git push --force")
+    DESTRUCTIVE_SHELL_PATTERNS
+        .iter()
+        .any(|pattern| lower.contains(pattern))
 }
