@@ -27,6 +27,7 @@ use axum::{BoxError, Router};
 use constant_time_eq::constant_time_eq;
 use kat0_nexus_core::config::{McpPermissions, PayloadLimits, ToolDiscoveryMode};
 use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::jsonrpc::map_json_strings;
 use kat0_nexus_core::mcp::{
     McpToolDescriptor, McpToolGrant, format_untrusted_mcp_output, sanitize_mcp_metadata_text,
 };
@@ -525,22 +526,7 @@ impl McpBrokerService {
     }
 
     fn redact_json_strings(&self, value: &mut Value) {
-        match value {
-            Value::String(s) => {
-                *s = self.redactor.redact(s);
-            }
-            Value::Array(items) => {
-                for item in items {
-                    self.redact_json_strings(item);
-                }
-            }
-            Value::Object(map) => {
-                for val in map.values_mut() {
-                    self.redact_json_strings(val);
-                }
-            }
-            _ => {}
-        }
+        map_json_strings(value, |text| self.redactor.redact(text));
     }
 
     async fn handle_progressive_search(
@@ -1599,7 +1585,43 @@ fn slice_utf8_window(
 
 #[cfg(test)]
 mod tests {
-    use super::slice_utf8_window;
+    use super::*;
+
+    #[test]
+    fn broker_redaction_truncates_deep_schema() {
+        use kat0_nexus_core::jsonrpc::MAX_JSON_TRAVERSAL_DEPTH;
+
+        let redactor = SharedRedactor::default();
+        redactor.register(SecretString::from("stage5-broker-secret".to_owned()));
+        let broker = McpBrokerService::new(
+            ToolRegistry::new(Vec::new()),
+            McpBrokerServiceConfig {
+                discovery_mode: ToolDiscoveryMode::Progressive,
+                permissions: McpPermissions::default(),
+                read_only: false,
+                limits: PayloadLimits::default(),
+            },
+            redactor,
+            None,
+            None,
+            Arc::new(DenyOnAskPrompter),
+            Arc::new(NoopToolEventRecorder),
+        );
+        let nested = (0..200).fold(Value::String("deep-secret".to_owned()), |child, _| {
+            Value::Array(vec![child])
+        });
+        let mut value = Value::Array(vec![
+            Value::String("stage5-broker-secret".to_owned()),
+            nested,
+        ]);
+        broker.redact_json_strings(&mut value);
+        assert_eq!(value[0], "[REDACTED]");
+        let mut child = value[1].take();
+        for _ in 1..MAX_JSON_TRAVERSAL_DEPTH {
+            child = child[0].take();
+        }
+        assert!(child.is_null());
+    }
 
     #[test]
     fn utf8_window_advances_or_reports_the_bytes_it_needs() {

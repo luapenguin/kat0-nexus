@@ -5,11 +5,10 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use kat0_nexus_context::{HandoffBuilder, LLMLINGUA2_MULTILINGUAL_SPEC, NoopCompressor};
 use kat0_nexus_core::config::{SUPPORTED_SCHEMA_VERSION, ToolDiscoveryMode};
 use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::permissions::NativeSandboxPolicy;
 use kat0_nexus_core::permissions::PermissionDecision;
-use kat0_nexus_core::session::TokenBudget;
 use kat0_nexus_mcp::{
     BrokerBindTarget, BrokerCredentialResolver, EnvCredentialProvider, McpPolicyEvaluator,
     PROGRESSIVE_CALL_TOOL, PROGRESSIVE_DESCRIBE_TOOL, PROGRESSIVE_SEARCH_TOOL,
@@ -72,18 +71,21 @@ async fn run_doctor(paths: &AppPaths, trace_wire: bool) -> Result<bool, CoreErro
     let health = store.health_check().await?;
     print_store_health(&paths.db_path, &health);
 
-    let budget = TokenBudget::new(config.context.max_handoff_tokens)?;
-    let _builder = HandoffBuilder::new(budget, config.context.deduplicate);
-    let _baseline = NoopCompressor;
     let compression = &config.context.compression;
     println!(
-        "[ok]   context: strategy={}, max_handoff_tokens={}, compression={} (engine={}, fallback={}, ref_window={})",
+        "[ok]   context: strategy={}, max_handoff_tokens={}, compression={}, fallback={}",
         config.context.strategy,
-        budget.max_tokens(),
+        config.context.max_handoff_tokens,
         compression.backend_for(compression.enabled).as_str(),
-        compression.engine,
         compression.fallback,
-        LLMLINGUA2_MULTILINGUAL_SPEC.max_sequence_tokens,
+    );
+    let policy = NativeSandboxPolicy::from_config(&config.permissions, false);
+    println!(
+        "[ok]   permissions: profile={}, approval={}, scope={}, mcp_scope={}",
+        policy.profile,
+        policy.approval_policy,
+        config.permissions.scope,
+        config.permissions.mcp.scope,
     );
 
     print_mcp_doctor_summary(&config);

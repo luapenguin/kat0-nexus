@@ -3,7 +3,7 @@
 //! Shared server state, session lifecycle types, and atomically initialized
 //! runtime [`Services`] for [`crate::AcpServer`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
@@ -21,7 +21,7 @@ use kat0_nexus_core::traits::PromptCompressor;
 use kat0_nexus_mcp::LocalMcpManager;
 use kat0_nexus_runtimes::{AgentRegistry, UnifiedCatalog};
 use kat0_nexus_store::AsyncSqliteStore;
-use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::sync::{Mutex, RwLock, oneshot};
 
 use crate::config_options::SessionSelection;
 use crate::elicitation::ElicitationBroker;
@@ -88,6 +88,13 @@ impl TurnLifecycle {
 }
 
 #[derive(Debug)]
+pub(crate) struct QueuedPrompt {
+    pub(crate) turn_id: TurnId,
+    /// Taken when the prompt at the head of the queue may claim the turn.
+    pub(crate) ready: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Debug)]
 pub(crate) struct LogicalSessionState {
     pub(crate) cwd: CanonicalWorkspaceRoot,
     pub(crate) additional_roots: Vec<CanonicalWorkspaceRoot>,
@@ -97,8 +104,7 @@ pub(crate) struct LogicalSessionState {
     pub(crate) last_announced_model: Option<AnnouncedSessionState>,
     pub(crate) title_set_by_client: bool,
     pub(crate) lifecycle: TurnLifecycle,
-    pub(crate) turn_released: Arc<Notify>,
-    pub(crate) queued_prompts: usize,
+    pub(crate) queued_prompts: VecDeque<QueuedPrompt>,
     pub(crate) active_turn: Option<ActiveTurn>,
     #[cfg(feature = "acp-unstable-v2")]
     pub(crate) fork_cursors: HashMap<String, EventId>,
@@ -120,8 +126,7 @@ impl LogicalSessionState {
             last_announced_model: None,
             title_set_by_client,
             lifecycle: TurnLifecycle::Idle,
-            turn_released: Arc::new(Notify::new()),
-            queued_prompts: 0,
+            queued_prompts: VecDeque::new(),
             active_turn: None,
             #[cfg(feature = "acp-unstable-v2")]
             fork_cursors: HashMap::new(),
@@ -235,7 +240,7 @@ impl ServerState {
 }
 
 pub(super) fn build_configured_compressor(config: &NexusConfig) -> Arc<dyn PromptCompressor> {
-    match config.context.compression.backend {
+    match config.context.compression.backend_for(true) {
         CompressionBackend::Lexical => Arc::new(Llmlingua2Compressor::local_default()),
         // `NexusConfig::validate` rejects `Reference` before a server is built.
         CompressionBackend::Noop | CompressionBackend::Reference => Arc::new(NoopCompressor),

@@ -4,14 +4,21 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-19
+
 ### Security
+- Require a durable permission audit before allowing workspace writes or terminal commands other than read-only Git queries.
+- Tighten Git and development command classification, and disable repository-configured helpers for sandboxed Git queries.
 - A `payload_ref` resolves only in sessions that stored the payload or were forked from one that did. Quoting another session's hash in a message no longer grants access to it, neither through `resolve_payload_ref` nor in handoffs.
 
 ### Changed
 - The SQLite schema moves to v9. Existing databases are upgraded in one transaction when first opened and can no longer be opened by earlier versions. Migration preserves legacy events and blobs. Legacy payload references remain visible in history, and resolving them requires a recorded ownership link. V8 stored no such links.
 - Handoffs read only the events after the checkpoint. The tokens saved by a checkpoint are now estimated from the size of the confirmed history.
+- Validate unsupported configuration values and honor per-runtime `discover_models` settings.
 
 ### Fixed
+- Report degraded handoff searches and payload lookups with redacted diagnostics.
+- Drain completed prompt tasks, serve queued prompts in FIFO order, and bound JSON traversals used for redaction and sanitization.
 - Sessions with more than 10,000 events are no longer truncated in handoffs, `session/load`, `/nexus-handoff`, or `kat0-nexus session show`.
 - A new plan replaces the previous one completely, an empty plan clears it, and steps keep their numeric order.
 - `session/fork` at an earlier event restores the plan that was in force at that event instead of the latest one.

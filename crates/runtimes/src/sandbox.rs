@@ -15,7 +15,7 @@ use std::time::Duration;
 use cap_std::fs::Dir;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::permissions::{
-    CanonicalWorkspaceRoot, targets_git_metadata, targets_personal_credentials,
+    CanonicalWorkspaceRoot, git_read_subcommand, targets_git_metadata, targets_personal_credentials,
 };
 use kat0_nexus_core::runtime::MediatedCommandOutput;
 use tokio::sync::mpsc;
@@ -358,6 +358,23 @@ impl WorkspaceSandbox {
         max_output_bytes: usize,
         chunk_tx: Option<mpsc::Sender<String>>,
     ) -> Result<MediatedCommandOutput, CoreError> {
+        let mut hardened_args;
+        let args = if command
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.trim() == "git")
+            && let Some(index) = git_read_subcommand(args)
+        {
+            hardened_args = crate::workspace::hardened_git_prefix();
+            hardened_args.extend_from_slice(&args[..=index]);
+            if matches!(args[index].as_str(), "diff" | "log" | "show") {
+                hardened_args.extend(["--no-ext-diff", "--no-textconv"].map(str::to_owned));
+            }
+            hardened_args.extend_from_slice(&args[index + 1..]);
+            &hardened_args
+        } else {
+            args
+        };
         let proc = ManagedProcess::spawn_with_policy(ProcessSpawnSpec {
             program: command,
             args,

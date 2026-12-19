@@ -90,7 +90,24 @@ impl std::fmt::Debug for WorkspacePermissionManager {
     }
 }
 
+fn requires_permission_audit(operation: &OperationKind, category: OperationCategory) -> bool {
+    matches!(operation, OperationKind::FilesystemWrite { .. })
+        || (matches!(operation, OperationKind::TerminalCommand { .. })
+            && category != OperationCategory::GitRead)
+}
+
 impl WorkspacePermissionManager {
+    async fn record_audit(&self, mut record: PermissionAuditRecord) -> bool {
+        record.action = self.redactor.redact(&record.action);
+        match self.store.record_permission_audit(record).await {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(error = %self.redactor.redact(&err.to_string()), "permission audit persistence failed");
+                false
+            }
+        }
+    }
+
     /// Creates a new [`WorkspacePermissionManager`] backed by `init.store` and `init.rpc`.
     #[must_use]
     pub(crate) fn new(init: PermissionManagerInit) -> Self {
@@ -254,16 +271,14 @@ impl WorkspacePermissionManager {
         if persisted_removed {
             removed_any = true;
         }
-        let _ = self
-            .store
-            .record_permission_audit(PermissionAuditRecord {
-                audit_id: None,
-                workspace_root: root.clone(),
-                action: "workspace_hot_revoke".to_owned(),
-                scope: "revoked".to_owned(),
-                recorded_at_ms: now_epoch_ms(),
-            })
-            .await;
+        self.record_audit(PermissionAuditRecord {
+            audit_id: None,
+            workspace_root: root.clone(),
+            action: "workspace_hot_revoke".to_owned(),
+            scope: "revoked".to_owned(),
+            recorded_at_ms: now_epoch_ms(),
+        })
+        .await;
         Ok(removed_any)
     }
 
@@ -281,19 +296,17 @@ impl WorkspacePermissionManager {
 
         let root_unicode = audit_text_for_confusables(root.as_str());
         if root_unicode.is_denied() {
-            let _ = self
-                .store
-                .record_permission_audit(PermissionAuditRecord {
-                    audit_id: None,
-                    workspace_root: root.clone(),
-                    action: format!(
-                        "{}:unicode_confusable_denied:workspace_root",
-                        runtime_id.as_str()
-                    ),
-                    scope: PermissionDecision::Deny.as_str().to_owned(),
-                    recorded_at_ms: now_epoch_ms(),
-                })
-                .await;
+            self.record_audit(PermissionAuditRecord {
+                audit_id: None,
+                workspace_root: root.clone(),
+                action: format!(
+                    "{}:unicode_confusable_denied:workspace_root",
+                    runtime_id.as_str()
+                ),
+                scope: PermissionDecision::Deny.as_str().to_owned(),
+                recorded_at_ms: now_epoch_ms(),
+            })
+            .await;
             return Ok(Some(TrustScope::Denied));
         }
 
@@ -377,16 +390,14 @@ impl WorkspacePermissionManager {
                         .write()
                         .await
                         .insert((session_id.clone(), root.clone()), scope);
-                    let _ = self
-                        .store
-                        .record_permission_audit(PermissionAuditRecord {
-                            audit_id: None,
-                            workspace_root: root.clone(),
-                            action: format!("workspace_trust:{}", runtime_id.as_str()),
-                            scope: scope.as_str().to_owned(),
-                            recorded_at_ms: now_epoch_ms(),
-                        })
-                        .await;
+                    self.record_audit(PermissionAuditRecord {
+                        audit_id: None,
+                        workspace_root: root.clone(),
+                        action: format!("workspace_trust:{}", runtime_id.as_str()),
+                        scope: scope.as_str().to_owned(),
+                        recorded_at_ms: now_epoch_ms(),
+                    })
+                    .await;
                 }
                 TrustScope::Persistent => {
                     self.store
@@ -472,9 +483,8 @@ impl WorkspacePermissionManager {
             RequestPermissionOutcome::Cancelled | _ => PermissionDecision::Deny,
         };
 
-        let _ = self
-            .store
-            .record_permission_audit(PermissionAuditRecord {
+        let audited = self
+            .record_audit(PermissionAuditRecord {
                 audit_id: None,
                 workspace_root: root.clone(),
                 action: format!(
@@ -487,7 +497,11 @@ impl WorkspacePermissionManager {
             })
             .await;
 
-        decision
+        if !audited && requires_permission_audit(operation, category) {
+            PermissionDecision::Deny
+        } else {
+            decision
+        }
     }
 }
 
@@ -510,20 +524,18 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                     banner = ?unicode_audit.format_banner(),
                     "hard-denied operation containing Trojan Source bidi or invisible Unicode characters"
                 );
-                let _ = self
-                    .store
-                    .record_permission_audit(PermissionAuditRecord {
-                        audit_id: None,
-                        workspace_root,
-                        action: format!(
-                            "{}:unicode_confusable_denied:{}",
-                            runtime_id.as_str(),
-                            short_op_label(&operation)
-                        ),
-                        scope: PermissionDecision::Deny.as_str().to_owned(),
-                        recorded_at_ms: now_epoch_ms(),
-                    })
-                    .await;
+                self.record_audit(PermissionAuditRecord {
+                    audit_id: None,
+                    workspace_root,
+                    action: format!(
+                        "{}:unicode_confusable_denied:{}",
+                        runtime_id.as_str(),
+                        short_op_label(&operation)
+                    ),
+                    scope: PermissionDecision::Deny.as_str().to_owned(),
+                    recorded_at_ms: now_epoch_ms(),
+                })
+                .await;
                 return Ok(PermissionDecision::Deny);
             }
             let unicode_warning = unicode_audit.format_banner();
@@ -571,19 +583,17 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                         })
                     };
                     if !anc_owns_root {
-                        let _ = self
-                            .store
-                            .record_permission_audit(PermissionAuditRecord {
-                                audit_id: None,
-                                workspace_root: effective_root,
-                                action: format!(
-                                    "{}:subagent_root_escalation_denied",
-                                    runtime_id.as_str()
-                                ),
-                                scope: PermissionDecision::Deny.as_str().to_owned(),
-                                recorded_at_ms: now_epoch_ms(),
-                            })
-                            .await;
+                        self.record_audit(PermissionAuditRecord {
+                            audit_id: None,
+                            workspace_root: effective_root,
+                            action: format!(
+                                "{}:subagent_root_escalation_denied",
+                                runtime_id.as_str()
+                            ),
+                            scope: PermissionDecision::Deny.as_str().to_owned(),
+                            recorded_at_ms: now_epoch_ms(),
+                        })
+                        .await;
                         return Ok(PermissionDecision::Deny);
                     }
 
@@ -592,19 +602,17 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                         anc_trust,
                         Some(TrustScope::Session | TrustScope::Persistent)
                     ) {
-                        let _ = self
-                            .store
-                            .record_permission_audit(PermissionAuditRecord {
-                                audit_id: None,
-                                workspace_root: effective_root,
-                                action: format!(
-                                    "{}:subagent_parent_untrusted_denied",
-                                    runtime_id.as_str()
-                                ),
-                                scope: PermissionDecision::Deny.as_str().to_owned(),
-                                recorded_at_ms: now_epoch_ms(),
-                            })
-                            .await;
+                        self.record_audit(PermissionAuditRecord {
+                            audit_id: None,
+                            workspace_root: effective_root,
+                            action: format!(
+                                "{}:subagent_parent_untrusted_denied",
+                                runtime_id.as_str()
+                            ),
+                            scope: PermissionDecision::Deny.as_str().to_owned(),
+                            recorded_at_ms: now_epoch_ms(),
+                        })
+                        .await;
                         return Ok(PermissionDecision::Deny);
                     }
 
@@ -655,16 +663,14 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                     ),
                     None => format!("{}:{}", runtime_id.as_str(), eval.category.as_str()),
                 };
-                let _ = self
-                    .store
-                    .record_permission_audit(PermissionAuditRecord {
-                        audit_id: None,
-                        workspace_root: effective_root,
-                        action: audit_action,
-                        scope: PermissionDecision::Deny.as_str().to_owned(),
-                        recorded_at_ms: now_epoch_ms(),
-                    })
-                    .await;
+                self.record_audit(PermissionAuditRecord {
+                    audit_id: None,
+                    workspace_root: effective_root,
+                    action: audit_action,
+                    scope: PermissionDecision::Deny.as_str().to_owned(),
+                    recorded_at_ms: now_epoch_ms(),
+                })
+                .await;
                 return Ok(PermissionDecision::Deny);
             }
 
@@ -716,9 +722,8 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                 ),
                 None => format!("{}:{}", runtime_id.as_str(), eval.category.as_str()),
             };
-            let _ = self
-                .store
-                .record_permission_audit(PermissionAuditRecord {
+            let audited = self
+                .record_audit(PermissionAuditRecord {
                     audit_id: None,
                     workspace_root: effective_root,
                     action: audit_action,
@@ -727,6 +732,9 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                 })
                 .await;
 
+            if !audited && requires_permission_audit(&operation, eval.category) {
+                return Ok(PermissionDecision::Deny);
+            }
             Ok(final_decision)
         })
     }
@@ -791,16 +799,14 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                 .resolve_effective_root(&session_id, &workspace_root, &path)
                 .await;
             if targets_git_metadata(&path) {
-                let _ = self
-                    .store
-                    .record_permission_audit(PermissionAuditRecord {
-                        audit_id: None,
-                        workspace_root: effective_root,
-                        action: format!("{}:git_metadata_write_blocked", runtime_id.as_str()),
-                        scope: PermissionDecision::Deny.as_str().to_owned(),
-                        recorded_at_ms: now_epoch_ms(),
-                    })
-                    .await;
+                self.record_audit(PermissionAuditRecord {
+                    audit_id: None,
+                    workspace_root: effective_root,
+                    action: format!("{}:git_metadata_write_blocked", runtime_id.as_str()),
+                    scope: PermissionDecision::Deny.as_str().to_owned(),
+                    recorded_at_ms: now_epoch_ms(),
+                })
+                .await;
                 return Err(CoreError::PermissionDenied(format!(
                     "write denied for protected Git metadata path '{path}'"
                 )));
@@ -809,16 +815,14 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
             // (`x -> .git/hooks/post-checkout` or `x -> Cargo.lock`) cannot bypass
             // `.git` write protection or declarative `fs_write` deny globs.
             if path_contains_symlink_under_root(&effective_root, &path) {
-                let _ = self
-                    .store
-                    .record_permission_audit(PermissionAuditRecord {
-                        audit_id: None,
-                        workspace_root: effective_root,
-                        action: format!("{}:symlink_write_blocked", runtime_id.as_str()),
-                        scope: PermissionDecision::Deny.as_str().to_owned(),
-                        recorded_at_ms: now_epoch_ms(),
-                    })
-                    .await;
+                self.record_audit(PermissionAuditRecord {
+                    audit_id: None,
+                    workspace_root: effective_root,
+                    action: format!("{}:symlink_write_blocked", runtime_id.as_str()),
+                    scope: PermissionDecision::Deny.as_str().to_owned(),
+                    recorded_at_ms: now_epoch_ms(),
+                })
+                .await;
                 return Err(CoreError::PermissionDenied(format!(
                     "write denied through symlink path '{path}'"
                 )));
@@ -890,31 +894,6 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                     "command denied: '{command}'"
                 )));
             }
-
-            let args = if self.permissions_cfg.profile == "read-only" && command == "git" {
-                let mut safe_args = [
-                    "--no-optional-locks",
-                    "--no-pager",
-                    "-c",
-                    "core.fsmonitor=false",
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "diff.external=",
-                ]
-                .map(str::to_owned)
-                .to_vec();
-                let diff_options = args
-                    .first()
-                    .is_some_and(|arg| matches!(arg.as_str(), "diff" | "log" | "show"));
-                safe_args.extend(args);
-                if diff_options {
-                    safe_args.extend(["--no-ext-diff", "--no-textconv"].map(str::to_owned));
-                }
-                safe_args
-            } else {
-                args
-            };
 
             let seq = self.prompt_seq.fetch_add(1, Ordering::Relaxed);
             let call_id = format!("sandbox-cmd-{seq}");
@@ -1116,5 +1095,141 @@ fn short_op_label(operation: &OperationKind) -> String {
         OperationKind::FilesystemWrite { .. } => "fs_write".to_owned(),
         OperationKind::TerminalCommand { command, .. } => format!("cmd:{command}"),
         OperationKind::McpTool { tool_name, .. } => format!("mcp:{tool_name}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Write};
+    use std::sync::Mutex;
+
+    use tracing::instrument::WithSubscriber;
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|_| io::Error::other("log capture lock poisoned"))?
+                .write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_storage_failure_blocks_mutations_and_redacts_the_warning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+        let db_path = temp.path().join("audit.sqlite");
+        let store = AsyncSqliteStore::open(&db_path).await?;
+        let redactor = SharedRedactor::default();
+        redactor.register("stage5-injected-audit-secret".into());
+        let connection = rusqlite::Connection::open(db_path)?;
+        connection.execute_batch(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON permission_audit
+             BEGIN SELECT RAISE(ABORT, 'stage5-injected-audit-secret'); END;",
+        )?;
+        let (out_tx, _out_rx) = mpsc::channel(1);
+        let rpc = Arc::new(OutboundClientRpc::new(out_tx.clone()));
+        let client_capabilities = Arc::new(RwLock::new(NegotiatedClientCapabilities::default()));
+        let elicitation_broker = Arc::new(ElicitationBroker::new(
+            Arc::clone(&rpc),
+            out_tx.clone(),
+            Arc::clone(&client_capabilities),
+            redactor.clone(),
+        ));
+        let manager = WorkspacePermissionManager::new(PermissionManagerInit {
+            permissions_cfg: PermissionsConfig::default(),
+            workspace_cfg: WorkspaceConfig::default(),
+            limits: PayloadLimits::default(),
+            store,
+            redactor,
+            rpc,
+            out_tx,
+            client_capabilities,
+            client_fs: None,
+            elicitation_broker,
+        });
+
+        let session_id = SessionId::new("audit-test")?;
+        let runtime_id = RuntimeId::new("audit-test")?;
+        manager
+            .session_trusts
+            .write()
+            .await
+            .insert((session_id.clone(), root.clone()), TrustScope::Session);
+        let logs = CapturedLogs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || writer.clone())
+            .finish();
+        async {
+            let write = manager
+                .write_file(
+                    session_id.clone(),
+                    root.clone(),
+                    runtime_id.clone(),
+                    "blocked.txt".to_owned(),
+                    "would mutate the workspace".to_owned(),
+                )
+                .await;
+            assert!(matches!(write, Err(CoreError::PermissionDenied(_))));
+            assert!(!temp.path().join("blocked.txt").exists());
+
+            let cmd = manager
+                .run_command(
+                    session_id.clone(),
+                    root.clone(),
+                    runtime_id.clone(),
+                    "cargo".to_owned(),
+                    vec!["check".to_owned()],
+                )
+                .await;
+            assert!(matches!(cmd, Err(CoreError::PermissionDenied(_))));
+
+            let read = manager
+                .authorize_operation(
+                    session_id,
+                    root,
+                    runtime_id,
+                    OperationKind::TerminalCommand {
+                        command: "git".to_owned(),
+                        args: vec!["status".to_owned()],
+                    },
+                    PermissionDecision::Allow,
+                )
+                .await?;
+            assert_eq!(read, PermissionDecision::Allow);
+            Ok::<_, CoreError>(())
+        }
+        .with_subscriber(subscriber)
+        .await?;
+        let captured = logs
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("log capture lock poisoned"))?;
+        let captured = std::str::from_utf8(&captured)?;
+        assert_eq!(
+            captured
+                .matches("permission audit persistence failed")
+                .count(),
+            3
+        );
+        assert!(captured.contains("[REDACTED]"), "{captured}");
+        assert!(
+            !captured.contains("stage5-injected-audit-secret"),
+            "{captured}"
+        );
+        Ok(())
     }
 }
