@@ -16,16 +16,17 @@ permissions:
   contents: read
 
 env:
-  KAT0_VERSION: "0.24.0"
+  KAT0_VERSION: "0.24.1"
   KAT0_REPO: "luapenguin/kat0-pipeline"
   KAT0_WORKFLOW: "kat0-pipeline.toml"
+  KAT0_SHA256: "31a688ee4ef94252c35c60d340c0621f0cdb06873c73dc40a469b0d45e1423a8"
 
 jobs:
   pipeline:
     name: Run kat0-pipeline
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6.0.3
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
       - name: Install kat0-pipeline on Linux (SHA-256 verified)
         shell: bash
@@ -42,8 +43,7 @@ jobs:
           trap 'rm -rf "${tmpdir}"' EXIT
           cd "${tmpdir}"
           curl -fsSL "${base_url}/${archive}" -o "${archive}"
-          curl -fsSL "${base_url}/SHA256SUMS.txt" -o SHA256SUMS.txt
-          grep " ${archive}$" SHA256SUMS.txt | sha256sum -c -
+          printf '%s  %s\n' "${KAT0_SHA256}" "${archive}" | sha256sum -c -
           tar -xzf "${archive}" kat0-pipeline
           install -m 0755 kat0-pipeline "${RUNNER_TEMP}/kat0-pipeline"
           echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"

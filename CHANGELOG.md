@@ -4,6 +4,9 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+### Changed
+- Updated local verification and GitHub Actions to `kat0-pipeline` 0.24.1.
+
 ## [0.1.3] - 2026-12-19
 
 ### Changed

@@ -81,8 +81,8 @@ jobs:
       - name: Install kat0-pipeline (SHA-256 verified)
         shell: bash
         env:
-          KAT0_VERSION: '0.24.0'
-          KAT0_SHA256: '541cc740f65ebb0ba60a7f6be1af740fcaa3cdd26eaa67f375fb64f8822bd8c1'
+          KAT0_VERSION: '0.24.1'
+          KAT0_SHA256: '31a688ee4ef94252c35c60d340c0621f0cdb06873c73dc40a469b0d45e1423a8'
         run: |
           set -euo pipefail
           archive="kat0-pipeline-v${KAT0_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
