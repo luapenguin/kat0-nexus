@@ -26,6 +26,55 @@ use crate::support::fake_acp_client::{
 use crate::support::mock_runtime::{build_multi_runtime_adapters, build_test_server};
 
 #[tokio::test]
+async fn read_only_profile_denies_mediated_writes_in_a_trusted_workspace() -> TestResult<()> {
+    let workspace = TempDir::new()?;
+    let root = workspace.path().canonicalize()?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    store
+        .set_workspace_trust(
+            CanonicalWorkspaceRoot::new(root.to_str().ok_or("invalid workspace path")?)?,
+            TrustScope::Persistent,
+            1_000,
+        )
+        .await?;
+    let (codex, _agy) = build_multi_runtime_adapters()?;
+    let mut config = NexusConfig::default();
+    config.permissions.profile = "read-only".to_owned();
+    let server = build_test_server(
+        config,
+        store,
+        vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+        SecretRedactor::new(),
+        false,
+    )
+    .await?;
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    client.initialize().await?;
+    let session = client.session_new(&root, json!([])).await?;
+    let session_id = session["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?;
+    let target = root.join("output.txt");
+    codex.set_mediated_fs_action(Some(MockFsAction::Write {
+        path: target.to_str().ok_or("invalid target path")?.to_owned(),
+        content: "test content".to_owned(),
+    }));
+    let id = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "write output"}]
+            }),
+        )
+        .await?;
+    let (response, _) = client.read_until_response(id, DEFAULT_IO_TIMEOUT).await?;
+    assert!(response.get("error").is_some(), "{response}");
+    assert!(!target.exists());
+    client.close_and_join().await
+}
+
+#[tokio::test]
 async fn stage6_multi_root_additional_directories_isolation_cap_and_selective_revoke()
 -> TestResult<()> {
     let root_a = TempDir::new()?;
@@ -515,6 +564,60 @@ async fn stage6_subagents_cap_privilege_intersection_and_cascading_cancel_close(
         .await?;
     assert!(close_resp.get("result").is_some());
 
+    let parent_of_workspace = TempDir::new()?;
+    let nested_root = parent_of_workspace.path().join("nested");
+    std::fs::create_dir(&nested_root)?;
+    let nested_session = client.session_new(&nested_root, json!([])).await?;
+    let nested_id = nested_session["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing nested session")?;
+    let _ = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
+    let child_request = client
+        .send_request_raw(
+            "_nexus/subagent/spawn",
+            json!({"parentSessionId": nested_id}),
+        )
+        .await?;
+    let (child_response, _) = client
+        .read_until_response(child_request, DEFAULT_IO_TIMEOUT)
+        .await?;
+    let child_id = child_response["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing nested subagent")?;
+    let _ = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
+    let blocked_child = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": child_id,
+                "prompt": [{"type": "text", "text": "nested subagent turn"}]
+            }),
+        )
+        .await?;
+    tokio::time::timeout(DEFAULT_IO_TIMEOUT, turn_started.notified()).await?;
+    let initial_cancels = codex.cancel_calls();
+    client
+        .send_notification(
+            "_nexus/workspace/revoke",
+            json!({
+                "workspaceRoot": parent_of_workspace.path().canonicalize()?
+            }),
+        )
+        .await?;
+    codex.release_cancelled_turn();
+    let (response, _) = client
+        .read_until_response(blocked_child, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert_eq!(response["result"]["stopReason"], "cancelled");
+    assert!(codex.cancel_calls() > initial_cancels);
+    let close_nested = client
+        .send_request_raw("session/close", json!({"sessionId": nested_id}))
+        .await?;
+    let (response, _) = client
+        .read_until_response(close_nested, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert!(response.get("result").is_some());
+
     // Open a probe session -> active_in_memory=1 proves parent + both children were closed.
     let probe_resp = client.session_new(root_a.path(), json!([])).await?;
     let probe_id = probe_resp["result"]["sessionId"]
@@ -736,7 +839,7 @@ fn stage6_acp_registry_manifest_validates_schema_icon_and_sha256_coherence() -> 
             .is_some_and(|u| u.ends_with("/LICENSE"))
     );
 
-    // Must use native binary distribution only (no npx/uvx) across darwin, linux, windows.
+    // Must use native binary distribution only (no npx/uvx) across macOS and Linux.
     let dist = agent["distribution"]
         .as_object()
         .ok_or("missing distribution object")?;
@@ -745,12 +848,12 @@ fn stage6_acp_registry_manifest_validates_schema_icon_and_sha256_coherence() -> 
     let binary = dist["binary"]
         .as_object()
         .ok_or("missing distribution.binary")?;
+    assert_eq!(binary.len(), 4);
     for required_target in [
         "darwin-aarch64",
         "darwin-x86_64",
         "linux-aarch64",
         "linux-x86_64",
-        "windows-x86_64",
     ] {
         let entry = binary
             .get(required_target)

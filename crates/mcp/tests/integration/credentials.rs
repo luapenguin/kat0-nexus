@@ -6,12 +6,15 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use kat0_nexus_core::config::{McpAccessMode, McpServerConfig, McpServerRole, NexusConfig};
-use kat0_nexus_core::mcp::McpServerInjection;
+use kat0_nexus_core::mcp::{McpServerInjection, McpToolGrant};
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision};
 use kat0_nexus_core::redaction::SharedRedactor;
+use kat0_nexus_core::session::SessionId;
 use kat0_nexus_mcp::{
     BrokerCredentialResolver, DenyOnAskPrompter, LocalMcpManager, LocalMcpStartOptions,
     McpPermissionPrompter, NoopToolEventRecorder, ToolEventRecorder,
 };
+use kat0_nexus_store::AsyncSqliteStore;
 use secrecy::ExposeSecret;
 use serde_json::json;
 use tempfile::TempDir;
@@ -155,9 +158,10 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
         },
     );
 
+    let store = AsyncSqliteStore::open_in_memory().await?;
     let (broker_mgr, broker_report) = LocalMcpManager::start(LocalMcpStartOptions {
         config: &broker_cfg,
-        store: None,
+        store: Some(Arc::new(store.clone())),
         redactor: &redactor,
         credential_resolver: &resolver,
         prompter,
@@ -188,6 +192,78 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
         }
     }
     assert_eq!(redactor.redact(hub_secret), "[REDACTED]");
+    let workspace_a = CanonicalWorkspaceRoot::new("/workspace-a")?;
+    let workspace_a_nested = CanonicalWorkspaceRoot::new("/workspace-a/nested")?;
+    let workspace_b = CanonicalWorkspaceRoot::new("/workspace-b")?;
+    let tool = "mcphub/read".to_owned();
+    for workspace_root in [&workspace_a, &workspace_b] {
+        store
+            .set_mcp_tool_grant(McpToolGrant {
+                workspace_root: workspace_root.clone(),
+                tool_name: tool.clone(),
+                decision: PermissionDecision::Allow,
+                updated_at_ms: 1,
+            })
+            .await?;
+    }
+    let session_a = broker_mgr
+        .injections_for_session(SessionId::new("a")?, workspace_a.clone())
+        .await?;
+    let session_a_nested = broker_mgr
+        .injections_for_session(SessionId::new("a-nested")?, workspace_a_nested)
+        .await?;
+    let session_b = broker_mgr
+        .injections_for_session(SessionId::new("b")?, workspace_b.clone())
+        .await?;
+
+    broker_mgr.revoke_workspace(&workspace_a).await?;
+
+    let session_c = broker_mgr
+        .injections_for_session(SessionId::new("c")?, workspace_b.clone())
+        .await?;
+    let http = reqwest::Client::new();
+    for (injections, expected) in [
+        (session_a, reqwest::StatusCode::UNAUTHORIZED),
+        (session_a_nested, reqwest::StatusCode::UNAUTHORIZED),
+        (session_b, reqwest::StatusCode::OK),
+        (session_c, reqwest::StatusCode::OK),
+    ] {
+        let [
+            McpServerInjection::LoopbackHttp {
+                url,
+                ephemeral_session_token: Some(token),
+                ..
+            },
+        ] = injections.as_slice()
+        else {
+            return Err("missing scoped HTTP injection".into());
+        };
+        let response = http
+            .post(url)
+            .bearer_auth(token.expose_secret())
+            .header("accept", "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "1" }
+                }
+            }))
+            .send()
+            .await?;
+        assert_eq!(response.status(), expected);
+    }
+    assert!(
+        store
+            .get_mcp_tool_grant(workspace_a, tool.clone())
+            .await?
+            .is_none()
+    );
+    assert!(store.get_mcp_tool_grant(workspace_b, tool).await?.is_some());
+
     broker_mgr.shutdown().await;
     Ok(())
 }

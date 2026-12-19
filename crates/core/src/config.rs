@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::mcp::validate_local_http_url;
 use crate::permissions::{PermissionDecision, has_shell_metacharacters, is_shell_program};
-use crate::rules::PermissionRuleSet;
+use crate::rules::{PermissionRule, PermissionRuleSet};
 
 /// Upper bound on configured parallel subagent concurrency (`orchestrator.max_parallel_agents`).
 const MAX_PARALLEL_AGENTS_CAP: usize = 64;
@@ -129,6 +129,12 @@ impl NexusConfig {
                     .to_owned(),
             ));
         }
+        if !self.session.persist_history {
+            return Err(CoreError::InvalidConfig(
+                "session.persist_history must be true because diskless sessions are unsupported"
+                    .to_owned(),
+            ));
+        }
         if self.session.max_queued_prompts > 4 {
             return Err(CoreError::InvalidConfig(format!(
                 "session.max_queued_prompts must be in 0..=4, got {}",
@@ -175,6 +181,19 @@ impl NexusConfig {
                 "permissions.profile must be 'workspace-write' or 'read-only', got '{}'",
                 self.permissions.profile
             )));
+        }
+        if self.permissions.profile == "read-only"
+            && self
+                .permissions
+                .rules
+                .allow
+                .iter()
+                .any(|rule| matches!(rule, PermissionRule::FsWrite { .. }))
+        {
+            return Err(CoreError::InvalidConfig(
+                "permissions.profile = 'read-only' conflicts with an allow rule for fs_write"
+                    .to_owned(),
+            ));
         }
         if !self.agents.contains_key(&self.orchestrator.default_agent) {
             return Err(CoreError::InvalidConfig(format!(
@@ -395,7 +414,7 @@ pub struct SessionConfig {
     /// Persistence backend (`sqlite`).
     #[serde(default = "default_sqlite")]
     pub backend: String,
-    /// Persist original append-only history locally.
+    /// Persist original append-only history locally. Must be enabled.
     #[serde(default = "default_true")]
     pub persist_history: bool,
     /// Enable cross-runtime context handoffs.
@@ -1301,6 +1320,23 @@ mod tests {
         let reparsed = NexusConfig::from_toml_str(&serialized)?;
         assert_eq!(cfg, reparsed);
         Ok(())
+    }
+
+    #[test]
+    fn rejects_diskless_history_and_read_only_write_rules() {
+        assert!(NexusConfig::from_toml_str("[session]\npersist_history = false").is_err());
+        assert!(
+            NexusConfig::from_toml_str(
+                r#"
+[permissions]
+profile = "read-only"
+[[permissions.rules.allow]]
+kind = "fs_write"
+glob = "**"
+"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

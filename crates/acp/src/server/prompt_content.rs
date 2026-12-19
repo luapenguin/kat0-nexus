@@ -4,12 +4,15 @@
 //! cryptographic session nonce helpers.
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use agent_client_protocol::v1::schema::{ContentBlock, EmbeddedResourceResource};
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::jsonrpc::{ERR_INVALID_PARAMS, JsonRpcError};
-use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nexus_core::permissions::{
+    CanonicalWorkspaceRoot, WorkspaceRootSet, targets_personal_credentials,
+};
 use kat0_nexus_core::redaction::SecretRedactor;
 use kat0_nexus_core::runtime::{
     MAX_PROMPT_IMAGES, MAX_PROMPT_RESOURCES, PromptImage, PromptResource, extract_file_uri_path,
@@ -17,7 +20,7 @@ use kat0_nexus_core::runtime::{
 
 pub(super) async fn extract_prompt_content(
     blocks: &[ContentBlock],
-    cwd: &CanonicalWorkspaceRoot,
+    roots: &WorkspaceRootSet,
     redactor: &SecretRedactor,
 ) -> Result<(String, Vec<PromptImage>, Vec<PromptResource>), JsonRpcError> {
     let mut text_parts = Vec::new();
@@ -41,7 +44,7 @@ pub(super) async fn extract_prompt_content(
                 ensure_resource_capacity(&resources)?;
                 match &embedded.resource {
                     EmbeddedResourceResource::TextResourceContents(text_res) => {
-                        validate_resource_uri_inside_workspace(&text_res.uri, cwd).await?;
+                        validate_resource_uri_inside_workspace(&text_res.uri, roots).await?;
                         let redacted_body = redactor.redact(&text_res.text);
                         let validated = PromptResource::embedded_text(
                             &text_res.uri,
@@ -61,7 +64,7 @@ pub(super) async fn extract_prompt_content(
             }
             ContentBlock::ResourceLink(link) => {
                 ensure_resource_capacity(&resources)?;
-                validate_resource_uri_inside_workspace(&link.uri, cwd).await?;
+                validate_resource_uri_inside_workspace(&link.uri, roots).await?;
                 let validated =
                     PromptResource::resource_link(&link.name, &link.uri, link.mime_type.clone())
                         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
@@ -85,7 +88,7 @@ fn ensure_resource_capacity(resources: &[PromptResource]) -> Result<(), JsonRpcE
 
 async fn validate_resource_uri_inside_workspace(
     uri: &str,
-    cwd: &CanonicalWorkspaceRoot,
+    roots: &WorkspaceRootSet,
 ) -> Result<(), JsonRpcError> {
     let Some(path) = extract_file_uri_path(uri)
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?
@@ -103,47 +106,58 @@ async fn validate_resource_uri_inside_workspace(
         ));
     }
 
-    let resolved = if tokio::fs::try_exists(&path).await.unwrap_or(false) {
-        tokio::fs::canonicalize(&path).await.map_err(|err| {
-            JsonRpcError::new(
-                ERR_INVALID_PARAMS,
-                format!("failed to canonicalize embedded resource '{uri}': {err}"),
-            )
-        })?
-    } else if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
-        if tokio::fs::try_exists(parent).await.unwrap_or(false) {
-            tokio::fs::canonicalize(parent)
-                .await
-                .map_err(|err| {
-                    JsonRpcError::new(
-                        ERR_INVALID_PARAMS,
-                        format!("failed to canonicalize parent for '{uri}': {err}"),
-                    )
-                })?
-                .join(file_name)
-        } else {
-            path
-        }
-    } else {
-        path
-    };
-
+    let resolved = resolve_resource_path(&path).await.map_err(|err| {
+        JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            format!("failed to resolve embedded resource: {err}"),
+        )
+    })?;
+    let path_str = path.to_str().ok_or_else(|| {
+        JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            "embedded resource path is not valid UTF-8",
+        )
+    })?;
     let resolved_str = resolved.to_str().ok_or_else(|| {
         JsonRpcError::new(
             ERR_INVALID_PARAMS,
             "embedded resource path is not valid UTF-8",
         )
     })?;
-    if !cwd.strictly_contains_lexical(resolved_str) {
+    if targets_personal_credentials(path_str) || targets_personal_credentials(resolved_str) {
         return Err(JsonRpcError::new(
             ERR_INVALID_PARAMS,
-            format!(
-                "embedded resource '{uri}' resolves outside authorized workspace '{}'",
-                cwd.as_str()
-            ),
+            "embedded resource targets a protected credential path",
+        ));
+    }
+    if roots.resolve_owning_root(resolved_str).is_none() {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            format!("embedded resource '{uri}' resolves outside authorized workspace"),
         ));
     }
     Ok(())
+}
+
+async fn resolve_resource_path(path: &Path) -> io::Result<PathBuf> {
+    for ancestor in path.ancestors() {
+        match tokio::fs::symlink_metadata(ancestor).await {
+            Ok(metadata) => {
+                let resolved = tokio::fs::canonicalize(ancestor).await?;
+                if ancestor == path {
+                    return Ok(resolved);
+                }
+                if !metadata.is_dir() && !tokio::fs::metadata(&resolved).await?.is_dir() {
+                    return Err(io::Error::from(io::ErrorKind::NotADirectory));
+                }
+                let suffix = path.strip_prefix(ancestor).map_err(io::Error::other)?;
+                return Ok(resolved.join(suffix));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::NotFound))
 }
 
 pub(super) fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
@@ -191,4 +205,65 @@ pub(crate) fn random_session_nonce() -> Result<String, CoreError> {
         let _ = write!(&mut out, "{b:02x}");
     }
     Ok(out)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resources_require_authorized_roots_and_non_credential_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let primary_dir = tempfile::tempdir()?;
+        let primary = primary_dir.path().canonicalize()?;
+        let extra_dir = tempfile::tempdir()?;
+        let extra = extra_dir.path().canonicalize()?;
+        let outside_dir = tempfile::tempdir()?;
+        let outside = outside_dir.path().canonicalize()?;
+        std::os::unix::fs::symlink(&outside, primary.join("outside"))?;
+        std::fs::write(primary.join(".env"), "test fixture")?;
+        std::os::unix::fs::symlink(".env", primary.join("config"))?;
+        let roots = WorkspaceRootSet::new(
+            CanonicalWorkspaceRoot::new(primary.to_str().ok_or("invalid UTF-8")?)?,
+            vec![CanonicalWorkspaceRoot::new(
+                extra.to_str().ok_or("invalid UTF-8")?,
+            )?],
+        )?;
+
+        let alias_parent = tempfile::tempdir()?;
+        let alias_primary = alias_parent.path().join("primary-link");
+        std::os::unix::fs::symlink(&primary, &alias_primary)?;
+
+        for candidate in [
+            primary.join(".env"),
+            primary.join("config"),
+            primary.join("outside/missing/file.txt"),
+            alias_primary.join(".env"),
+            alias_primary.join("outside/missing/file.txt"),
+        ] {
+            assert!(
+                validate_resource_uri_inside_workspace(
+                    candidate.to_str().ok_or("invalid UTF-8")?,
+                    &roots
+                )
+                .await
+                .is_err()
+            );
+        }
+        for candidate in [
+            primary.join(".env.example"),
+            extra.join("src/missing.txt"),
+            alias_primary.join("src/missing.txt"),
+        ] {
+            assert!(
+                validate_resource_uri_inside_workspace(
+                    candidate.to_str().ok_or("invalid UTF-8")?,
+                    &roots
+                )
+                .await
+                .is_ok()
+            );
+        }
+        Ok(())
+    }
 }

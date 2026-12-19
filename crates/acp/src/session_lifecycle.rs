@@ -13,8 +13,8 @@ use kat0_nexus_core::mcp::summarize_client_mcp_server_names;
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, WorkspaceRootSet};
 use kat0_nexus_core::redaction::SecretRedactor;
 use kat0_nexus_core::session::{
-    EventId, MAX_LIST_PAGE_SIZE, OpaqueListCursor, RuntimeSessionStatus, SessionId, SessionTitle,
-    format_epoch_ms_iso8601,
+    EventId, MAX_LIST_PAGE_SIZE, OpaqueListCursor, RuntimeSessionStatus, SessionId, SessionSummary,
+    SessionTitle, format_epoch_ms_iso8601,
 };
 use kat0_nexus_core::time::now_epoch_ms;
 use kat0_nexus_runtimes::UnifiedCatalog;
@@ -29,6 +29,20 @@ use crate::server::{
     random_session_nonce,
 };
 use crate::updates::emit_usage_update;
+
+/// Requires a persisted workspace identity matching the requested canonical root.
+pub(crate) fn verify_session_workspace_root(
+    summary: &SessionSummary,
+    cwd: &CanonicalWorkspaceRoot,
+) -> Result<(), JsonRpcError> {
+    if summary.workspace_root.as_ref() == Some(cwd) {
+        return Ok(());
+    }
+    Err(JsonRpcError::new(
+        ERR_INVALID_PARAMS,
+        "session workspace does not match the requested cwd",
+    ))
+}
 
 /// Parses and validates optional ACP `additionalDirectories` into a bounded
 /// [`WorkspaceRootSet`] (`1` primary root + up to `MAX_ADDITIONAL_ROOTS = 8`
@@ -306,18 +320,7 @@ pub(crate) async fn handle_session_resume(
         ));
     };
 
-    if let Some(stored_root) = &summary.workspace_root
-        && stored_root != &cwd
-    {
-        return Err(JsonRpcError::new(
-            ERR_INVALID_PARAMS,
-            format!(
-                "session '{session_id}' belongs to workspace '{}' and cannot be resumed in '{}'",
-                stored_root.as_str(),
-                cwd.as_str()
-            ),
-        ));
-    }
+    verify_session_workspace_root(&summary, &cwd)?;
 
     let persisted_runtime_sessions = state
         .store
@@ -500,7 +503,7 @@ pub(crate) async fn handle_session_fork(
 
     let target_cwd = match params.get("cwd") {
         Some(Value::String(raw_cwd)) => canonicalize_cwd(Path::new(raw_cwd)).await?,
-        None | Some(Value::Null) => source_summary.workspace_root.ok_or_else(|| {
+        None | Some(Value::Null) => source_summary.workspace_root.clone().ok_or_else(|| {
             JsonRpcError::new(
                 ERR_INVALID_PARAMS,
                 "session/fork requires 'cwd' because source session has no workspace root",
@@ -513,6 +516,9 @@ pub(crate) async fn handle_session_fork(
             ));
         }
     };
+
+    // ACP session/fork currently has no user confirmation flow for a workspace change.
+    verify_session_workspace_root(&source_summary, &target_cwd)?;
 
     let explicit_cutoff = match params.get("upToEventId") {
         None | Some(Value::Null) => None,

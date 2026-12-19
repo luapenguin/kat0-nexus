@@ -175,6 +175,7 @@ impl LocalMcpManager {
         let service_cfg = McpBrokerServiceConfig {
             discovery_mode,
             permissions: config.permissions.mcp.clone(),
+            read_only: config.permissions.profile == "read-only",
             limits: config.limits,
         };
 
@@ -272,10 +273,9 @@ impl LocalMcpManager {
                 let mut injections = Vec::new();
 
                 for (name, server_cfg) in &enabled_servers {
-                    if server_cfg.has_credential_source() {
-                        // Never forward upstream credentials into child runtimes:
-                        // wrap credentialed local servers behind a dedicated
-                        // per-server loopback proxy owned by kat0-nexus.
+                    if service_cfg.read_only || server_cfg.has_credential_source() {
+                        // Mediate read-only tool calls and keep upstream credentials
+                        // in the dedicated loopback proxy.
                         let client = build_local_upstream_client(
                             name,
                             server_cfg,
@@ -294,6 +294,7 @@ impl LocalMcpManager {
                             McpBrokerServiceConfig {
                                 discovery_mode: ToolDiscoveryMode::Direct,
                                 permissions: config.permissions.mcp.clone(),
+                                read_only: config.permissions.profile == "read-only",
                                 limits: config.limits,
                             },
                             redactor.clone(),
@@ -432,29 +433,20 @@ impl LocalMcpManager {
         }
     }
 
-    /// Revokes per-session HTTP broker tokens bound to `workspace_root` (invoked on hot revoke).
-    pub async fn revoke_workspace_tokens(&self, workspace_root: &CanonicalWorkspaceRoot) {
-        let brokers = self.brokers.lock().await;
-        for managed in brokers.iter() {
-            managed.broker.revoke_workspace_tokens(workspace_root);
-        }
-    }
-
-    /// Centrally revokes active broker sessions and (when `workspace_root` is provided)
-    /// clears persisted `mcp_tool_grants` in SQLite.
-    pub async fn revoke_all(
+    /// Revokes broker tokens and persisted MCP tool grants for one workspace.
+    pub async fn revoke_workspace(
         &self,
-        workspace_root: Option<&CanonicalWorkspaceRoot>,
+        workspace_root: &CanonicalWorkspaceRoot,
     ) -> Result<(), CoreError> {
         {
             let brokers = self.brokers.lock().await;
             for managed in brokers.iter() {
-                managed.broker.revoke();
+                managed.broker.revoke_workspace_tokens(workspace_root);
             }
         }
-        if let (Some(store), Some(ws)) = (&self.store, workspace_root) {
-            let _ = store
-                .revoke_all_mcp_tool_grants(ws.clone(), now_epoch_ms())
+        if let Some(store) = &self.store {
+            store
+                .revoke_all_mcp_tool_grants(workspace_root.clone(), now_epoch_ms())
                 .await?;
         }
         Ok(())

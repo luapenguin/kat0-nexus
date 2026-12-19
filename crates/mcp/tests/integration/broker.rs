@@ -206,6 +206,7 @@ async fn local_http_broker_enforces_auth_policy_ask_escalation_redaction_and_rev
         McpBrokerServiceConfig {
             discovery_mode: ToolDiscoveryMode::Progressive,
             permissions: McpPermissions::default(),
+            read_only: false,
             limits: PayloadLimits::default(),
         },
         redactor,
@@ -384,6 +385,7 @@ async fn builtin_session_recall_and_resolve_payload_ref_enforce_isolation_and_re
         McpBrokerServiceConfig {
             discovery_mode: ToolDiscoveryMode::Progressive,
             permissions: McpPermissions::default(),
+            read_only: false,
             limits: PayloadLimits {
                 max_tool_output_bytes: 2048,
                 ..PayloadLimits::default()
@@ -669,6 +671,7 @@ async fn stage2_broker_per_session_isolation_origin_body_limit_qualified_grants_
         McpBrokerServiceConfig {
             discovery_mode: ToolDiscoveryMode::Progressive,
             permissions: McpPermissions::default(),
+            read_only: false,
             limits,
         },
         shared_redactor.clone(),

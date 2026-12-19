@@ -39,13 +39,6 @@
         "args": [
           "acp"
         ]
-      },
-      "windows-x86_64": {
-        "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.1.0/kat0-nexus-v0.1.0-x86_64-pc-windows-msvc.zip",
-        "cmd": "./kat0-nexus.exe",
-        "args": [
-          "acp"
-        ]
       }
     }
   }

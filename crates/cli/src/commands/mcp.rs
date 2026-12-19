@@ -158,6 +158,7 @@ pub(crate) async fn run_mcp_bridge(paths: &AppPaths) -> Result<ExitCode, CoreErr
         McpBrokerServiceConfig {
             discovery_mode: config.mcp.tool_discovery,
             permissions: config.permissions.mcp.clone(),
+            read_only: config.permissions.profile == "read-only",
             limits: config.limits,
         },
         redactor,
