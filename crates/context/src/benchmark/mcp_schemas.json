@@ -1,0 +1,577 @@
+{
+  "direct": [
+    {
+      "name": "analyze_complexity",
+      "description": "Analyze code complexity metrics (LOC, cyclomatic complexity, function count)",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "file_path": {
+            "description": "Path to the file to analyze",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_path"
+        ],
+        "title": "AnalyzeComplexityParams",
+        "type": "object"
+      }
+    },
+    {
+      "name": "build_hypergraph",
+      "description": "Build or reuse a persisted workspace hypergraph snapshot (HIR-driven, no_deps=false)",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "directory": {
+            "description": "Workspace root (directory containing Cargo.toml)",
+            "type": "string"
+          },
+          "force_rebuild": {
+            "description": "Force a rebuild even if a snapshot for the current fingerprint already exists",
+            "nullable": true,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "directory"
+        ],
+        "title": "BuildHypergraphParams",
+        "type": "object"
+      }
+    },
+    {
+      "name": "crate_edges",
+      "description": "All cross-crate consumer\u2192producer edges in the workspace, with the symbols carrying each edge (sorted by total ref count desc). Local inherent method calls and local trait-declaration dispatch are captured in usage counts as Method items; unresolved indirect calls such as external dyn-trait dispatch or generic Fn calls remain blind spots.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "directory": {
+            "description": "Workspace root (directory containing Cargo.toml)",
+            "type": "string"
+          },
+          "limit": {
+            "default": null,
+            "description": "Optional cap on returned items after slicing. Default: 50.",
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "offset": {
+            "default": null,
+            "description": "Optional offset into the sorted item list, applied before `limit`. Default: 0.",
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "summary": {
+            "default": null,
+            "description": "Optional summary mode. When true, tools omit bulky per-item payload fields where applicable. Default: false.",
+            "nullable": true,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "directory"
+        ],
+        "title": "CrateEdgesParams",
+        "type": "object"
+      }
+    },
+    {
+      "name": "crate_types",
+      "description": "List crate-owned type items from the hypergraph snapshot. Defaults to Struct, Enum, Union, Trait, and TypeAlias; optional filters support pure `pub` only, associated types, test-module exclusion, and pagination. Requires build_hypergraph to have created a snapshot first.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "directory": {
+            "description": "Workspace root (directory containing Cargo.toml)",
+            "type": "string"
+          },
+          "include_associated_types": {
+            "default": null,
+            "description": "Include associated type items. Default false.",
+            "nullable": true,
+            "type": "boolean"
+          },
+          "item_kind": {
+            "default": null,
+            "description": "Optional type item kinds to include. Defaults to Struct, Enum, Union, Trait, TypeAlias.",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "krate": {
+            "description": "Crate qualified name to scope the search (accepts the crate name or its root module)",
+            "type": "string"
+          },
+          "limit": {
+            "default": null,
+            "description": "Optional cap on returned items after slicing. Default: 50.",
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "offset": {
+            "default": null,
+            "description": "Optional offset into the sorted item list, applied before `limit`. Default: 0.",
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "pub_only": {
+            "default": null,
+            "description": "Only include pure `pub` type items. Default false.",
+            "nullable": true,
+            "type": "boolean"
+          },
+          "skip_test_items": {
+            "default": null,
+            "description": "Drop items inside `::tests::` modules. Default true.",
+            "nullable": true,
+            "type": "boolean"
+          },
+          "summary": {
+            "default": null,
+            "description": "Optional summary mode. When true, tools omit bulky per-item payload fields where applicable. Default: false.",
+            "nullable": true,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "directory",
+          "krate"
+        ],
+        "title": "CrateTypesParams",
+        "type": "object"
+      }
+    },
+    {
+      "name": "dead_pub_report",
+      "description": "Run dead_pub_in_crate over every local crate in the workspace and return a single aggregated report. Each finding includes file path + byte span so callers can navigate directly to the declaration.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "directory": {
+            "description": "Workspace root (directory containing Cargo.toml). Runs dead_pub_in_crate over every local crate and returns aggregated findings per crate.",
+            "type": "string"
+          },
+          "limit": {
+            "default": null,
+            "description": "Optional cap on returned items after slicing. Default: 50.",
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "offset": {
+            "default": null,
+            "description": "Optional offset into the sorted item list, applied before `limit`. Default: 0.",
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "summary": {
+            "default": null,
+            "description": "Optional summary mode. When true, tools omit bulky per-item payload fields where applicable. Default: false.",
+            "nullable": true,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "directory"
+        ],
+        "title": "DeadPubReportParams",
+        "type": "object"
+      }
+    },
+    {
+      "name": "derive_audit",
+      "description": "Phase 8: query-time audit of every pure-`pub` local Struct / Enum / Union that is missing one or more required derive macros. Pure read-side query on the v11 snapshot's `node.attributes` (Phase 1 populated at build time) plus the declaring `Binding`'s visibility \u2014 no AST walk, no fresh RA load. Filters: optional `crate_name` (qualified name; accepts a Crate or its root Module), optional `item_kind` (list \u2014 any subset of [\"Struct\", \"Enum\", \"Union\"]; default all three), `pub_only` (default true \u2014 only audits the public surface per \u00a78 'Debug almost always'), and `skip_test_items` (default true \u2014 drops items whose qualified name contains `::tests::`). `required_derives` is mandatory: a non-empty list (e.g. [\"Debug\"] or [\"Debug\", \"Clone\", \"PartialEq\"]). The derive parser strips path qualifiers \u2014 `serde::Serialize` and `::std::fmt::Debug` both match `Serialize` / `Debug` in `required_derives`. Each finding carries target NodeId (64-char hex), qualified_name, item_kind, visibility, file, byte span, the item's `current_derives`, and the `missing_derives` (set difference). Sorted by (file, span). Use this to enforce \u00a78 standard-derive coverage.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "crate_name": {
+            "default": null,
+            "description": "Optional crate qualified name to scope the scan. Default: all local crates.",
+            "nullable": true,
+            "type": "string"
+          },
+          "directory": {
+            "description": "Workspace root (directory containing Cargo.toml)",
+            "type": "string"
+          },
+          "item_kind": {
+            "default": null,
+            "description": "Item kind(s) to audit: any subset of [\"Struct\", \"Enum\", \"Union\"]. Default: all three.",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "limit": {
+            "default": null,
+            "description": "Optional cap on returned items after slicing. Default: 50.",
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "offset": {
+            "default": null,
+            "description": "Optional offset into the sorted item list, applied before `limit`. Default: 0.",
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "pub_only": {
+            "default": null,
+            "description": "Only audit items whose visibility is `pub` (the \u00a78 'Debug almost always' rule applies to the public surface). Default true.",
+            "nullable": true,
+            "type": "boolean"
+          },
+          "required_derives": {
+            "description": "Required derive identifiers (e.g. [\"Debug\"] or [\"Debug\", \"Clone\", \"PartialEq\"]). The canonical recommendation is `Debug` for almost every public type.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "skip_test_items": {
+            "default": null,
+            "description": "Drop items inside `::tests::` modules. Default true.",
+            "nullable": true,
+            "type": "boolean"
+          },
+          "summary": {
+            "default": null,
+            "description": "Optional summary mode. When true, tools omit bulky per-item payload fields where applicable. Default: false.",
+            "nullable": true,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "directory",
+          "required_derives"
+        ],
+        "title": "DeriveAuditParams",
+        "type": "object"
+      }
+    },
+    {
+      "name": "enum_variants",
+      "description": "Enumerate the variants of an enum: returns one row per variant with display_name, qualified_name, and (file, byte span) so callers can navigate to the declaration. `target` is the enum's qualified name (e.g. `my_crate::ErrorKind`). Use this with who_uses(MyEnum::SomeVariant) to investigate per-variant fan-in.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "directory": {
+            "description": "Workspace root (directory containing Cargo.toml)",
+            "type": "string"
+          },
+          "limit": {
+            "default": null,
+            "description": "Optional cap on returned items after slicing. Default: 50.",
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "offset": {
+            "default": null,
+            "description": "Optional offset into the sorted item list, applied before `limit`. Default: 0.",
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "summary": {
+            "default": null,
+            "description": "Optional summary mode. When true, tools omit bulky per-item payload fields where applicable. Default: false.",
+            "nullable": true,
+            "type": "boolean"
+          },
+          "target": {
+            "description": "Qualified name of the enum whose variants you want (e.g. `my_crate::module::MyEnum`)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "directory",
+          "target"
+        ],
+        "title": "EnumVariantsParams",
+        "type": "object"
+      }
+    },
+    {
+      "name": "fn_body_audit",
+      "description": "Phase 8: query-time AST-walk audit of every fn body in the workspace's local crates against eight built-in pattern matchers covering rust-guidelines \u00a73, \u00a79, \u00a712, \u00a719, \u00a722. Loads the workspace through rust-analyzer (~2-3s, dominates per-call cost), iterates every local module's source file, walks each `fn`'s body, and emits one finding per pattern hit. Patterns: 1) `unwrap` \u2014 any `MethodCallExpr` named `unwrap` (\u00a79 'Avoid `unwrap()` in production paths'); 2) `expect` \u2014 same but `expect` (\u00a79); 3) `panic_macros` \u2014 `panic!` / `unreachable!` / `todo!` / `unimplemented!` invocations (\u00a79 'Use `panic!` for bugs only'); 4) `unwrap_unchecked` \u2014 `unwrap_unchecked` / `unwrap_err_unchecked` (\u00a719); 5) `transmute` \u2014 `CallExpr` resolving to `std::mem::transmute` or `core::mem::transmute` via `Semantics::resolve_path` (\u00a719); 6) `await_in_guard_scope` \u2014 `.await` inside a block where a preceding `LetStmt`'s initializer or type contains a guard hint (`MutexGuard`, `RwLockReadGuard`, `RwLockWriteGuard`, bare `Guard`, `Ref<` / `RefMut<`, or `.lock()` / `.read()` / `.write()` call) (\u00a712 'Never hold a lock across `.await`'); 7) `self_recursion` \u2014 call resolving (via `Semantics::resolve_path` for `CallExpr` and `Semantics::resolve_method_call` for `MethodCallExpr`) to the enclosing fn's canonical path (\u00a722 'No recursion in critical paths'); 8) `unbounded_loop` \u2014 bare `loop {}` keyword form whose body has no `BreakExpr` / `ReturnExpr` / `?` `TryExpr` at any depth (\u00a722 'Give loops clear upper bounds'). Per finding: enclosing fn (NodeId hex + qualified name when resolvable), pattern label, workspace-relative file, byte span, and a 1-3 line trimmed `context` snippet. Filters: optional `crate_name` (Crate / root Module qualified name), `patterns` (subset of the 8 labels \u2014 empty/null defaults to all 8), `skip_test_fns` (default true \u2014 drops findings inside `#[cfg(test)]` modules / fns). Sorted by `(file, span, pattern)`. Heuristic notes: `await_in_guard_scope` is a review trigger and accepts false positives (string-match on let-stmt text); `unbounded_loop` will flag legitimate event loops \u2014 disable via `patterns` if needed; `unwrap` matches any method named `unwrap`, not just `Result::unwrap` / `Option::unwrap`. Use this to enforce body-level guideline coverage. Requires `build_hypergraph` to have run (snapshot needed for enclosing-fn NodeId lookup).",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "crate_name": {
+            "default": null,
+            "description": "Optional crate qualified name to scope the scan. Default: all local crates.",
+            "nullable": true,
+            "type": "string"
+          },
+          "directory": {
+            "description": "Workspace root (directory containing Cargo.toml)",
+            "type": "string"
+          },
+          "limit": {
+            "default": null,
+            "description": "Optional cap on returned items after slicing. Default: 50.",
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "offset": {
+            "default": null,
+            "description": "Optional offset into the sorted item list, applied before `limit`. Default: 0.",
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "patterns": {
+            "default": null,
+            "description": "Patterns to check. Default: all 8 built-ins. Available: \"unwrap\", \"expect\", \"panic_macros\", \"unwrap_unchecked\", \"transmute\", \"await_in_guard_scope\", \"self_recursion\", \"unbounded_loop\".",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "skip_test_fns": {
+            "default": null,
+            "description": "Drop findings inside `#[cfg(test)]` modules / fns. Default true.",
+            "nullable": true,
+            "type": "boolean"
+          },
+          "summary": {
+            "default": null,
+            "description": "Optional summary mode. When true, tools omit bulky per-item payload fields where applicable. Default: false.",
+            "nullable": true,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "directory"
+        ],
+        "title": "FnBodyAuditParams",
+        "type": "object"
+      }
+    },
+    {
+      "name": "health_check",
+      "description": "Check the health status of the code search system (BM25, Vector store, Merkle tree)",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Health check parameters (optional directory to check specific project)",
+        "properties": {
+          "directory": {
+            "description": "Optional: project directory to check (checks system-wide if not provided)",
+            "nullable": true,
+            "type": "string"
+          },
+          "embedding_profile": {
+            "default": null,
+            "description": "Optional embedding profile (built-in name or one from embedding_profiles.toml). The BM25 index, vector store, and collection name are all keyed by the embedder identity, so this must match the profile the directory was indexed with. Default: local-cpu-small.",
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "title": "HealthCheckParams",
+        "type": "object"
+      }
+    },
+    {
+      "name": "re_export_chain",
+      "description": "Walk every `pub use` re-export of `target` (and every re-export of those re-exports) up to 8 hops with cycle detection. Returns one link per visited binding, breadth-first, with the from-module qualified name, visible_name, and depth. Useful for auditing the public surface of a type \u2014 i.e. \"every place `Token` is re-exported and the canonical declaration\".",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "directory": {
+            "description": "Workspace root (directory containing Cargo.toml)",
+            "type": "string"
+          },
+          "limit": {
+            "default": null,
+            "description": "Optional cap on returned items after slicing. Default: 50.",
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "offset": {
+            "default": null,
+            "description": "Optional offset into the sorted item list, applied before `limit`. Default: 0.",
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "summary": {
+            "default": null,
+            "description": "Optional summary mode. When true, tools omit bulky per-item payload fields where applicable. Default: false.",
+            "nullable": true,
+            "type": "boolean"
+          },
+          "target": {
+            "description": "Qualified name of the canonical declaration whose re-export chain you want to walk (e.g. `my_crate::module::Token`)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "directory",
+          "target"
+        ],
+        "title": "ReExportChainParams",
+        "type": "object"
+      }
+    },
+    {
+      "name": "recursive_callers_count",
+      "description": "Reverse BFS from `target`: counts distinct caller fns reachable backward up to `depth` hops. Returns { direct_callers, transitive_callers, depth_reached, truncated_at_depth }. Counts *fns*, not call sites \u2014 a fn that calls target 5 times counts as 1 caller. `depth` defaults to 3 and is capped at 8. depth=0 returns zeros; depth=1 is just the direct caller count.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "depth": {
+            "description": "Optional max BFS depth in caller hops (default 3, capped at 8)",
+            "format": "uint32",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "directory": {
+            "description": "Workspace root (directory containing Cargo.toml)",
+            "type": "string"
+          },
+          "target": {
+            "description": "Qualified name of the target function whose transitive callers you want to count",
+            "type": "string"
+          }
+        },
+        "required": [
+          "directory",
+          "target"
+        ],
+        "title": "RecursiveCallersCountParams",
+        "type": "object"
+      }
+    },
+    {
+      "name": "who_calls",
+      "description": "Layer 10 call graph: every non-import reference to the target function whose call site sits inside another function body. Returns (caller_qualified_name, file, byte range, category) per call site. References in const initializers, type aliases, and other non-function scopes are excluded \u2014 use `who_uses` to see all reference sites including those. Calls from closures attribute to the enclosing fn.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "directory": {
+            "description": "Workspace root (directory containing Cargo.toml)",
+            "type": "string"
+          },
+          "limit": {
+            "default": null,
+            "description": "Optional cap on returned items after slicing. Default: 50.",
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "offset": {
+            "default": null,
+            "description": "Optional offset into the sorted item list, applied before `limit`. Default: 0.",
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "summary": {
+            "default": null,
+            "description": "Optional summary mode. When true, tools omit bulky per-item payload fields where applicable. Default: false.",
+            "nullable": true,
+            "type": "boolean"
+          },
+          "target": {
+            "description": "Qualified name of the target function whose callers you want (Layer 10 call graph)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "directory",
+          "target"
+        ],
+        "title": "WhoCallsParams",
+        "type": "object"
+      }
+    }
+  ],
+  "progressive": [
+    {
+      "name": "nexus_search_tools",
+      "description": "Search available local MCP tools by keyword across configured local servers.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Case-insensitive keyword filter (empty lists all)"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        }
+      }
+    },
+    {
+      "name": "nexus_describe_tool",
+      "description": "Inspect the full JSON input schema and safety metadata of a discovered local MCP tool.",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Tool name returned by nexus_search_tools"
+          }
+        }
+      }
+    },
+    {
+      "name": "nexus_call_tool",
+      "description": "Invoke an authorized local MCP tool subject to kat0-nexus centralized policy and approval rules.",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Tool name returned by nexus_search_tools"
+          },
+          "arguments": {
+            "type": "object",
+            "description": "Tool input arguments matching its schema"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -23,8 +23,8 @@ use kat0_nexus_core::session::{SessionId, TaskStatus};
 use crate::fs_bridge::resolve_contained_workspace_path;
 use crate::terminal_stream::AgentTerminalStreamer;
 
-use super::super::prompt_content::truncate_utf8;
 use super::delivery::{Outbox, TextStream};
+use kat0_nexus_core::text::truncate_utf8;
 
 /// Maximum UTF-8 byte length for synthesized blocked task titles and tool output previews.
 pub(super) const MAX_COMPACT_PREVIEW_BYTES: usize = 160;

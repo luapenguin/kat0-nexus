@@ -18,6 +18,7 @@ use kat0_nexus_core::runtime::{
     MAX_PROMPT_IMAGES, MAX_PROMPT_RESOURCES, PromptImage, PromptResource, extract_file_uri_path,
 };
 use kat0_nexus_core::session::PayloadBlob;
+use kat0_nexus_core::text::truncate_utf8;
 use kat0_nexus_core::time::now_epoch_ms;
 
 /// Maximum UTF-8 byte length of the preview left in place of a spilled text.
@@ -163,18 +164,6 @@ async fn resolve_resource_path(path: &Path) -> io::Result<PathBuf> {
         }
     }
     Err(io::Error::from(io::ErrorKind::NotFound))
-}
-
-/// Returns the longest prefix of `input` within `max_bytes` that ends on a char boundary.
-pub(crate) fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    &input[..end]
 }
 
 /// Replaces `text` longer than `max_bytes` by a preview citing a `payload_ref`,

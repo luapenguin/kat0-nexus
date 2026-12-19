@@ -10,6 +10,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::error::CoreError;
+use crate::text::truncate_utf8;
 
 /// Text replacing every registered secret.
 const REDACTED_MARKER: &str = "[REDACTED]";
@@ -556,19 +557,16 @@ impl WireTracer {
         }
         let single_line = redacted.replace('\r', "\\r").replace('\n', "\\n");
         let bounded = truncate_utf8(&single_line, self.max_line_bytes);
-        Some(format!("[wire:{channel}] {} {bounded}", direction.arrow()))
+        let suffix = if bounded.len() < single_line.len() {
+            "...[truncated]"
+        } else {
+            ""
+        };
+        Some(format!(
+            "[wire:{channel}] {} {bounded}{suffix}",
+            direction.arrow()
+        ))
     }
-}
-
-fn truncate_utf8(input: &str, max_bytes: usize) -> String {
-    if input.len() <= max_bytes {
-        return input.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...[truncated]", &input[..end])
 }
 
 #[cfg(test)]

@@ -20,6 +20,7 @@ use url::{Host, Url};
 use crate::error::CoreError;
 use crate::framing::{generate_framing_nonce, neutralize_closing_tags};
 use crate::permissions::{CanonicalWorkspaceRoot, PermissionDecision};
+use crate::text::truncate_utf8;
 
 /// Validates that an HTTP(S) URL strictly targets a local loopback host
 /// (`127.0.0.1`, `::1`, or `localhost`) and contains no embedded credentials.
@@ -232,7 +233,7 @@ pub fn sanitize_mcp_metadata_text(raw: &str, max_bytes: usize) -> String {
                 )
         })
         .collect();
-    truncate_utf8_owned(&cleaned, max_bytes)
+    truncate_utf8(&cleaned, max_bytes).to_owned()
 }
 
 /// Wraps untrusted MCP tool output in explicit XML-style data delimiters with a
@@ -287,7 +288,7 @@ pub fn summarize_client_mcp_server_names(params: &Value) -> Vec<String> {
         if cleaned.is_empty() {
             continue;
         }
-        let bounded = truncate_utf8_owned(&cleaned, MAX_FORWARDED_MCP_NAME_BYTES);
+        let bounded = truncate_utf8(&cleaned, MAX_FORWARDED_MCP_NAME_BYTES).to_owned();
         if !names.contains(&bounded) {
             names.push(bounded);
         }
@@ -373,17 +374,6 @@ fn scrub_key_value_container(container: &mut Value) -> bool {
         _ => {}
     }
     scrubbed
-}
-
-fn truncate_utf8_owned(input: &str, max_bytes: usize) -> String {
-    if input.len() <= max_bytes {
-        return input.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    input[..end].to_owned()
 }
 
 #[cfg(test)]

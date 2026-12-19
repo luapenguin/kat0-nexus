@@ -66,7 +66,7 @@ pub(crate) fn core_to_rpc_with_config(
     }
 }
 
-fn runtime_login_command(config: &NexusConfig, runtime: &str) -> String {
+pub(crate) fn runtime_login_command(config: &NexusConfig, runtime: &str) -> String {
     config
         .agents
         .get(runtime)

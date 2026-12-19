@@ -24,7 +24,9 @@ use tokio::sync::mpsc;
 use crate::errors::core_to_rpc;
 use crate::updates::emit_usage_update;
 
-use super::super::prompt_content::{spill_large_output, truncate_utf8};
+use kat0_nexus_core::text::truncate_utf8;
+
+use super::super::prompt_content::spill_large_output;
 use super::super::state::ServerState;
 use super::reserve::PromptPayload;
 use super::sink::{MAX_COMPACT_PREVIEW_BYTES, TurnActivityTracker};

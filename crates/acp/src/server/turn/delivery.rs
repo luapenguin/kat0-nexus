@@ -25,7 +25,7 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
-use super::super::prompt_content::truncate_utf8;
+use kat0_nexus_core::text::truncate_utf8;
 
 /// Maximum text bytes carried by a single `session/update` frame.
 const MAX_TEXT_FRAME_BYTES: usize = 32 * 1024;

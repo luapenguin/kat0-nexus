@@ -14,6 +14,7 @@ use kat0_nexus_core::mcp::{
 };
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision};
 use kat0_nexus_core::session::SessionId;
+use kat0_nexus_core::text::truncate_utf8;
 use kat0_nexus_core::time::now_epoch_ms;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
@@ -669,17 +670,6 @@ fn json_object(value: Value) -> JsonObject {
         Value::Object(map) => map,
         _ => JsonObject::new(),
     }
-}
-
-pub(super) fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    &input[..end]
 }
 
 #[cfg(test)]

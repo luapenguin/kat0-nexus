@@ -118,17 +118,6 @@ pub(crate) fn canonicalize_workspace(path: &Path) -> Result<CanonicalWorkspaceRo
     CanonicalWorkspaceRoot::new(as_str)
 }
 
-pub(crate) fn truncate_utf8_preview(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    &input[..end]
-}
-
 #[cfg(test)]
 mod tests {
     use secrecy::SecretString;

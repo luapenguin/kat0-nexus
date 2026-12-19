@@ -11,8 +11,8 @@ use serde_json::{Map, Value, json};
 
 use crate::{RESOLVE_PAYLOAD_REF_TOOL, SESSION_RECALL_TOOL};
 
-use super::tools::truncate_utf8;
 use super::{BrokerSessionBinding, McpBrokerService};
+use kat0_nexus_core::text::truncate_utf8;
 
 const MAX_UTF8_CHAR_BYTES: usize = 4;
 

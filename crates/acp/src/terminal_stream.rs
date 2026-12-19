@@ -24,7 +24,7 @@ use kat0_nexus_runtimes::WorkspaceSandbox;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::server::truncate_utf8;
+use kat0_nexus_core::text::truncate_utf8;
 
 /// Bounded backpressure capacity for sandbox -> ACP live terminal chunks.
 const TERMINAL_STREAM_CHANNEL_CAPACITY: usize = 64;

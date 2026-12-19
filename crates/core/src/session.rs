@@ -7,6 +7,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::text::truncate_utf8;
+
 use crate::error::CoreError;
 
 fn validate_identifier(kind: &'static str, value: &str) -> Result<String, CoreError> {
@@ -151,11 +153,12 @@ impl SessionTitle {
         if cleaned.is_empty() {
             return None;
         }
-        let truncated = truncate_utf8_bytes(&cleaned, MAX_SESSION_TITLE_BYTES);
+        let prefix = truncate_utf8(&cleaned, MAX_SESSION_TITLE_BYTES);
+        let truncated = prefix.trim_end();
         if truncated.is_empty() {
             None
         } else {
-            Some(Self(truncated))
+            Some(Self(truncated.to_owned()))
         }
     }
 
@@ -197,21 +200,6 @@ fn normalize_title_whitespace(raw: &str) -> String {
         out.pop();
     }
     out
-}
-
-fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut slice = text[..end].trim_end().to_owned();
-    if slice.is_empty() && end > 0 {
-        slice = text[..end].to_owned();
-    }
-    slice
 }
 
 /// Summary metadata for a logical session returned by `session/list` and `session_info_update`.
@@ -465,7 +453,9 @@ impl EventKind {
     /// Structural default criticality (without requiring an LLM classifier).
     ///
     /// User prompts, plans, diffs, tool calls, handoffs, and permission
-    /// decisions are always protected from lossy compression.
+    /// decisions are protected by default. Producers may explicitly tag an MCP
+    /// broker's invocation summary as compressible, independently of tool results
+    /// and critical user directives.
     #[must_use]
     pub const fn default_criticality(self) -> Criticality {
         match self {
@@ -1013,20 +1003,26 @@ mod tests {
         assert!(TurnState::Failed.may_auto_retry());
     }
 
-    #[test]
-    fn event_kind_protects_critical_content_by_default() {
-        assert_eq!(
-            EventKind::UserPrompt.default_criticality(),
-            Criticality::Critical
-        );
-        assert_eq!(
-            EventKind::WorkspaceDiff.default_criticality(),
-            Criticality::Critical
-        );
-        assert_eq!(
-            EventKind::AssistantMessage.default_criticality(),
-            Criticality::Compressible
-        );
+    macro_rules! event_criticality_tests {
+        ($($test:ident: $variant:ident => $expected:ident),+ $(,)?) => {
+            $(
+                #[test]
+                fn $test() {
+                    assert_eq!(EventKind::$variant.default_criticality(), Criticality::$expected);
+                }
+            )+
+        };
+    }
+
+    event_criticality_tests! {
+        user_prompt_criticality: UserPrompt => Critical,
+        assistant_message_criticality: AssistantMessage => Compressible,
+        plan_update_criticality: PlanUpdate => Critical,
+        tool_call_criticality: ToolCall => Critical,
+        tool_result_criticality: ToolResult => Compressible,
+        workspace_diff_criticality: WorkspaceDiff => Critical,
+        handoff_criticality: Handoff => Critical,
+        permission_decision_criticality: PermissionDecision => Critical,
     }
 
     #[test]

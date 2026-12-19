@@ -41,6 +41,7 @@ pub struct StoreHealth {
 pub(crate) struct SqliteStore {
     conn: Mutex<Connection>,
     path: Option<PathBuf>,
+    retrieval_boosts: bool,
 }
 
 impl SqliteStore {
@@ -72,6 +73,12 @@ impl SqliteStore {
         Self::initialize(conn, None, false)
     }
 
+    pub(crate) fn open_bm25_benchmark() -> Result<Self, CoreError> {
+        let mut store = Self::open_in_memory()?;
+        store.retrieval_boosts = false;
+        Ok(store)
+    }
+
     fn initialize(
         mut conn: Connection,
         path: Option<PathBuf>,
@@ -98,6 +105,7 @@ impl SqliteStore {
 
         Ok(Self {
             conn: Mutex::new(conn),
+            retrieval_boosts: true,
             path,
         })
     }

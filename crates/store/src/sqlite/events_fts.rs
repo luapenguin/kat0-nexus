@@ -93,14 +93,19 @@ impl SqliteStore {
             None => None,
         };
 
-        let max_session_event_id: f64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(event_id), 1) FROM session_events WHERE session_id = ?1",
-                params![session_id.as_str()],
-                |row| row.get::<_, i64>(0),
+        let max_session_event_id = if self.retrieval_boosts {
+            Some(
+                conn.query_row(
+                    "SELECT COALESCE(MAX(event_id), 1) FROM session_events WHERE session_id = ?1",
+                    params![session_id.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|err| CoreError::Storage(err.to_string()))?
+                .max(1) as f64,
             )
-            .map_err(|err| CoreError::Storage(err.to_string()))?
-            .max(1) as f64;
+        } else {
+            None
+        };
 
         let mut candidates: std::collections::HashMap<u64, (SessionEvent, f64)> =
             std::collections::HashMap::new();
@@ -148,7 +153,7 @@ struct Fts5CandidateQuery<'a> {
     fts_match: &'a str,
     max_id_bound: Option<i64>,
     candidate_cap: i64,
-    max_session_event_id: f64,
+    max_session_event_id: Option<f64>,
     strict_bonus: f64,
 }
 
@@ -216,20 +221,23 @@ fn collect_fts5_candidates(
             .map_err(|err| CoreError::storage("failed to read bm25 score", err))?;
         // SQLite FTS5 bm25() returns negative scores where more negative = stronger relevance.
         let bm25_relevance = (-raw_bm25).max(0.0);
-        let recency_bonus =
-            ((ev.event_id.0 as f64) / query.max_session_event_id).clamp(0.0, 1.0) * 0.45;
-        let criticality_bonus = match ev.criticality {
-            Criticality::Critical => 0.35,
-            Criticality::Compressible => 0.0,
-        };
-        let kind_bonus = match ev.kind {
-            EventKind::WorkspaceDiff | EventKind::ToolResult => 0.25,
-            EventKind::UserPrompt => 0.20,
-            EventKind::ToolCall => 0.05,
-            _ => 0.0,
-        };
-        let score =
-            bm25_relevance + query.strict_bonus + recency_bonus + criticality_bonus + kind_bonus;
+        let score = query
+            .max_session_event_id
+            .map_or(bm25_relevance, |max_session_event_id| {
+                let recency_bonus =
+                    ((ev.event_id.0 as f64) / max_session_event_id).clamp(0.0, 1.0) * 0.45;
+                let criticality_bonus = match ev.criticality {
+                    Criticality::Critical => 0.35,
+                    Criticality::Compressible => 0.0,
+                };
+                let kind_bonus = match ev.kind {
+                    EventKind::WorkspaceDiff | EventKind::ToolResult => 0.25,
+                    EventKind::UserPrompt => 0.20,
+                    EventKind::ToolCall => 0.05,
+                    _ => 0.0,
+                };
+                bm25_relevance + query.strict_bonus + recency_bonus + criticality_bonus + kind_bonus
+            });
 
         out.entry(ev.event_id.0)
             .and_modify(|(_, existing_score)| {

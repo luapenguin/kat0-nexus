@@ -346,6 +346,8 @@ impl ToolEventRecorder for AcpMcpEventRecorder {
                     runtime_id: attr.runtime_id.clone(),
                     model_id: Some(attr.model_id.clone()),
                     kind: EventKind::ToolCall,
+                    // The broker records a redacted invocation summary. Its
+                    // result has an independent criticality classification.
                     criticality: Criticality::Compressible,
                     content: call_text,
                     created_at_ms: now_epoch_ms(),

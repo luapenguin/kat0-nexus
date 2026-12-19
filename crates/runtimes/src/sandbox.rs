@@ -414,10 +414,8 @@ impl WorkspaceSandbox {
                     || captured.stderr.len() >= max_output_bytes
                     || combined.len() > max_output_bytes;
                 if combined.len() > max_output_bytes {
-                    let mut end = max_output_bytes;
-                    while end > 0 && !combined.is_char_boundary(end) {
-                        end -= 1;
-                    }
+                    let end =
+                        kat0_nexus_core::text::truncate_utf8(&combined, max_output_bytes).len();
                     combined.truncate(end);
                 }
                 Ok(MediatedCommandOutput {

@@ -28,8 +28,8 @@ use crate::updates::{
     emit_notice_if_supported,
 };
 
-use super::super::prompt_content::truncate_utf8;
 use super::super::state::ServerState;
+use kat0_nexus_core::text::truncate_utf8;
 
 /// Number of intermediary meta-tools advertised in progressive MCP discovery mode.
 const PROGRESSIVE_DISCOVERY_META_TOOL_COUNT: usize = 3;

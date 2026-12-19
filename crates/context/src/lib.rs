@@ -26,8 +26,7 @@ mod retrieval_bench;
 pub use benchmark::{ContextBenchmarkReport, read_peak_rss_kb, run_context_benchmark};
 pub use handoff::{HandoffBuilder, HandoffInput};
 pub use llmlingua::{
-    LLMLINGUA2_MULTILINGUAL_SPEC, LexicalTokenClassifier, Llmlingua2Compressor, ModelArtifactSpec,
-    TokenClassifier,
+    LexicalTokenClassifier, Llmlingua2Compressor, ModelArtifactSpec, TokenClassifier,
 };
 #[cfg(feature = "llmlingua-reference")]
 pub use reference::{ReferenceProcessCompressor, ReferenceProcessConfig};

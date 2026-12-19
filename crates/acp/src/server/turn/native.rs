@@ -28,7 +28,7 @@ use kat0_nexus_core::time::now_epoch_ms;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::errors::{core_to_rpc, core_to_rpc_with_config};
+use crate::errors::{core_to_rpc, core_to_rpc_with_config, runtime_login_command};
 use crate::updates::emit_notice_if_supported;
 
 use super::super::state::{ActiveTurn, AnnouncedSessionState, ServerState};
@@ -742,12 +742,4 @@ async fn emit_runtime_turn_error_notice(
         )
         .await;
     }
-}
-
-fn runtime_login_command(config: &NexusConfig, runtime: &str) -> String {
-    config
-        .agents
-        .get(runtime)
-        .map(|cfg| format!("{} login", cfg.command))
-        .unwrap_or_else(|| format!("{runtime} login"))
 }
