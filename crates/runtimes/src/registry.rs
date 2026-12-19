@@ -2,7 +2,7 @@
 
 //! Parallel Agent Registry and SQLite-backed model catalog cache.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -75,6 +75,7 @@ impl UnifiedCatalog {
 #[derive(Clone)]
 pub struct AgentRegistry {
     adapters: BTreeMap<RuntimeId, Arc<dyn RuntimeAdapter>>,
+    skip_discovery: BTreeSet<RuntimeId>,
     cache_ttl_secs: u64,
     cache: Option<Arc<dyn CatalogCache>>,
 }
@@ -103,6 +104,7 @@ impl AgentRegistry {
         );
         let blocked_env_vars = config.configured_secret_env_vars();
         let mut adapters: BTreeMap<RuntimeId, Arc<dyn RuntimeAdapter>> = BTreeMap::new();
+        let mut skip_discovery = BTreeSet::new();
         for (name, agent_cfg) in &config.agents {
             if !agent_cfg.enabled {
                 continue;
@@ -130,11 +132,15 @@ impl AgentRegistry {
                     .with_blocked_env_vars(blocked_env_vars.clone()),
                 ),
             };
+            if !agent_cfg.discover_models {
+                skip_discovery.insert(runtime_id.clone());
+            }
             adapters.insert(runtime_id, adapter);
         }
 
         Ok(Self {
             adapters,
+            skip_discovery,
             cache_ttl_secs: config.orchestrator.model_cache_ttl_secs,
             cache,
         })
@@ -154,6 +160,7 @@ impl AgentRegistry {
         }
         Self {
             adapters: map,
+            skip_discovery: BTreeSet::new(),
             cache_ttl_secs,
             cache,
         }
@@ -165,13 +172,16 @@ impl AgentRegistry {
         self.adapters.get(runtime_id).cloned()
     }
 
-    /// Discovers models across all registered runtimes in parallel, using SQLite
+    /// Discovers models across runtimes with discovery enabled in parallel, using SQLite
     /// `model_cache` (validated by binary version and TTL) unless `force_refresh` is set.
     pub async fn discover_all(&self, force_refresh: bool) -> UnifiedCatalog {
         let mut set = JoinSet::new();
         let ttl_secs = self.cache_ttl_secs;
 
         for (runtime_id, adapter) in &self.adapters {
+            if self.skip_discovery.contains(runtime_id) {
+                continue;
+            }
             let runtime_id = runtime_id.clone();
             let adapter = Arc::clone(adapter);
             let cache = self.cache.clone();
@@ -283,4 +293,37 @@ async fn discover_single_runtime(
         catalog: discovered,
         from_cache: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn discovery_skips_opted_out_runtime_even_on_refresh() -> Result<(), CoreError> {
+        let mut config = NexusConfig::default();
+        for agent in config.agents.values_mut() {
+            agent.enabled = false;
+        }
+        assert!(config.agents.contains_key("codex"));
+        if let Some(codex) = config.agents.get_mut("codex") {
+            codex.enabled = true;
+            codex.discover_models = false;
+            codex.command = "nonexistent-stage5-codex".to_owned();
+        }
+        let tracer = WireTracer::new(
+            false,
+            512,
+            kat0_nexus_core::redaction::SecretRedactor::default(),
+        )?;
+        let registry = AgentRegistry::from_config(&config, tracer, None)?;
+        assert!(registry.adapter(&RuntimeId::new("codex")?).is_some());
+        for force in [false, true] {
+            assert_eq!(
+                registry.discover_all(force).await,
+                UnifiedCatalog::default()
+            );
+        }
+        Ok(())
+    }
 }

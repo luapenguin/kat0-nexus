@@ -9,6 +9,46 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// Maximum JSON depth visited by redaction and sanitization code.
+pub const MAX_JSON_TRAVERSAL_DEPTH: usize = 64;
+
+/// Replaces a subtree with null, disposing of its children without recursive drops.
+pub fn omit_json_subtree(value: &mut Value) {
+    let mut pending = vec![std::mem::take(value)];
+    while let Some(node) = pending.pop() {
+        match node {
+            Value::Object(map) => pending.extend(map.into_values()),
+            Value::Array(items) => pending.extend(items),
+            _ => {}
+        }
+    }
+}
+
+/// Transforms string values and omits subtrees beyond the traversal limit.
+pub fn map_json_strings(value: &mut Value, transform: impl Fn(&str) -> String) {
+    fn visit(value: &mut Value, remaining: usize, transform: &impl Fn(&str) -> String) {
+        if remaining == 0 {
+            omit_json_subtree(value);
+            return;
+        }
+        match value {
+            Value::String(text) => *text = transform(text),
+            Value::Array(items) => {
+                for item in items {
+                    visit(item, remaining - 1, transform);
+                }
+            }
+            Value::Object(map) => {
+                for item in map.values_mut() {
+                    visit(item, remaining - 1, transform);
+                }
+            }
+            _ => {}
+        }
+    }
+    visit(value, MAX_JSON_TRAVERSAL_DEPTH, &transform);
+}
+
 /// Standard JSON-RPC 2.0 parse error code.
 pub const ERR_PARSE: i64 = -32700;
 /// Standard JSON-RPC 2.0 invalid request error code.

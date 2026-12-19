@@ -11,8 +11,10 @@ use kat0_nexus_core::jsonrpc::{ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError};
 use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
 use kat0_nexus_core::runtime::{ModelDescriptor, NativeSessionHandle, PromptImage, PromptResource};
 use kat0_nexus_core::session::{SessionId, TurnId};
+use tokio::sync::oneshot;
+use tokio::time::Instant;
 
-use super::super::state::{ServerState, TurnLifecycle};
+use super::super::state::{LogicalSessionState, QueuedPrompt, ServerState, TurnLifecycle};
 
 /// Bounded drain window for "Send now" (`session/cancel` -> immediate `session/prompt`).
 const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -34,167 +36,241 @@ pub(super) struct PromptPayload {
     pub(super) traceparent: Option<TraceParent>,
 }
 
-enum SlotAttempt {
-    Claimed(Box<ReservedTurnPlan>),
-    Wait {
-        notify: Arc<tokio::sync::Notify>,
-        deadline: tokio::time::Instant,
-    },
+fn is_idle(session: &LogicalSessionState) -> bool {
+    !session.lifecycle.is_active() && session.active_turn.is_none()
 }
 
-fn try_claim_or_wait_slot(
-    session: &mut super::super::state::LogicalSessionState,
+fn claim_slot(
+    session: &mut LogicalSessionState,
+    turn_id: &TurnId,
+) -> Result<ReservedTurnPlan, JsonRpcError> {
+    let Some(model) = session.selection.model.clone() else {
+        wake_next_prompt(session);
+        return Err(JsonRpcError::new(
+            ERR_INTERNAL,
+            "no available runtime models discovered for this session",
+        ));
+    };
+    session.lifecycle = TurnLifecycle::Running {
+        turn_id: turn_id.clone(),
+    };
+    Ok(ReservedTurnPlan {
+        cwd: session.cwd.clone(),
+        existing_native: session.native_sessions.get(&model.runtime_id).cloned(),
+        model,
+        reasoning: session.selection.reasoning.clone(),
+        mode: session.selection.mode.clone(),
+        compression_enabled: session.selection.compression_enabled,
+        force_fresh_handoff: std::mem::take(&mut session.selection.force_fresh_handoff),
+    })
+}
+
+fn enqueue_prompt(
+    session: &mut LogicalSessionState,
     turn_id: &TurnId,
     max_queued: usize,
     queue_timeout: Duration,
-    queued_slot_held: &mut bool,
-    drain_deadline: &mut Option<tokio::time::Instant>,
-) -> Result<SlotAttempt, JsonRpcError> {
-    if !session.lifecycle.is_active() && session.active_turn.is_none() {
-        if *queued_slot_held {
-            session.queued_prompts = session.queued_prompts.saturating_sub(1);
-        }
-        let Some(model) = session.selection.model.clone() else {
-            return Err(JsonRpcError::new(
-                ERR_INTERNAL,
-                "no available runtime models discovered for this session",
-            ));
-        };
-        session.lifecycle = TurnLifecycle::Running {
-            turn_id: turn_id.clone(),
-        };
-        let existing = session.native_sessions.get(&model.runtime_id).cloned();
-        let fresh = session.selection.force_fresh_handoff;
-        session.selection.force_fresh_handoff = false;
-        return Ok(SlotAttempt::Claimed(Box::new(ReservedTurnPlan {
-            cwd: session.cwd.clone(),
-            model,
-            reasoning: session.selection.reasoning.clone(),
-            mode: session.selection.mode.clone(),
-            compression_enabled: session.selection.compression_enabled,
-            force_fresh_handoff: fresh,
-            existing_native: existing,
-        })));
-    }
-
-    if session.lifecycle.is_cancelling() {
-        let deadline = *drain_deadline
-            .get_or_insert_with(|| tokio::time::Instant::now() + CANCEL_DRAIN_TIMEOUT);
-        return Ok(SlotAttempt::Wait {
-            notify: Arc::clone(&session.turn_released),
-            deadline,
-        });
-    }
-
-    if max_queued == 0 {
+) -> Result<(oneshot::Receiver<()>, Instant), JsonRpcError> {
+    let cancelling = session.lifecycle.is_cancelling();
+    if max_queued == 0 && !cancelling {
         return Err(JsonRpcError::new(
             ERR_INVALID_PARAMS,
             "a turn is already running for this session",
         ));
     }
+    // Keep the immediate follow-up to session/cancel available with queuing disabled.
+    if session.queued_prompts.len() >= max_queued.max(1) {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            format!("session prompt queue is full (max_queued_prompts = {max_queued})"),
+        ));
+    }
+    let timeout = if cancelling {
+        CANCEL_DRAIN_TIMEOUT
+    } else {
+        queue_timeout
+    };
+    let (ready, wait) = oneshot::channel();
+    session.queued_prompts.push_back(QueuedPrompt {
+        turn_id: turn_id.clone(),
+        ready: Some(ready),
+    });
+    Ok((wait, Instant::now() + timeout))
+}
 
-    if !*queued_slot_held {
-        if session.queued_prompts >= max_queued {
-            return Err(JsonRpcError::new(
-                ERR_INVALID_PARAMS,
-                format!("session prompt queue is full (max_queued_prompts = {max_queued})"),
-            ));
+fn wake_next_prompt(session: &mut LogicalSessionState) {
+    while let Some(prompt) = session.queued_prompts.front_mut() {
+        let Some(ready) = prompt.ready.take() else {
+            return; // The head already has permission to claim the slot.
+        };
+        if ready.send(()).is_ok() {
+            return;
         }
-        session.queued_prompts = session.queued_prompts.saturating_add(1);
-        *queued_slot_held = true;
-    }
-    let deadline =
-        *drain_deadline.get_or_insert_with(|| tokio::time::Instant::now() + queue_timeout);
-    Ok(SlotAttempt::Wait {
-        notify: Arc::clone(&session.turn_released),
-        deadline,
-    })
-}
-
-async fn release_queued_slot_on_timeout(
-    state: &ServerState,
-    session_id: &SessionId,
-    queued_slot_held: bool,
-) {
-    if !queued_slot_held {
-        return;
-    }
-    let mut sessions = state.sessions.lock().await;
-    if let Some(session) = sessions.get_mut(session_id) {
-        session.queued_prompts = session.queued_prompts.saturating_sub(1);
+        session.queued_prompts.pop_front();
     }
 }
 
-/// Acquires the exclusive turn slot for `session_id` with bounded "Send now"
-/// cancel-drain waiting (`CANCEL_DRAIN_TIMEOUT`) and optional bounded FIFO
-/// prompt queuing (`session.max_queued_prompts`).
+fn unknown_session(session_id: &SessionId) -> JsonRpcError {
+    JsonRpcError::new(
+        ERR_INVALID_PARAMS,
+        format!("unknown sessionId '{session_id}'"),
+    )
+}
+
+/// Registers the prompt in request order, then waits for the exclusive turn slot.
 pub(super) async fn reserve_turn_slot(
     state: &Arc<ServerState>,
     session_id: &SessionId,
     turn_id: &TurnId,
+    registered: oneshot::Sender<()>,
 ) -> Result<ReservedTurnPlan, JsonRpcError> {
-    let max_queued = state.config.session.max_queued_prompts;
-    let queue_timeout = Duration::from_secs(state.config.orchestrator.turn_max_timeout_secs);
-    let mut queued_slot_held = false;
-    let mut drain_deadline: Option<tokio::time::Instant> = None;
-
-    loop {
-        let attempt = {
-            let mut sessions = state.sessions.lock().await;
-            let Some(session) = sessions.get_mut(session_id) else {
-                return Err(JsonRpcError::new(
-                    ERR_INVALID_PARAMS,
-                    format!("unknown sessionId '{session_id}'"),
-                ));
-            };
-            try_claim_or_wait_slot(
-                session,
-                turn_id,
-                max_queued,
-                queue_timeout,
-                &mut queued_slot_held,
-                &mut drain_deadline,
-            )?
-        };
-
-        let (wait_notify, wait_deadline) = match attempt {
-            SlotAttempt::Claimed(plan) => return Ok(*plan),
-            SlotAttempt::Wait { notify, deadline } => (notify, deadline),
-        };
-
-        let notified = wait_notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-
-        let already_idle = {
-            let sessions = state.sessions.lock().await;
-            sessions
-                .get(session_id)
-                .is_some_and(|s| !s.lifecycle.is_active() && s.active_turn.is_none())
-        };
-        if already_idle {
-            continue;
+    let (wait, deadline) = {
+        let mut sessions = state.sessions.lock().await;
+        let session = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| unknown_session(session_id))?;
+        if is_idle(session) && session.queued_prompts.is_empty() {
+            let _ = registered.send(());
+            return claim_slot(session, turn_id);
         }
+        let queued = enqueue_prompt(
+            session,
+            turn_id,
+            state.config.session.max_queued_prompts,
+            Duration::from_secs(state.config.orchestrator.turn_max_timeout_secs),
+        )?;
+        let _ = registered.send(());
+        queued
+    };
 
-        if tokio::time::timeout_at(wait_deadline, notified)
-            .await
-            .is_err()
+    let ready = tokio::time::timeout_at(deadline, wait).await;
+    let mut sessions = state.sessions.lock().await;
+    let session = sessions
+        .get_mut(session_id)
+        .ok_or_else(|| unknown_session(session_id))?;
+    match ready {
+        Ok(Ok(()))
+            if session
+                .queued_prompts
+                .front()
+                .is_some_and(|head| &head.turn_id == turn_id) =>
         {
-            release_queued_slot_on_timeout(state, session_id, queued_slot_held).await;
-            return Err(JsonRpcError::new(
+            session.queued_prompts.pop_front();
+            claim_slot(session, turn_id)
+        }
+        Ok(_) => Err(unknown_session(session_id)),
+        Err(_) => {
+            session
+                .queued_prompts
+                .retain(|prompt| &prompt.turn_id != turn_id);
+            if is_idle(session) {
+                wake_next_prompt(session);
+            }
+            Err(JsonRpcError::new(
                 ERR_INVALID_PARAMS,
                 "previous turn did not finish draining before timeout; please retry",
-            ));
+            ))
         }
     }
 }
 
-/// Releases the per-session turn lock and wakes any bounded waiter.
+/// Releases the per-session turn lock and wakes the head of the prompt queue.
 pub(super) async fn release_turn_slot(state: &Arc<ServerState>, session_id: &SessionId) {
     let mut sessions = state.sessions.lock().await;
     if let Some(session) = sessions.get_mut(session_id) {
         session.lifecycle = TurnLifecycle::Idle;
         session.active_turn = None;
-        session.turn_released.notify_waiters();
+        wake_next_prompt(session);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AcpServer;
+    use crate::config_options::SessionSelection;
+    use kat0_nexus_core::config::NexusConfig;
+    use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
+    use kat0_nexus_core::session::RuntimeId;
+    use kat0_nexus_runtimes::AgentRegistry;
+    use kat0_nexus_store::AsyncSqliteStore;
+    use tokio::sync::mpsc;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn concurrent_waiters_claim_the_slot_in_registration_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = NexusConfig::default();
+        config.session.max_queued_prompts = 3;
+        let tracer = WireTracer::new(false, 512, SecretRedactor::default())?;
+        let server = AcpServer::new(
+            config,
+            AsyncSqliteStore::open_in_memory().await?,
+            AgentRegistry::with_adapters(Vec::new(), 0, None),
+            SecretRedactor::default(),
+            tracer,
+        );
+        let state = &server.state;
+        let session_id = SessionId::new("fifo-session")?;
+        let root = tempfile::tempdir()?;
+        let cwd = CanonicalWorkspaceRoot::new(root.path().canonicalize()?.to_string_lossy())?;
+        let mut session = LogicalSessionState::new(
+            cwd,
+            SessionSelection {
+                model: Some(ModelDescriptor {
+                    runtime_id: RuntimeId::new("test")?,
+                    provider: "test".to_owned(),
+                    model_id: "test".to_owned(),
+                    display_name: "test".to_owned(),
+                    reasoning_options: Vec::new(),
+                    default_reasoning: None,
+                    context_window_tokens: None,
+                }),
+                reasoning: None,
+                mode: None,
+                compression_enabled: false,
+                force_fresh_handoff: false,
+            },
+            false,
+        );
+        session.lifecycle = TurnLifecycle::Running {
+            turn_id: TurnId::new("initial")?,
+        };
+        state
+            .sessions
+            .lock()
+            .await
+            .insert(session_id.clone(), session);
+
+        let (claimed, mut order) = mpsc::channel(3);
+        let mut tasks = Vec::new();
+        for position in 1..=3 {
+            let turn_id = TurnId::new(format!("turn-{position}"))?;
+            let (registered, registration) = oneshot::channel();
+            let (advance, released) = oneshot::channel();
+            let (state, session_id, claimed) =
+                (Arc::clone(state), session_id.clone(), claimed.clone());
+            let task = tokio::spawn(async move {
+                assert!(
+                    reserve_turn_slot(&state, &session_id, &turn_id, registered)
+                        .await
+                        .is_ok()
+                );
+                assert!(claimed.send(position).await.is_ok());
+                assert!(released.await.is_ok());
+                release_turn_slot(&state, &session_id).await;
+            });
+            registration.await?;
+            tasks.push((advance, task));
+        }
+        release_turn_slot(state, &session_id).await;
+        for (position, (advance, task)) in tasks.into_iter().enumerate() {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), order.recv()).await?,
+                Some(position + 1),
+            );
+            assert!(advance.send(()).is_ok());
+            task.await?;
+        }
+        Ok(())
     }
 }

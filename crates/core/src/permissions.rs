@@ -892,54 +892,23 @@ impl WorkspacePolicyEvaluator {
                     .to_owned(),
             );
         }
-        if args.iter().any(|a| {
-            a == "-c"
-                || a.starts_with("-c")
-                || a == "--output"
-                || a.starts_with("--output=")
-                || a == "-o"
-                || a.starts_with("-o")
-        }) {
+        if git_has_unsafe_options(args) {
             return (
                 OperationCategory::TerminalOther,
                 PermissionDecision::Ask,
-                "git invocation with config override or file output flag requires explicit approval"
-                    .to_owned(),
+                "git invocation with an unsafe option requires explicit approval".to_owned(),
             );
         }
-        let subcmd = args
-            .iter()
-            .find(|a| !a.starts_with('-'))
-            .map(String::as_str)
-            .unwrap_or("");
-
-        match subcmd {
-            "status" | "diff" | "log" | "show" | "rev-parse" | "describe" | "ls-files" => (
+        if let Some(index) = git_read_subcommand(args) {
+            return (
                 OperationCategory::GitRead,
                 self.config.git.read,
-                format!("read-only git query 'git {subcmd}'"),
-            ),
-            "branch" => {
-                let mutating = args.iter().any(|a| {
-                    matches!(
-                        a.as_str(),
-                        "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "-f" | "--delete" | "--force"
-                    )
-                });
-                if mutating {
-                    (
-                        OperationCategory::TerminalDestructive,
-                        self.config.terminal.destructive,
-                        "mutating git branch command requires explicit approval".to_owned(),
-                    )
-                } else {
-                    (
-                        OperationCategory::GitRead,
-                        self.config.git.read,
-                        "read-only git branch listing".to_owned(),
-                    )
-                }
-            }
+                format!("read-only git query 'git {}'", args[index]),
+            );
+        }
+        let subcmd = git_subcommand_index(args).map_or("", |index| args[index].as_str());
+
+        match subcmd {
             "commit" => (
                 OperationCategory::GitCommit,
                 self.config.git.commit,
@@ -994,7 +963,12 @@ impl WorkspacePolicyEvaluator {
                         self.config.terminal.test,
                         format!("cargo {sub} inside workspace sandbox"),
                     )),
-                    "clippy" | "fmt" => Some((
+                    "clippy" => Some((
+                        OperationCategory::TerminalLint,
+                        self.config.terminal.lint,
+                        format!("cargo {sub} inside workspace sandbox"),
+                    )),
+                    "fmt" if formatter_checks_only(args) => Some((
                         OperationCategory::TerminalLint,
                         self.config.terminal.lint,
                         format!("cargo {sub} inside workspace sandbox"),
@@ -1002,6 +976,15 @@ impl WorkspacePolicyEvaluator {
                     _ => None,
                 }
             }
+            "make"
+                if args.is_empty()
+                    || !args.iter().all(|arg| {
+                        matches!(arg.as_str(), "all" | "build" | "check" | "test" | "lint")
+                    }) =>
+            {
+                None
+            }
+            "cmake" if args.iter().any(|arg| arg.starts_with("-P")) => None,
             "rustc" | "make" | "cmake" => Some((
                 OperationCategory::TerminalBuild,
                 self.config.terminal.build,
@@ -1012,6 +995,26 @@ impl WorkspacePolicyEvaluator {
                 self.config.terminal.test,
                 "pytest inside workspace sandbox".to_owned(),
             )),
+            "rustfmt" if !formatter_checks_only(args) => None,
+            "eslint"
+                if args.iter().any(|arg| {
+                    arg.starts_with("--fix")
+                        || arg.starts_with("--output-file")
+                        || arg.starts_with("-o")
+                }) =>
+            {
+                None
+            }
+            "ruff"
+                if sub != "check"
+                    || args.iter().any(|arg| {
+                        arg.starts_with("--fix")
+                            || arg.starts_with("--unsafe-fixes")
+                            || arg.starts_with("--output-file")
+                    }) =>
+            {
+                None
+            }
             "rustfmt" | "eslint" | "ruff" => Some((
                 OperationCategory::TerminalLint,
                 self.config.terminal.lint,
@@ -1117,6 +1120,74 @@ fn credential_path_components(path: &str) -> bool {
         previous = component;
     }
     false
+}
+
+fn formatter_checks_only(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--check")
+        && !args
+            .iter()
+            .any(|arg| arg.starts_with("--emit") || arg.starts_with("--config"))
+}
+
+fn git_has_unsafe_options(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        [
+            "-C",
+            "-c",
+            "-o",
+            "--git-dir",
+            "--work-tree",
+            "--output",
+            "--exec-path",
+            "--config-env",
+            "--pager",
+            "--ext-diff",
+            "--textconv",
+        ]
+        .iter()
+        .any(|prefix| arg.starts_with(prefix))
+    })
+}
+
+fn git_subcommand_index(args: &[String]) -> Option<usize> {
+    let index = args
+        .iter()
+        .take_while(|arg| matches!(arg.as_str(), "--no-optional-locks" | "--no-pager"))
+        .count();
+    args.get(index)
+        .filter(|arg| !arg.starts_with('-'))
+        .map(|_| index)
+}
+
+/// Returns the index of a Git subcommand classified as a read-only query.
+#[must_use]
+pub fn git_read_subcommand(args: &[String]) -> Option<usize> {
+    if git_has_unsafe_options(args) {
+        return None;
+    }
+    let index = git_subcommand_index(args)?;
+    match args[index].as_str() {
+        "status" | "diff" | "log" | "show" | "rev-parse" | "describe" | "ls-files" => Some(index),
+        "branch"
+            if args[index + 1..].iter().all(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "--list"
+                        | "--show-current"
+                        | "--all"
+                        | "--remotes"
+                        | "-a"
+                        | "-r"
+                        | "-v"
+                        | "-vv"
+                        | "--verbose"
+                )
+            }) =>
+        {
+            Some(index)
+        }
+        _ => None,
+    }
 }
 
 // Restrict the read-only profile to Git forms that do not request script or
@@ -1297,6 +1368,66 @@ fn path_token_is_outside(workspace_root: &CanonicalWorkspaceRoot, token: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_and_development_mutations_require_confirmation() -> Result<(), CoreError> {
+        let root = CanonicalWorkspaceRoot::new("/workspace")?;
+        let evaluator = WorkspacePolicyEvaluator::new(PermissionsConfig::default());
+        for (command, args, expected) in [
+            ("git", &["branch", "nueva"][..], PermissionDecision::Ask),
+            (
+                "git",
+                &["branch", "--set-upstream-to=main"],
+                PermissionDecision::Ask,
+            ),
+            ("git", &["--exec-path=.", "status"], PermissionDecision::Ask),
+            (
+                "git",
+                &["--config-env=core.fsmonitor=VALUE", "status"],
+                PermissionDecision::Ask,
+            ),
+            ("git", &["--pager", "status"], PermissionDecision::Ask),
+            ("git", &["--unknown", "status"], PermissionDecision::Ask),
+            ("git", &["diff", "--ext-diff"], PermissionDecision::Ask),
+            ("git", &["log", "--textconv"], PermissionDecision::Ask),
+            (
+                "git",
+                &["--no-pager", "branch", "--list"],
+                PermissionDecision::Allow,
+            ),
+            ("git", &["status", "--short"], PermissionDecision::Allow),
+            ("make", &["deploy"], PermissionDecision::Ask),
+            ("make", &["build", "test"], PermissionDecision::Allow),
+            ("cmake", &["-P", "x.cmake"], PermissionDecision::Ask),
+            ("cmake", &["-Px.cmake"], PermissionDecision::Ask),
+            ("cargo", &["fmt"], PermissionDecision::Ask),
+            ("cargo", &["fmt", "--check"], PermissionDecision::Allow),
+            ("rustfmt", &["src.rs"], PermissionDecision::Ask),
+            ("rustfmt", &["--check", "src.rs"], PermissionDecision::Allow),
+            ("eslint", &["--fix"], PermissionDecision::Ask),
+            (
+                "eslint",
+                &["--output-file=lint.json"],
+                PermissionDecision::Ask,
+            ),
+            ("ruff", &["--fix"], PermissionDecision::Ask),
+            ("ruff", &["check", "--fix"], PermissionDecision::Ask),
+            ("ruff", &["format"], PermissionDecision::Ask),
+        ] {
+            let operation = OperationKind::TerminalCommand {
+                command: command.to_owned(),
+                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            };
+            let result = evaluator.evaluate(
+                &root,
+                Some(TrustScope::Session),
+                &operation,
+                PermissionDecision::Allow,
+            );
+            assert_eq!(result.decision, expected, "{command} {args:?}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn credential_paths_use_components_and_preserve_env_templates() {

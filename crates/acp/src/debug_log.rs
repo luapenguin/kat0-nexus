@@ -33,6 +33,7 @@ use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::jsonrpc::{MAX_JSON_TRAVERSAL_DEPTH, omit_json_subtree};
 use kat0_nexus_core::mcp::scrub_inbound_acp_line_for_trace;
 use kat0_nexus_core::redaction::{SecretRedactor, SharedRedactor, WireDirection, WireTraceSink};
 use kat0_nexus_core::session::ContentHash;
@@ -523,6 +524,14 @@ fn extract_traceparent(val: &Value) -> Option<String> {
 }
 
 fn strip_heavy_payloads(value: &mut Value) {
+    strip_payloads_at_depth(value, MAX_JSON_TRAVERSAL_DEPTH);
+}
+
+fn strip_payloads_at_depth(value: &mut Value, remaining: usize) {
+    if remaining == 0 {
+        omit_json_subtree(value);
+        return;
+    }
     match value {
         Value::Object(map) => {
             for (key, child) in map.iter_mut() {
@@ -538,12 +547,12 @@ fn strip_heavy_payloads(value: &mut Value) {
                     *child = omitted_payload_marker(s.as_bytes());
                     continue;
                 }
-                strip_heavy_payloads(child);
+                strip_payloads_at_depth(child, remaining - 1);
             }
         }
         Value::Array(items) => {
             for item in items.iter_mut() {
-                strip_heavy_payloads(item);
+                strip_payloads_at_depth(item, remaining - 1);
             }
         }
         Value::String(s) if s.len() > MAX_INLINE_FIELD_BYTES || s.starts_with("data:image/") => {
@@ -660,6 +669,18 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn stripping_truncates_deep_payloads() {
+        let mut value = (0..200).fold(Value::String("deep-payload".to_owned()), |child, _| {
+            Value::Array(vec![child])
+        });
+        strip_heavy_payloads(&mut value);
+        for _ in 0..MAX_JSON_TRAVERSAL_DEPTH {
+            value = value[0].take();
+        }
+        assert!(value.is_null());
+    }
 
     #[tokio::test]
     async fn stage5_concurrent_multi_instance_debug_log_rotation_is_race_free()

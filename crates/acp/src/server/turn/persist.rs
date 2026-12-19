@@ -310,7 +310,7 @@ async fn replace_session_plan(
         )
         .await
     {
-        tracing::warn!(session_id = %session_id, "failed to persist session plan: {err}");
+        tracing::warn!(error = %state.redactor.redact(&err.to_string()), "failed to persist session plan");
     }
 }
 
@@ -335,7 +335,7 @@ async fn record_blocked_turn(
         updated_at_ms: now_epoch_ms(),
     };
     if let Err(err) = state.store.record_blocked_task(task, source_event_id).await {
-        tracing::warn!(session_id = %session_id, "failed to persist blocked task: {err}");
+        tracing::warn!(error = %state.redactor.redact(&err.to_string()), "failed to persist blocked task");
     }
 }
 
@@ -348,7 +348,8 @@ pub(super) async fn record_turn_token_metrics(
     active_handoff: Option<(HandoffPackage, String)>,
     outcome: &TurnOutcome,
 ) {
-    if !state.config.telemetry.tokens.enabled {
+    let tokens = &state.config.telemetry.tokens;
+    if !tokens.enabled || !tokens.track_per_agent || !tokens.track_per_session {
         return;
     }
     let compression = &state.config.context.compression;

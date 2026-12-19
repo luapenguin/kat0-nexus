@@ -151,23 +151,28 @@ async fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.bytes).into_owned())
 }
 
+/// Shared options for Git queries that must avoid repository-configured helpers.
+pub(crate) fn hardened_git_prefix() -> Vec<String> {
+    [
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.sshCommand=false",
+        "-c",
+        "diff.external=",
+        "-c",
+        "core.pager=cat",
+        "--no-optional-locks",
+        "--no-pager",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
 async fn run_git_bounded(dir: &Path, args: &[&str], max_bytes: usize) -> Option<GitOutput> {
-    // Harden Git probes against malicious repository `.git/config` directives
-    // (`core.fsmonitor`, `core.hooksPath`, `diff.external`, `core.sshCommand`)
-    // and avoid creating `.git/index.lock` writes on read-only status queries.
-    let mut hardened_args: Vec<String> = vec![
-        "-c".to_owned(),
-        "core.fsmonitor=false".to_owned(),
-        "-c".to_owned(),
-        "core.hooksPath=/dev/null".to_owned(),
-        "-c".to_owned(),
-        "core.sshCommand=false".to_owned(),
-        "-c".to_owned(),
-        "diff.external=".to_owned(),
-        "-c".to_owned(),
-        "core.pager=cat".to_owned(),
-        "--no-optional-locks".to_owned(),
-    ];
+    let mut hardened_args = hardened_git_prefix();
     hardened_args.extend(args.iter().map(|s| (*s).to_owned()));
 
     let git_env = [

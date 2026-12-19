@@ -102,6 +102,80 @@ impl NexusConfig {
                 self.schema_version
             )));
         }
+        for (field, configured, supported) in [
+            ("session.backend", self.session.backend.as_str(), "sqlite"),
+            (
+                "context.strategy",
+                self.context.strategy.as_str(),
+                "incremental",
+            ),
+            (
+                "context.retrieval.backend",
+                self.context.retrieval.backend.as_str(),
+                "sqlite-fts5",
+            ),
+            ("workspace.source", self.workspace.source.as_str(), "acp"),
+            (
+                "permissions.scope",
+                self.permissions.scope.as_str(),
+                "workspace",
+            ),
+            (
+                "permissions.mcp.scope",
+                self.permissions.mcp.scope.as_str(),
+                "workspace",
+            ),
+        ] {
+            if configured != supported {
+                return Err(CoreError::InvalidConfig(format!(
+                    "{field} only supports '{supported}'"
+                )));
+            }
+        }
+        for (field, enabled) in [
+            ("workspace.auto_detect", self.workspace.auto_detect),
+            (
+                "workspace.inherit_permissions",
+                self.workspace.inherit_permissions,
+            ),
+            ("permissions.mcp.inherit", self.permissions.mcp.inherit),
+        ] {
+            if !enabled {
+                return Err(CoreError::InvalidConfig(format!("{field} must be true")));
+            }
+        }
+        let compression = &self.context.compression;
+        if compression.engine != LEGACY_COMPRESSION_ENGINE
+            && (!matches!(
+                compression.backend,
+                CompressionBackend::Noop | CompressionBackend::Lexical
+            ) || compression.engine != compression.backend.as_str())
+        {
+            return Err(CoreError::InvalidConfig(
+                "context.compression.engine must match context.compression.backend ('noop' or 'lexical'); the legacy 'llmlingua-2' value is accepted for compatibility".to_owned(),
+            ));
+        }
+        if compression.model != LEGACY_COMPRESSION_MODEL {
+            return Err(CoreError::InvalidConfig(
+                "context.compression.model cannot select a runtime model; remove the custom value to use the default".to_owned(),
+            ));
+        }
+        let tokens = &self.telemetry.tokens;
+        if tokens.enabled {
+            for (field, enabled) in [
+                ("telemetry.tokens.track_per_agent", tokens.track_per_agent),
+                (
+                    "telemetry.tokens.track_per_session",
+                    tokens.track_per_session,
+                ),
+            ] {
+                if !enabled {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "{field} must be true when token telemetry is enabled; disable telemetry.tokens.enabled to omit those records"
+                    )));
+                }
+            }
+        }
         if self.orchestrator.max_parallel_agents == 0
             || self.orchestrator.max_parallel_agents > MAX_PARALLEL_AGENTS_CAP
         {
@@ -953,8 +1027,12 @@ impl ContextCompressionConfig {
     }
 }
 
+const LEGACY_COMPRESSION_ENGINE: &str = "llmlingua-2";
+const LEGACY_COMPRESSION_MODEL: &str =
+    "microsoft/llmlingua-2-bert-base-multilingual-cased-meetingbank";
+
 fn default_engine() -> String {
-    "llmlingua-2".to_owned()
+    LEGACY_COMPRESSION_ENGINE.to_owned()
 }
 
 fn default_local() -> String {
@@ -962,7 +1040,7 @@ fn default_local() -> String {
 }
 
 fn default_model() -> String {
-    "microsoft/llmlingua-2-bert-base-multilingual-cased-meetingbank".to_owned()
+    LEGACY_COMPRESSION_MODEL.to_owned()
 }
 
 fn default_fallback() -> String {
@@ -1346,6 +1424,90 @@ const fn default_max_trace_line_bytes() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_five_rejects_unsupported_configuration() -> Result<(), CoreError> {
+        for (table, setting, field) in [
+            ("session", r#"backend = "memory""#, "session.backend"),
+            ("context", r#"strategy = "full""#, "context.strategy"),
+            (
+                "context.retrieval",
+                r#"backend = "memory""#,
+                "context.retrieval.backend",
+            ),
+            (
+                "context.compression",
+                r#"engine = "unsupported""#,
+                "context.compression.engine",
+            ),
+            (
+                "context.compression",
+                r#"engine = "lexical"
+backend = "noop""#,
+                "context.compression.engine",
+            ),
+            (
+                "context.compression",
+                r#"model = "custom""#,
+                "context.compression.model",
+            ),
+            ("workspace", "auto_detect = false", "workspace.auto_detect"),
+            ("workspace", r#"source = "manual""#, "workspace.source"),
+            (
+                "workspace",
+                "inherit_permissions = false",
+                "workspace.inherit_permissions",
+            ),
+            ("permissions", r#"scope = "global""#, "permissions.scope"),
+            (
+                "permissions.mcp",
+                r#"scope = "global""#,
+                "permissions.mcp.scope",
+            ),
+            (
+                "permissions.mcp",
+                "inherit = false",
+                "permissions.mcp.inherit",
+            ),
+            (
+                "telemetry.tokens",
+                "track_per_agent = false",
+                "telemetry.tokens.track_per_agent",
+            ),
+            (
+                "telemetry.tokens",
+                "track_per_session = false",
+                "telemetry.tokens.track_per_session",
+            ),
+        ] {
+            let result = NexusConfig::from_toml_str(&format!(
+                "[{table}]
+{setting}"
+            ));
+            assert!(
+                matches!(result, Err(CoreError::InvalidConfig(ref message)) if message.contains(field)),
+                "{field}: {result:?}"
+            );
+        }
+        NexusConfig::from_toml_str(
+            "[telemetry.tokens]
+enabled = false
+track_per_agent = false
+track_per_session = false",
+        )?;
+        for backend in ["noop", "lexical"] {
+            let config = NexusConfig::from_toml_str(&format!(
+                "[context.compression]
+engine = {backend:?}
+backend = {backend:?}"
+            ))?;
+            assert_eq!(
+                config.context.compression.backend_for(true).as_str(),
+                backend
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn default_config_roundtrips_and_validates() -> Result<(), Box<dyn std::error::Error>> {

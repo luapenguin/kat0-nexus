@@ -13,6 +13,7 @@ use serde_json::Value;
 use url::{Host, Url};
 
 use crate::error::CoreError;
+use crate::jsonrpc::{MAX_JSON_TRAVERSAL_DEPTH, omit_json_subtree};
 use crate::redaction::SharedRedactor;
 
 /// Maximum serialized UTF-8 byte length accepted for an elicitation `requestedSchema`.
@@ -255,14 +256,22 @@ pub fn redact_elicitation_params(params: &mut Value, redactor: &SharedRedactor) 
         *msg = snap.redact(msg);
     }
     if let Some(schema) = obj.get_mut("requestedSchema") {
-        redact_schema_value(schema, &snap);
+        redact_schema_value(schema, &snap, MAX_JSON_TRAVERSAL_DEPTH);
     }
     if let Some(Value::String(raw_url)) = obj.get_mut("url") {
         *raw_url = redact_url_query_and_text(raw_url, &snap);
     }
 }
 
-fn redact_schema_value(value: &mut Value, redactor: &crate::redaction::SecretRedactor) {
+fn redact_schema_value(
+    value: &mut Value,
+    redactor: &crate::redaction::SecretRedactor,
+    remaining: usize,
+) {
+    if remaining == 0 {
+        omit_json_subtree(value);
+        return;
+    }
     match value {
         Value::Object(map) => {
             for (k, v) in map.iter_mut() {
@@ -270,24 +279,30 @@ fn redact_schema_value(value: &mut Value, redactor: &crate::redaction::SecretRed
                     if let Value::String(s) = v {
                         *s = redactor.redact(s);
                     } else {
-                        redact_schema_value(v, redactor);
+                        redact_schema_value(v, redactor, remaining - 1);
                     }
                 } else if matches!(k.as_str(), "enum" | "examples") {
-                    if let Value::Array(items) = v {
+                    if remaining > 2
+                        && let Value::Array(items) = v
+                    {
                         for item in items {
                             if let Value::String(s) = item {
                                 *s = redactor.redact(s);
+                            } else {
+                                redact_schema_value(item, redactor, remaining - 2);
                             }
                         }
+                    } else {
+                        redact_schema_value(v, redactor, remaining - 1);
                     }
                 } else {
-                    redact_schema_value(v, redactor);
+                    redact_schema_value(v, redactor, remaining - 1);
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                redact_schema_value(item, redactor);
+                redact_schema_value(item, redactor, remaining - 1);
             }
         }
         _ => {}
@@ -422,6 +437,20 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn elicitation_redaction_truncates_deep_schema() {
+        let nested = (0..200).fold(json!({"description": "deep-secret"}), |child, _| {
+            Value::Array(vec![child])
+        });
+        let mut params = json!({"requestedSchema": nested});
+        redact_elicitation_params(&mut params, &SharedRedactor::default());
+        let mut schema = params["requestedSchema"].take();
+        for _ in 0..MAX_JSON_TRAVERSAL_DEPTH {
+            schema = schema[0].take();
+        }
+        assert!(schema.is_null());
+    }
 
     #[test]
     fn validates_safe_form_and_url_elicitations() -> Result<(), Box<dyn std::error::Error>> {

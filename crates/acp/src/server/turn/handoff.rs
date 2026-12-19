@@ -9,7 +9,8 @@ use std::sync::atomic::Ordering;
 
 use kat0_nexus_context::{HandoffBuilder, HandoffInput, NoopCompressor, count_tokens};
 use kat0_nexus_core::config::{CompressionBackend, ToolDiscoveryMode};
-use kat0_nexus_core::jsonrpc::{ERR_INTERNAL, JsonRpcError};
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::jsonrpc::JsonRpcError;
 use kat0_nexus_core::redaction::SharedRedactor;
 use kat0_nexus_core::session::{
     Checkpoint, ContentHash, Criticality, EventId, EventKind, HandoffPackage, PayloadBlob,
@@ -18,7 +19,6 @@ use kat0_nexus_core::session::{
 };
 use kat0_nexus_core::time::now_epoch_ms;
 use kat0_nexus_core::traits::{NewSessionEvent, PromptCompressor};
-use kat0_nexus_store::AsyncSqliteStore;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -177,7 +177,7 @@ pub(super) async fn build_handoff_if_needed(
         .filter(|ev| ev.criticality == Criticality::Critical)
         .count();
     let (tool_output_refs, spilled_payload_saved_tokens) =
-        collect_payload_refs_from_events(&state.store, session_id, &delta).await;
+        collect_payload_refs_from_events(state, session_id, &delta).await;
     let payload_ref_count = tool_output_refs.len();
     let delta_has_workspace_diff = delta.iter().any(|ev| ev.kind == EventKind::WorkspaceDiff);
 
@@ -210,7 +210,7 @@ pub(super) async fn build_handoff_if_needed(
         mcp_progressive_saved_tokens: compute_mcp_progressive_savings(state),
     });
 
-    let mut pkg = build_offloaded(&sources, retrieved_events).await?;
+    let mut pkg = build_offloaded(&sources, retrieved_events, &state.redactor).await?;
     // Without a checkpoint there is no history outside the delta, so what the
     // budget trimmed from its start is only reachable through full-text recovery.
     if confirmed_through.is_none()
@@ -225,7 +225,7 @@ pub(super) async fn build_handoff_if_needed(
         )
         .await;
         if !recovered.is_empty() {
-            pkg = build_offloaded(&sources, recovered).await?;
+            pkg = build_offloaded(&sources, recovered, &state.redactor).await?;
         }
     }
 
@@ -287,11 +287,17 @@ impl HandoffSources {
 async fn build_offloaded(
     sources: &Arc<HandoffSources>,
     retrieved_events: Vec<SessionEvent>,
+    redactor: &SharedRedactor,
 ) -> Result<HandoffPackage, JsonRpcError> {
     let sources = Arc::clone(sources);
     tokio::task::spawn_blocking(move || sources.build(&retrieved_events))
         .await
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("handoff worker join error: {err}")))
+        .map_err(|err| {
+            core_to_rpc(
+                &CoreError::Runtime(format!("handoff worker join error: {err}")),
+                redactor,
+            )
+        })
 }
 
 fn redact_snapshot(snapshot: &WorkspaceSnapshot, redactor: &SharedRedactor) -> WorkspaceSnapshot {
@@ -322,7 +328,7 @@ async fn fetch_retrieved_events(
     if !state.config.context.retrieval.enabled {
         return Vec::new();
     }
-    state
+    let events = match state
         .store
         .search_events(
             session_id.clone(),
@@ -331,7 +337,14 @@ async fn fetch_retrieved_events(
             Some(through_event_id),
         )
         .await
-        .unwrap_or_default()
+    {
+        Ok(events) => events,
+        Err(err) => {
+            tracing::warn!(error = %state.redactor.redact(&err.to_string()), "handoff event search degraded");
+            return Vec::new();
+        }
+    };
+    events
         .into_iter()
         .filter(|ev| {
             ev.event_id <= through_event_id
@@ -446,7 +459,7 @@ async fn emit_handoff_compaction_outcome(params: CompactionOutcomeParams<'_>) {
 ///
 /// A citation is untrusted text: only payloads owned by `session_id` are loaded.
 async fn collect_payload_refs_from_events(
-    store: &AsyncSqliteStore,
+    state: &ServerState,
     session_id: &SessionId,
     events: &[SessionEvent],
 ) -> (Vec<ToolOutputRef>, usize) {
@@ -467,18 +480,27 @@ async fn collect_payload_refs_from_events(
         if fetched_blobs.len() == MAX_PAYLOAD_REFS_PER_HANDOFF {
             break;
         }
-        let owned = store
+        match state
+            .store
             .session_references_blob(session_id.clone(), hash.clone())
             .await
-            .unwrap_or(false);
-        if !owned {
-            continue;
-        }
-        if let Ok(Some(blob)) = store.get_payload_blob(hash.clone()).await
-            && blob.content_bytes.len() <= remaining_bytes
         {
-            remaining_bytes -= blob.content_bytes.len();
-            fetched_blobs.push((hash, blob.content_bytes));
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(err) => {
+                tracing::warn!(error = %state.redactor.redact(&err.to_string()), "handoff payload ownership lookup degraded");
+                continue;
+            }
+        }
+        match state.store.get_payload_blob(hash.clone()).await {
+            Ok(Some(blob)) if blob.content_bytes.len() <= remaining_bytes => {
+                remaining_bytes -= blob.content_bytes.len();
+                fetched_blobs.push((hash, blob.content_bytes));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(error = %state.redactor.redact(&err.to_string()), "handoff payload retrieval degraded");
+            }
         }
     }
     if fetched_blobs.is_empty() {
@@ -504,7 +526,10 @@ async fn collect_payload_refs_from_events(
         (refs, saved_tokens)
     })
     .await
-    .unwrap_or_default()
+    .unwrap_or_else(|err| {
+        tracing::warn!(error = %state.redactor.redact(&err.to_string()), "handoff payload processing degraded");
+        (Vec::new(), 0)
+    })
 }
 
 /// Yields every well-formed `[payload_ref:<hash>]` found in `content`.
@@ -514,4 +539,57 @@ fn payload_ref_hashes(content: &str) -> impl Iterator<Item = ContentHash> + '_ {
         .skip(1)
         .filter_map(|rest| rest.split_once(']'))
         .filter_map(|(hex, _)| ContentHash::from_hex(hex.to_owned()).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AcpServer;
+    use kat0_nexus_core::config::NexusConfig;
+    use kat0_nexus_core::jsonrpc::ERR_INTERNAL;
+    use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
+    use kat0_nexus_runtimes::AgentRegistry;
+    use kat0_nexus_store::AsyncSqliteStore;
+
+    #[tokio::test]
+    async fn handoff_redacts_store_errors_in_rpc_response() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("handoff.sqlite");
+        let store = AsyncSqliteStore::open(&path).await?;
+        let connection = rusqlite::Connection::open(path)?;
+        connection.execute_batch("DROP TABLE checkpoints")?;
+
+        let mut redactor = SecretRedactor::default();
+        redactor.register("checkpoints".into());
+        let server = AcpServer::new(
+            NexusConfig::default(),
+            store,
+            AgentRegistry::with_adapters(Vec::new(), 0, None),
+            redactor.clone(),
+            WireTracer::new(false, 512, redactor)?,
+        );
+        let (out_tx, _out_rx) = mpsc::channel(1);
+        let result = build_handoff_if_needed(
+            &server.state,
+            &out_tx,
+            HandoffBuildRequest {
+                session_id: &SessionId::new("handoff-test")?,
+                runtime_id: &RuntimeId::new("handoff-test")?,
+                prompt_text: "resume",
+                active_workspace: None,
+                force_reconstruct: false,
+                ignore_checkpoint: false,
+                compression_enabled: false,
+                exclude_event_id: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(err) if err.code == ERR_INTERNAL && err.message.contains("[REDACTED]")
+                && !err.message.contains("checkpoints")
+        ));
+        Ok(())
+    }
 }

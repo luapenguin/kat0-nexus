@@ -28,7 +28,7 @@ use kat0_nexus_runtimes::jsonrpc::{read_bounded_line, write_bounded_frame};
 use kat0_nexus_store::AsyncSqliteStore;
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::elicitation::ElicitationBroker;
@@ -66,6 +66,8 @@ const OUTBOUND_QUEUE_CAPACITY: usize = 128;
 pub struct AcpServer {
     state: Arc<ServerState>,
     tracer: WireTracer,
+    #[cfg(test)]
+    prompt_task_peak: std::sync::atomic::AtomicUsize,
 }
 
 impl AcpServer {
@@ -109,6 +111,8 @@ impl AcpServer {
                 db_path,
             )),
             tracer,
+            #[cfg(test)]
+            prompt_task_peak: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -161,7 +165,26 @@ impl AcpServer {
         let mut prompt_tasks: JoinSet<()> = JoinSet::new();
 
         loop {
-            let line = match read_bounded_line(&mut reader, limits).await {
+            while let Some(result) = prompt_tasks.try_join_next() {
+                self.report_prompt_join(result);
+            }
+            #[cfg(test)]
+            self.prompt_task_peak
+                .fetch_max(prompt_tasks.len(), std::sync::atomic::Ordering::Relaxed);
+            // Keep this read alive while reaping tasks: it may have consumed a partial frame.
+            let read = read_bounded_line(&mut reader, limits);
+            tokio::pin!(read);
+            let frame_bytes = loop {
+                tokio::select! {
+                    result = prompt_tasks.join_next(), if !prompt_tasks.is_empty() => {
+                        if let Some(result) = result {
+                            self.report_prompt_join(result);
+                        }
+                    }
+                    result = &mut read => break result,
+                }
+            };
+            let line = match frame_bytes {
                 Ok(Some(line)) => line,
                 Ok(None) => {
                     tracing::info!("ACP stdin reached EOF; initiating clean shutdown");
@@ -213,7 +236,15 @@ impl AcpServer {
         // Reap or abort in-flight turn tasks, shut down local MCP brokers/servers,
         // drop outbound RPC holders, and terminate every supervised runtime process group.
         prompt_tasks.abort_all();
-        while prompt_tasks.join_next().await.is_some() {}
+        while let Some(result) = prompt_tasks.join_next().await {
+            if result
+                .as_ref()
+                .is_err_and(tokio::task::JoinError::is_cancelled)
+            {
+                continue;
+            }
+            self.report_prompt_join(result);
+        }
         if let Some(services) = self.state.take_services()
             && let Some(mcp_mgr) = &services.mcp_manager
         {
@@ -310,6 +341,12 @@ impl AcpServer {
         })
     }
 
+    fn report_prompt_join(&self, result: Result<(), tokio::task::JoinError>) {
+        if let Err(err) = result {
+            tracing::warn!(error = %self.state.redactor.redact(&err.to_string()), "ACP prompt task failed to join");
+        }
+    }
+
     async fn dispatch_frame(
         &self,
         frame: InboundFrame,
@@ -322,9 +359,12 @@ impl AcpServer {
                 if method == "session/prompt" {
                     let state = Arc::clone(&self.state);
                     let tx = out_tx.clone();
+                    let (registered, wait_for_registration) = oneshot::channel();
                     prompt_tasks.spawn(async move {
-                        handle_session_prompt(state, tx, id, params).await;
+                        handle_session_prompt(state, tx, id, params, registered).await;
                     });
+                    // Preserve wire order without waiting for queued turns to execute.
+                    let _ = wait_for_registration.await;
                     return true;
                 }
                 let (response, post_notifications) =
@@ -442,5 +482,80 @@ impl AcpServer {
         root: &CanonicalWorkspaceRoot,
     ) -> Result<bool, CoreError> {
         revoke_workspace_hot(&self.state, root).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+    use kat0_nexus_core::redaction::SecretRedactor;
+    use kat0_nexus_core::session::SessionId;
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    use super::state::LogicalSessionState;
+    use super::*;
+    use crate::config_options::SessionSelection;
+
+    #[tokio::test]
+    async fn sustained_connection_reaps_completed_prompt_tasks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = NexusConfig::default();
+        config.mcp.enabled = false;
+        let server = Arc::new(AcpServer::new(
+            config,
+            AsyncSqliteStore::open_in_memory().await?,
+            AgentRegistry::with_adapters(Vec::new(), 0, None),
+            SecretRedactor::default(),
+            WireTracer::new(false, 512, SecretRedactor::default())?,
+        ));
+        let temp = tempfile::tempdir()?;
+        let cwd = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+        let session_id = SessionId::new("prompt-stress")?;
+        server.state.sessions.lock().await.insert(
+            session_id.clone(),
+            LogicalSessionState::new(
+                cwd,
+                SessionSelection::initial(&Default::default(), "test", false),
+                false,
+            ),
+        );
+
+        let (client, connection) = tokio::io::duplex(64 * 1024);
+        let (server_rx, server_tx) = tokio::io::split(connection);
+        let serve = Arc::clone(&server);
+        let serving =
+            tokio::spawn(async move { serve.serve_io(BufReader::new(server_rx), server_tx).await });
+        let (rx, mut tx) = tokio::io::split(client);
+        let mut lines = BufReader::new(rx).lines();
+        for id in 1..=500 {
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": session_id.as_str(),
+                    "prompt": [{"type": "text", "text": "/nexus-unknown"}]
+                }
+            });
+            tx.write_all(format!("{frame}\n").as_bytes()).await?;
+            loop {
+                let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+                    .await??
+                    .ok_or_else(|| std::io::Error::other("server closed the connection"))?;
+                let response: Value = serde_json::from_str(&line)?;
+                if response["id"] == id {
+                    assert_eq!(response["result"]["stopReason"], "end_turn");
+                    break;
+                }
+            }
+        }
+        tx.shutdown().await?;
+        tokio::time::timeout(Duration::from_secs(5), serving).await???;
+        assert!(server.prompt_task_peak.load(Ordering::Relaxed) <= 1);
+        Ok(())
     }
 }

@@ -24,7 +24,7 @@ use kat0_nexus_core::runtime::{PromptImage, PromptResource};
 use kat0_nexus_core::session::{SessionId, TurnId, TurnState};
 use kat0_nexus_core::time::now_epoch_ms;
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::commands::{execute_local_command, parse_local_command};
 use crate::errors::core_to_rpc;
@@ -50,8 +50,9 @@ pub(super) async fn handle_session_prompt(
     out_tx: mpsc::Sender<Value>,
     id: Value,
     params: Value,
+    registered: oneshot::Sender<()>,
 ) {
-    let result = execute_session_prompt(&state, &out_tx, params).await;
+    let result = execute_session_prompt(&state, &out_tx, params, registered).await;
     let frame = match result {
         Ok(val) => build_response_ok(id, val),
         Err(err) => build_response_err(id, &err),
@@ -63,6 +64,7 @@ async fn execute_session_prompt(
     state: &Arc<ServerState>,
     out_tx: &mpsc::Sender<Value>,
     params: Value,
+    registered: oneshot::Sender<()>,
 ) -> Result<Value, JsonRpcError> {
     let traceparent = TraceParent::from_meta_params(&params);
     let req: PromptRequest = serde_json::from_value(params).map_err(|err| {
@@ -115,12 +117,13 @@ async fn execute_session_prompt(
         && prompt_resources.is_empty()
         && let Some(local_cmd) = parse_local_command(&prompt_text)
     {
+        let _ = registered.send(());
         return execute_local_command(state, out_tx, &session_id, local_cmd).await;
     }
 
     let turn_id = new_turn_id().map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
-    let reserved = reserve_turn_slot(state, &session_id, &turn_id).await?;
+    let reserved = reserve_turn_slot(state, &session_id, &turn_id, registered).await?;
     let negotiated_caps = *state.client_capabilities.read().await;
     emit_state_update(negotiated_caps, out_tx, &session_id, "running").await;
 

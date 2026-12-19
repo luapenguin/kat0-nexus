@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::jsonrpc::map_json_strings;
 use kat0_nexus_core::mcp::{
     McpToolDescriptor, sanitize_mcp_metadata_text, validate_local_http_url, validate_mcp_identifier,
 };
@@ -712,22 +713,9 @@ fn sanitize_and_bound_schema(mut schema: Value) -> Value {
 }
 
 fn sanitize_schema_strings(value: &mut Value) {
-    match value {
-        Value::String(s) => {
-            *s = sanitize_mcp_metadata_text(s, MAX_MCP_SCHEMA_STRING_BYTES);
-        }
-        Value::Array(items) => {
-            for item in items {
-                sanitize_schema_strings(item);
-            }
-        }
-        Value::Object(map) => {
-            for val in map.values_mut() {
-                sanitize_schema_strings(val);
-            }
-        }
-        _ => {}
-    }
+    map_json_strings(value, |text| {
+        sanitize_mcp_metadata_text(text, MAX_MCP_SCHEMA_STRING_BYTES)
+    });
 }
 
 fn convert_call_result(result: CallToolResult) -> McpToolInvocationResult {
@@ -762,6 +750,20 @@ mod tests {
     use rmcp::model::ToolAnnotations;
 
     use super::*;
+
+    #[test]
+    fn schema_sanitization_truncates_deep_metadata() {
+        use kat0_nexus_core::jsonrpc::MAX_JSON_TRAVERSAL_DEPTH;
+
+        let mut value = (0..200).fold(Value::String("deep-metadata".to_owned()), |child, _| {
+            Value::Array(vec![child])
+        });
+        sanitize_schema_strings(&mut value);
+        for _ in 0..MAX_JSON_TRAVERSAL_DEPTH {
+            value = value[0].take();
+        }
+        assert!(value.is_null());
+    }
 
     #[test]
     fn stage2_unannotated_tools_fail_closed_and_invalid_names_are_rejected()
