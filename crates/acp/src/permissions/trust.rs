@@ -189,43 +189,13 @@ impl WorkspacePermissionManager {
         }
 
         let seq = self.prompt_seq.fetch_add(1, Ordering::Relaxed);
-        let trust_title = match root_unicode.format_banner() {
-            Some(banner) => format!("Trust workspace '{}' [WARNING: {banner}]", root.as_str()),
-            None => format!("Trust workspace '{}'", root.as_str()),
-        };
-        let fields = ToolCallUpdateFields::new()
-            .title(trust_title)
-            .kind(ToolKind::Other)
-            .status(ToolCallStatus::Pending)
-            .raw_input(serde_json::json!({
-                "workspaceRoot": root.as_str(),
-                "requestedBy": runtime_id.as_str(),
-                "unicodeWarning": root_unicode.format_banner(),
-            }));
-        let tool_call = ToolCallUpdate::new(ToolCallId::new(format!("ws-trust-{seq}")), fields);
-
-        let mut options = vec![PermissionOption::new(
-            PermissionOptionId::new("trust_session"),
-            "Trust for this session",
-            PermissionOptionKind::AllowOnce,
-        )];
-        if self.workspace_cfg.persist_trust {
-            options.push(PermissionOption::new(
-                PermissionOptionId::new("trust_persistent"),
-                "Trust this project persistently",
-                PermissionOptionKind::AllowAlways,
-            ));
-        }
-        options.push(PermissionOption::new(
-            PermissionOptionId::new("deny_workspace"),
-            "Deny workspace access",
-            PermissionOptionKind::RejectOnce,
-        ));
-
-        let req = RequestPermissionRequest::new(
-            AcpSessionId::new(session_id.as_str()),
-            tool_call,
-            options,
+        let req = build_workspace_trust_request(
+            seq,
+            session_id,
+            root,
+            runtime_id,
+            root_unicode.format_banner(),
+            self.workspace_cfg.persist_trust,
         );
         let params = serde_json::to_value(&req).map_err(|err| {
             CoreError::Runtime(format!("failed to serialize workspace trust prompt: {err}"))
@@ -248,43 +218,109 @@ impl WorkspacePermissionManager {
             return Ok(None);
         };
 
-        let chosen = match parsed.outcome {
-            RequestPermissionOutcome::Selected(sel) => match sel.option_id.0.as_ref() {
-                "trust_session" | "allow_once" => Some(TrustScope::Session),
-                "trust_persistent" | "allow_always" if self.workspace_cfg.persist_trust => {
-                    Some(TrustScope::Persistent)
-                }
-                "deny_workspace" | "reject_always" => Some(TrustScope::Denied),
-                "reject_once" => None,
-                _ => None,
-            },
-            RequestPermissionOutcome::Cancelled | _ => None,
-        };
-
+        let chosen = parse_trust_outcome(parsed.outcome, self.workspace_cfg.persist_trust);
         if let Some(scope) = chosen {
-            match scope {
-                TrustScope::Session | TrustScope::Denied => {
-                    self.session_trusts
-                        .write()
-                        .await
-                        .insert((session_id.clone(), root.clone()), scope);
-                    self.record_audit(PermissionAuditRecord {
-                        audit_id: None,
-                        workspace_root: root.clone(),
-                        action: format!("workspace_trust:{}", runtime_id.as_str()),
-                        scope: scope.as_str().to_owned(),
-                        recorded_at_ms: now_epoch_ms(),
-                    })
-                    .await;
-                }
-                TrustScope::Persistent => {
-                    self.store
-                        .set_workspace_trust(root.clone(), TrustScope::Persistent, now_epoch_ms())
-                        .await?;
-                }
-            }
+            self.persist_trust_choice(session_id, root, runtime_id, scope)
+                .await?;
         }
 
         Ok(chosen)
+    }
+
+    async fn persist_trust_choice(
+        &self,
+        session_id: &SessionId,
+        root: &CanonicalWorkspaceRoot,
+        runtime_id: &RuntimeId,
+        scope: TrustScope,
+    ) -> Result<(), CoreError> {
+        match scope {
+            TrustScope::Session | TrustScope::Denied => {
+                self.session_trusts
+                    .write()
+                    .await
+                    .insert((session_id.clone(), root.clone()), scope);
+                self.record_audit(PermissionAuditRecord {
+                    audit_id: None,
+                    workspace_root: root.clone(),
+                    action: format!("workspace_trust:{}", runtime_id.as_str()),
+                    scope: scope.as_str().to_owned(),
+                    recorded_at_ms: now_epoch_ms(),
+                })
+                .await;
+            }
+            TrustScope::Persistent => {
+                self.store
+                    .set_workspace_trust(root.clone(), TrustScope::Persistent, now_epoch_ms())
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn build_workspace_trust_request(
+    seq: u64,
+    session_id: &SessionId,
+    root: &CanonicalWorkspaceRoot,
+    runtime_id: &RuntimeId,
+    unicode_banner: Option<String>,
+    persist_trust: bool,
+) -> RequestPermissionRequest {
+    let trust_title = match &unicode_banner {
+        Some(banner) => format!("Trust workspace '{}' [WARNING: {banner}]", root.as_str()),
+        None => format!("Trust workspace '{}'", root.as_str()),
+    };
+    let fields = ToolCallUpdateFields::new()
+        .title(trust_title)
+        .kind(ToolKind::Other)
+        .status(ToolCallStatus::Pending)
+        .raw_input(serde_json::json!({
+            "workspaceRoot": root.as_str(),
+            "requestedBy": runtime_id.as_str(),
+            "unicodeWarning": unicode_banner,
+        }));
+    let tool_call = ToolCallUpdate::new(ToolCallId::new(format!("ws-trust-{seq}")), fields);
+    RequestPermissionRequest::new(
+        AcpSessionId::new(session_id.as_str()),
+        tool_call,
+        workspace_trust_options(persist_trust),
+    )
+}
+
+fn workspace_trust_options(persist_trust: bool) -> Vec<PermissionOption> {
+    let mut options = vec![PermissionOption::new(
+        PermissionOptionId::new("trust_session"),
+        "Trust for this session",
+        PermissionOptionKind::AllowOnce,
+    )];
+    if persist_trust {
+        options.push(PermissionOption::new(
+            PermissionOptionId::new("trust_persistent"),
+            "Trust this project persistently",
+            PermissionOptionKind::AllowAlways,
+        ));
+    }
+    options.push(PermissionOption::new(
+        PermissionOptionId::new("deny_workspace"),
+        "Deny workspace access",
+        PermissionOptionKind::RejectOnce,
+    ));
+    options
+}
+
+fn parse_trust_outcome(
+    outcome: RequestPermissionOutcome,
+    persist_trust: bool,
+) -> Option<TrustScope> {
+    match outcome {
+        RequestPermissionOutcome::Selected(sel) => match sel.option_id.0.as_ref() {
+            "trust_session" | "allow_once" => Some(TrustScope::Session),
+            "trust_persistent" | "allow_always" if persist_trust => Some(TrustScope::Persistent),
+            "deny_workspace" | "reject_always" => Some(TrustScope::Denied),
+            "reject_once" => None,
+            _ => None,
+        },
+        RequestPermissionOutcome::Cancelled | _ => None,
     }
 }

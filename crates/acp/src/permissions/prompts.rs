@@ -29,44 +29,8 @@ impl WorkspacePermissionManager {
         &self,
         req: OperationEscalation<'_>,
     ) -> PermissionDecision {
-        let OperationEscalation {
-            session_id,
-            root,
-            runtime_id,
-            operation,
-            category,
-            reason,
-            unicode_warning,
-        } = req;
         let seq = self.prompt_seq.fetch_add(1, Ordering::Relaxed);
-        let (title, kind, raw_input) =
-            describe_operation(operation, category, runtime_id, reason, unicode_warning);
-        let fields = ToolCallUpdateFields::new()
-            .title(title)
-            .kind(kind)
-            .status(ToolCallStatus::Pending)
-            .raw_input(raw_input);
-        let tool_call = ToolCallUpdate::new(ToolCallId::new(format!("ws-escalate-{seq}")), fields);
-
-        let options = vec![
-            PermissionOption::new(
-                PermissionOptionId::new("allow_once"),
-                "Allow this operation once",
-                PermissionOptionKind::AllowOnce,
-            ),
-            PermissionOption::new(
-                PermissionOptionId::new("reject_once"),
-                "Deny",
-                PermissionOptionKind::RejectOnce,
-            ),
-        ];
-
-        let req = RequestPermissionRequest::new(
-            AcpSessionId::new(session_id.as_str()),
-            tool_call,
-            options,
-        );
-        let Ok(params) = serde_json::to_value(&req) else {
+        let Ok(params) = serde_json::to_value(build_escalation_request(seq, &req)) else {
             return PermissionDecision::Deny;
         };
 
@@ -83,37 +47,83 @@ impl WorkspacePermissionManager {
             Err(_) => return PermissionDecision::Deny,
         };
 
-        let Ok(parsed) = serde_json::from_value::<RequestPermissionResponse>(raw_resp) else {
-            return PermissionDecision::Deny;
-        };
+        let decision = parse_escalation_decision(raw_resp);
+        self.record_escalation_audit(&req, decision).await
+    }
 
-        let decision = match parsed.outcome {
-            RequestPermissionOutcome::Selected(sel) => match sel.option_id.0.as_ref() {
-                "allow_once" | "allow_always" => PermissionDecision::Allow,
-                _ => PermissionDecision::Deny,
-            },
-            RequestPermissionOutcome::Cancelled | _ => PermissionDecision::Deny,
-        };
-
+    async fn record_escalation_audit(
+        &self,
+        req: &OperationEscalation<'_>,
+        decision: PermissionDecision,
+    ) -> PermissionDecision {
         let audited = self
             .record_audit(PermissionAuditRecord {
                 audit_id: None,
-                workspace_root: root.clone(),
+                workspace_root: req.root.clone(),
                 action: format!(
                     "escalation:{}:{}",
-                    runtime_id.as_str(),
-                    short_op_label(operation)
+                    req.runtime_id.as_str(),
+                    short_op_label(req.operation)
                 ),
                 scope: decision.as_str().to_owned(),
                 recorded_at_ms: now_epoch_ms(),
             })
             .await;
 
-        if !audited && requires_permission_audit(operation, category) {
+        if !audited && requires_permission_audit(req.operation, req.category) {
             PermissionDecision::Deny
         } else {
             decision
         }
+    }
+}
+
+fn build_escalation_request(seq: u64, req: &OperationEscalation<'_>) -> RequestPermissionRequest {
+    let (title, kind, raw_input) = describe_operation(
+        req.operation,
+        req.category,
+        req.runtime_id,
+        req.reason,
+        req.unicode_warning,
+    );
+    let fields = ToolCallUpdateFields::new()
+        .title(title)
+        .kind(kind)
+        .status(ToolCallStatus::Pending)
+        .raw_input(raw_input);
+    let tool_call = ToolCallUpdate::new(ToolCallId::new(format!("ws-escalate-{seq}")), fields);
+    RequestPermissionRequest::new(
+        AcpSessionId::new(req.session_id.as_str()),
+        tool_call,
+        escalation_options(),
+    )
+}
+
+fn escalation_options() -> Vec<PermissionOption> {
+    vec![
+        PermissionOption::new(
+            PermissionOptionId::new("allow_once"),
+            "Allow this operation once",
+            PermissionOptionKind::AllowOnce,
+        ),
+        PermissionOption::new(
+            PermissionOptionId::new("reject_once"),
+            "Deny",
+            PermissionOptionKind::RejectOnce,
+        ),
+    ]
+}
+
+fn parse_escalation_decision(raw_resp: Value) -> PermissionDecision {
+    let Ok(parsed) = serde_json::from_value::<RequestPermissionResponse>(raw_resp) else {
+        return PermissionDecision::Deny;
+    };
+    match parsed.outcome {
+        RequestPermissionOutcome::Selected(sel) => match sel.option_id.0.as_ref() {
+            "allow_once" | "allow_always" => PermissionDecision::Allow,
+            _ => PermissionDecision::Deny,
+        },
+        RequestPermissionOutcome::Cancelled | _ => PermissionDecision::Deny,
     }
 }
 
@@ -128,15 +138,18 @@ fn format_prompt_argv(command: &str, args: &[String]) -> String {
 
 fn format_prompt_token(token: &str) -> String {
     let escaped = escape_for_prompt_title(token);
-    if escaped.is_empty()
-        || escaped
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '"' | '\''))
-    {
+    if needs_prompt_quoting(&escaped) {
         format!("\"{}\"", escaped.replace('"', "\\\""))
     } else {
         escaped
     }
+}
+
+fn needs_prompt_quoting(escaped: &str) -> bool {
+    escaped.is_empty()
+        || escaped
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\''))
 }
 
 fn describe_operation(
@@ -146,32 +159,23 @@ fn describe_operation(
     reason: &str,
     unicode_warning: Option<&str>,
 ) -> (String, ToolKind, Value) {
-    let (base_title, kind, mut raw_input) = match operation {
+    let (base_title, kind, raw_input) =
+        describe_base_operation(operation, category, runtime_id, reason);
+    attach_unicode_warning(base_title, kind, raw_input, unicode_warning)
+}
+
+fn describe_base_operation(
+    operation: &OperationKind,
+    category: OperationCategory,
+    runtime_id: &RuntimeId,
+    reason: &str,
+) -> (String, ToolKind, Value) {
+    match operation {
         OperationKind::FilesystemRead { path } => {
-            let safe_path = escape_for_prompt_title(path);
-            let prefix = if category == OperationCategory::FilesystemOutsideWorkspace {
-                "Read outside workspace"
-            } else {
-                "Read workspace file"
-            };
-            (
-                format!("{prefix}: {safe_path}"),
-                ToolKind::Read,
-                serde_json::json!({ "path": path, "runtime": runtime_id.as_str(), "reason": reason }),
-            )
+            describe_filesystem_operation(path, category, runtime_id, reason, false)
         }
         OperationKind::FilesystemWrite { path } => {
-            let safe_path = escape_for_prompt_title(path);
-            let prefix = if category == OperationCategory::FilesystemOutsideWorkspace {
-                "Write outside workspace"
-            } else {
-                "Write workspace file"
-            };
-            (
-                format!("{prefix}: {safe_path}"),
-                ToolKind::Edit,
-                serde_json::json!({ "path": path, "runtime": runtime_id.as_str(), "reason": reason }),
-            )
+            describe_filesystem_operation(path, category, runtime_id, reason, true)
         }
         OperationKind::TerminalCommand { command, args } => (
             format!("Execute command: {}", format_prompt_argv(command, args)),
@@ -191,23 +195,51 @@ fn describe_operation(
             ToolKind::Other,
             serde_json::json!({ "server": server_name, "tool": tool_name, "runtime": runtime_id.as_str(), "reason": reason }),
         ),
-    };
+    }
+}
 
-    if let Some(warning) = unicode_warning {
-        if let Some(obj) = raw_input.as_object_mut() {
-            obj.insert(
-                "unicodeWarning".to_owned(),
-                Value::String(warning.to_owned()),
-            );
-        }
-        return (
-            format!("[WARNING: {warning}] {base_title}"),
-            kind,
-            raw_input,
+fn describe_filesystem_operation(
+    path: &str,
+    category: OperationCategory,
+    runtime_id: &RuntimeId,
+    reason: &str,
+    is_write: bool,
+) -> (String, ToolKind, Value) {
+    let safe_path = escape_for_prompt_title(path);
+    let outside = category == OperationCategory::FilesystemOutsideWorkspace;
+    let (prefix, kind) = match (is_write, outside) {
+        (false, true) => ("Read outside workspace", ToolKind::Read),
+        (false, false) => ("Read workspace file", ToolKind::Read),
+        (true, true) => ("Write outside workspace", ToolKind::Edit),
+        (true, false) => ("Write workspace file", ToolKind::Edit),
+    };
+    (
+        format!("{prefix}: {safe_path}"),
+        kind,
+        serde_json::json!({ "path": path, "runtime": runtime_id.as_str(), "reason": reason }),
+    )
+}
+
+fn attach_unicode_warning(
+    base_title: String,
+    kind: ToolKind,
+    mut raw_input: Value,
+    unicode_warning: Option<&str>,
+) -> (String, ToolKind, Value) {
+    let Some(warning) = unicode_warning else {
+        return (base_title, kind, raw_input);
+    };
+    if let Some(obj) = raw_input.as_object_mut() {
+        obj.insert(
+            "unicodeWarning".to_owned(),
+            Value::String(warning.to_owned()),
         );
     }
-
-    (base_title, kind, raw_input)
+    (
+        format!("[WARNING: {warning}] {base_title}"),
+        kind,
+        raw_input,
+    )
 }
 
 pub(super) struct OperationEscalation<'a> {
