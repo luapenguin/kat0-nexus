@@ -4,6 +4,18 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-19
+
+### Changed
+- Use realistic MCP tool schemas in the context benchmark, add a BM25-only retrieval baseline, and clarify the reported metrics.
+- Reorganize workspace permissions and approval prompts, SQLite persistence, and the MCP broker into focused modules. Share UTF-8-safe truncation across crates.
+
+### Security
+- Pin release workflow actions and the verification tool's archive digest. The workflow verifies checksums and attests the four release archives and `SHA256SUMS.txt` before publishing.
+
+### Tests
+- Run workspace tests on macOS release runners before packaging.
+
 ## [0.1.2] - 2026-12-19
 
 ### Security
