@@ -121,13 +121,14 @@ kat0-pipeline check --strict-portable kat0-pipeline.toml
 kat0-pipeline exec --history-db .kat0/history.db kat0-pipeline.toml
 ```
 
-The generated workflow at `.github/workflows/kat0-pipeline.yml` runs the same checks on Linux for pull requests targeting `main` (`opened`, `synchronize`, `reopened`, `ready_for_review`) with `cancel-in-progress` concurrency and manual runs (`workflow_dispatch`). It uploads HTML, JSON, and JUnit reports. The `kat0-pipeline` 0.24.0 exporter pins checkout v5 by commit SHA. This repository uses Git SHA-256 and requires [checkout v6.0.3](https://github.com/actions/checkout/releases/tag/v6.0.3) to initialize the checkout correctly. Apply the checkout override after export.
+The generated workflow at `.github/workflows/kat0-pipeline.yml` runs the same checks on Linux for pull requests targeting `main` (`opened`, `synchronize`, `reopened`, `ready_for_review`) with `cancel-in-progress` concurrency and manual runs (`workflow_dispatch`). It uploads HTML, JSON, and JUnit reports. The `kat0-pipeline` 0.24.1 exporter pins checkout v5 by commit SHA. This repository uses Git SHA-256 and requires [checkout v6.0.3](https://github.com/actions/checkout/releases/tag/v6.0.3) to initialize the checkout correctly. Apply the checkout override after export.
 
 ```bash
-kat0-pipeline export-ci --github --check-portable --version 0.24.0
+kat0-pipeline export-ci --github --check-portable --version 0.24.1 \
+  --sha256 31a688ee4ef94252c35c60d340c0621f0cdb06873c73dc40a469b0d45e1423a8
 sed -i \
   -e '2c\# Source: kat0-pipeline.toml | See README.md for the SHA-256 checkout override.' \
-  -e 's|actions/checkout@[^ ]* # v5$|actions/checkout@v6.0.3|' \
+  -e 's|actions/checkout@[^ ]* # v5$|actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3|' \
   .github/workflows/kat0-pipeline.yml
 git diff -- .github/workflows/kat0-pipeline.yml
 ```
