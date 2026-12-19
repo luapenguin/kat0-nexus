@@ -38,7 +38,7 @@ A session-centric, multi-provider agent orchestrator written in **Rust** (Editio
 cargo build --release --locked
 ```
 
-The single native binary is produced at `target/release/kat0-nexus`. Official release archives and `SHA256SUMS.txt` checksums are generated during GitHub Releases rather than tracked in Git.
+The single native binary is produced at `target/release/kat0-nexus`. Prebuilt archives for Linux, macOS, and Windows are distributed through [GitHub Releases](https://github.com/luapenguin/kat0-nexus/releases). Before extracting a downloaded archive, compare its SHA-256 digest with the corresponding entry in the release’s `SHA256SUMS.txt`.
 
 **Toolchain & MSRV policy:** `Cargo.toml` declares `rust-version = "1.89"` as the minimum supported Rust version (MSRV) floor. The repository intentionally tracks current `stable` Rust without pinning an exact compiler version in `rust-toolchain.toml` so local developer environments and CI runners remain portable.
 

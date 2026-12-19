@@ -3,10 +3,8 @@
 All notable changes to `kat0-nexus` are documented in this file, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
-### Changed
-- Updated local verification and GitHub Actions to `kat0-pipeline` 0.24.0.
 
-## [0.1.0] - 2026-12-11
+## [0.1.0] - 2026-12-18
 
 ### Added
 - Stage 6 multi-root workspaces (`additionalDirectories`), bounded subagents, two-hop `--debug-log` inspector, and ACP Registry distribution:
@@ -82,6 +80,7 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 - Initial setup of the modular Rust workspace (`kat0-nexus-core`, `kat0-nexus-context`, `kat0-nexus-store`, `kat0-nexus-mcp`, `kat0-nexus-runtimes`, `kat0-nexus`), `deny.toml` (`Apache-2.0` and a ban on `openssl`), and `kat0-pipeline.toml`.
 
 ### Changed
+- Updated local verification and GitHub Actions to `kat0-pipeline` 0.24.0.
 - Stage 6 test architecture reorganization, CI/CD completeness, and repository hygiene (P2):
   - Extracted embedded integration tests from `crates/store/src/lib.rs`, `crates/mcp/src/lib.rs`, and `crates/runtimes/src/lib.rs` into single-binary domain-organized `tests/integration/` suites (`store`: `migrations`, `fts5`, `concurrency`, `grants`; `mcp`: `broker`, `clients`, `credentials`; `runtimes`: `adapters`, `modes`, `timeouts`, `sandbox_worktree`) without widening internal visibility, moving `ManagedProcess` process-group unit tests beside `ManagedProcess` in `crates/runtimes/src/supervisor.rs`.
   - Split monolithic `crates/acp/tests/{acp_contract,acp_client_contract,stage6_resilience}.rs` into domain-focused `crates/acp/tests/contracts/{handoff,permissions,model_switch,lifecycle,terminal_elicitation,subagents_multiroot,resilience}.rs` backed by centralized `crates/acp/tests/support/{fake_acp_client,mock_runtime,wire}.rs` (eliminating all duplicated `send_json` / `read_json` / `read_until_response_id` helpers).
