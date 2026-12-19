@@ -27,4 +27,4 @@
 
 - Los usuarios pueden empezar sin MCPs, conectar MCPs locales individuales o conectar un hub local como MCPHub con la misma interfaz y garantías de seguridad.
 - Ningún secreto upstream se filtra a subprocesos, logs, `--trace-wire`, prompts ni SQLite.
-- El núcleo mantiene `#![forbid(unsafe_code)]`, cero dependencias OpenSSL (`rustls` + `keyring` nativo puro) y cero dependencias cíclicas entre crates (`kat0-nexus-acp` → `kat0-nexus-mcp` → `kat0-nexus-store` → `kat0-nexus-core`).
+- El núcleo mantiene `#![forbid(unsafe_code)]`, cero dependencias OpenSSL (`rustls` + `keyring` nativo puro) y un grafo de crates acíclico. En producción, `kat0-nexus-acp` depende de `kat0-nexus-mcp` y de `kat0-nexus-store`. La dependencia de `kat0-nexus-mcp` hacia `kat0-nexus-store` se usa solo en `[dev-dependencies]`.

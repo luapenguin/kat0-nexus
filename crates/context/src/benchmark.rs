@@ -9,10 +9,11 @@
 //! 2. **Structural optimization:** checkpoints + `blake3` dedup + FTS5/`payload_ref` + progressive MCP.
 //! 3. **Structural + Lexical compression:** adds the 512-token chunked heuristic lexical classifier.
 //!
-//! Verifies 100% verbatim preservation of critical directives, code, diffs,
+//! Measures verbatim preservation of critical directives, code, diffs,
 //! compiler errors, and exact CLI commands, and reports net token savings,
-//! disaggregated non-double-counted savings, p95 latency, and host peak RSS.
+//! disaggregated savings, p95 latency, and process peak RSS.
 
+use std::fmt::Write as _;
 use std::time::Instant;
 
 use kat0_nexus_core::error::CoreError;
@@ -57,7 +58,21 @@ pub(crate) struct StrategyBenchmarkResult {
     pub(crate) fallback_count: usize,
 }
 
-/// Complete reproducible benchmark report comparing all three Stage 5 strategies.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct McpSchemaTokens {
+    direct: usize,
+    progressive: usize,
+    saved: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct BenchmarkMethodology {
+    measured: Vec<String>,
+    simulated: Vec<String>,
+    mcp_schema_tokens: McpSchemaTokens,
+}
+
+/// Complete reproducible benchmark report comparing all three strategies.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextBenchmarkReport {
     /// Number of corpus scenarios evaluated per iteration.
@@ -66,6 +81,8 @@ pub struct ContextBenchmarkReport {
     pub iterations: usize,
     /// Ordered strategy comparison results (Baseline, Structural, Local Lexical).
     pub(crate) strategies: Vec<StrategyBenchmarkResult>,
+    #[serde(default)]
+    methodology: BenchmarkMethodology,
 }
 
 impl ContextBenchmarkReport {
@@ -78,13 +95,23 @@ impl ContextBenchmarkReport {
             self.corpus_cases, self.iterations
         ));
         out.push_str(&format!(
-            "Reference model spec: {} (license={}, window={} tok, est_disk={} MiB, est_ram={} MiB)\n",
+            "Reference model metadata (model not executed): {} (license={}, window={} tok, est_disk={} MiB, est_ram={} MiB)\n",
             LLMLINGUA2_MULTILINGUAL_SPEC.model_id,
             LLMLINGUA2_MULTILINGUAL_SPEC.spdx_license,
             LLMLINGUA2_MULTILINGUAL_SPEC.max_sequence_tokens,
             LLMLINGUA2_MULTILINGUAL_SPEC.disk_footprint_mb,
             LLMLINGUA2_MULTILINGUAL_SPEC.peak_ram_mb,
         ));
+        let schema = &self.methodology.mcp_schema_tokens;
+        let _ = writeln!(
+            out,
+            "Measured: {}\nSimulated: {}\nMCP schema tokens per scenario: direct={} progressive={} saved={}",
+            self.methodology.measured.join("; "),
+            self.methodology.simulated.join("; "),
+            schema.direct,
+            schema.progressive,
+            schema.saved,
+        );
         out.push_str(
             "--------------------------------------------------------------------------------\n",
         );
@@ -125,8 +152,7 @@ struct CorpusScenario {
     retrieved: Vec<SessionEvent>,
     tool_refs: Vec<ToolOutputRef>,
     spilled_payload_saved_tokens: usize,
-    mcp_progressive_saved_tokens: usize,
-    full_mcp_schema_tokens: usize,
+    inline_payload_tokens: usize,
     critical_assertions: Vec<&'static str>,
 }
 
@@ -157,9 +183,10 @@ pub fn run_context_benchmark(iterations: usize) -> Result<ContextBenchmarkReport
     let iters = iterations.clamp(1, 50);
     let scenarios = build_corpus()?;
     let budget = TokenBudget::new(BENCHMARK_BUDGET_TOKENS)?;
+    let schemas = count_mcp_schema_tokens()?;
 
     // 1. Baseline (naive full history + inline spilled logs + full MCP tool schemas).
-    let baseline = evaluate_baseline(&scenarios, iters);
+    let baseline = evaluate_baseline(&scenarios, iters, &schemas);
 
     // 2. Structural optimization (checkpoints + blake3 dedup + FTS5/payload_ref + progressive MCP).
     let structural = evaluate_builder(
@@ -168,6 +195,8 @@ pub fn run_context_benchmark(iterations: usize) -> Result<ContextBenchmarkReport
         iters,
         budget,
         &NoopCompressor,
+        &schemas,
+        baseline.baseline_tokens,
     );
 
     // 3. Structural + heuristic lexical 512-token classification pipeline.
@@ -178,16 +207,39 @@ pub fn run_context_benchmark(iterations: usize) -> Result<ContextBenchmarkReport
         iters,
         budget,
         &lexical,
+        &schemas,
+        baseline.baseline_tokens,
     );
 
     Ok(ContextBenchmarkReport {
         corpus_cases: scenarios.len(),
         iterations: iters,
         strategies: vec![baseline, structural, combined],
+        methodology: BenchmarkMethodology {
+            measured: [
+                "local BPE token counts for rendered content and serialized MCP descriptors",
+                "local rendering and token-counting latency",
+                "process-wide peak RSS when available",
+                "verbatim preservation on the fixture",
+            ]
+            .map(str::to_owned)
+            .into(),
+            simulated: [
+                "checkpoint, retrieved events and spilled build log supplied as fixtures",
+                "direct MCP catalog versus progressive discovery plus one described tool",
+            ]
+            .map(str::to_owned)
+            .into(),
+            mcp_schema_tokens: schemas,
+        },
     })
 }
 
-fn evaluate_baseline(scenarios: &[CorpusScenario], iterations: usize) -> StrategyBenchmarkResult {
+fn evaluate_baseline(
+    scenarios: &[CorpusScenario],
+    iterations: usize,
+    schemas: &McpSchemaTokens,
+) -> StrategyBenchmarkResult {
     let mut latencies_ms = Vec::with_capacity(scenarios.len() * iterations);
     let mut total_baseline_tokens = 0usize;
     let mut checks_total = 0usize;
@@ -202,8 +254,8 @@ fn evaluate_baseline(scenarios: &[CorpusScenario], iterations: usize) -> Strateg
                 raw.push('\n');
             }
             let raw_tokens = count_tokens(&raw)
-                .saturating_add(sc.spilled_payload_saved_tokens)
-                .saturating_add(sc.full_mcp_schema_tokens);
+                .saturating_add(sc.inline_payload_tokens)
+                .saturating_add(schemas.direct);
             latencies_ms.push(start.elapsed().as_secs_f64() * 1_000.0);
 
             if iter == 0 {
@@ -242,12 +294,16 @@ fn evaluate_builder(
     iterations: usize,
     budget: TokenBudget,
     compressor: &dyn kat0_nexus_core::traits::PromptCompressor,
+    schemas: &McpSchemaTokens,
+    total_baseline: usize,
 ) -> StrategyBenchmarkResult {
     let builder = HandoffBuilder::new(budget, true);
     let mut latencies_ms = Vec::with_capacity(scenarios.len() * iterations);
-    let mut total_baseline = 0usize;
     let mut total_final = 0usize;
-    let mut agg_savings = TokenSavingsBreakdown::default();
+    let mut agg_savings = TokenSavingsBreakdown {
+        baseline_full_history_tokens: total_baseline,
+        ..TokenSavingsBreakdown::default()
+    };
     let mut checks_total = 0usize;
     let mut checks_passed = 0usize;
     let mut fallback_count = 0usize;
@@ -267,7 +323,7 @@ fn evaluate_builder(
                     tool_output_refs: &sc.tool_refs,
                     confirmed_history_tokens: 0,
                     spilled_payload_saved_tokens: sc.spilled_payload_saved_tokens,
-                    mcp_progressive_saved_tokens: sc.mcp_progressive_saved_tokens,
+                    mcp_progressive_saved_tokens: schemas.saved,
                 },
                 compressor,
                 BENCHMARK_NONCE,
@@ -275,12 +331,9 @@ fn evaluate_builder(
             latencies_ms.push(start.elapsed().as_secs_f64() * 1_000.0);
 
             if iter == 0 {
-                total_baseline =
-                    total_baseline.saturating_add(pkg.savings.baseline_full_history_tokens);
-                total_final = total_final.saturating_add(pkg.estimated_final_tokens);
-                agg_savings.baseline_full_history_tokens = agg_savings
-                    .baseline_full_history_tokens
-                    .saturating_add(pkg.savings.baseline_full_history_tokens);
+                total_final = total_final
+                    .saturating_add(pkg.estimated_final_tokens)
+                    .saturating_add(schemas.progressive);
                 agg_savings.checkpoint_saved_tokens = agg_savings
                     .checkpoint_saved_tokens
                     .saturating_add(pkg.savings.checkpoint_saved_tokens);
@@ -324,6 +377,43 @@ fn evaluate_builder(
         critical_preservation_pct: ratio_pct(checks_passed, checks_total),
         fallback_count,
     }
+}
+
+#[derive(Deserialize)]
+struct McpSchemaFixture {
+    direct: Vec<serde_json::Value>,
+    progressive: Vec<serde_json::Value>,
+}
+
+fn count_mcp_schema_tokens() -> Result<McpSchemaTokens, CoreError> {
+    // Captured rust-code-mcp tools/list descriptors and the local broker's
+    // three discovery descriptors. Fixed inputs keep the benchmark offline.
+    let McpSchemaFixture {
+        direct,
+        progressive,
+    } = serde_json::from_str(include_str!("benchmark/mcp_schemas.json"))
+        .map_err(|err| CoreError::InvalidConfig(format!("benchmark MCP fixture: {err}")))?;
+    let described = direct
+        .iter()
+        .find(|tool| tool["name"] == "analyze_complexity")
+        .ok_or_else(|| {
+            CoreError::InvalidConfig("benchmark MCP fixture lacks the described tool".into())
+        })?;
+    let count = |message: serde_json::Value| -> Result<usize, CoreError> {
+        serde_json::to_string(&message)
+            .map(|json| count_tokens(&json))
+            .map_err(|err| {
+                CoreError::InvalidConfig(format!("serialize benchmark MCP schemas: {err}"))
+            })
+    };
+    let progressive = count(serde_json::json!({ "tools": progressive }))?
+        + count(serde_json::json!({ "tool": described }))?;
+    let direct = count(serde_json::json!({ "tools": direct }))?;
+    Ok(McpSchemaTokens {
+        direct,
+        progressive,
+        saved: direct.saturating_sub(progressive),
+    })
 }
 
 fn summarize_latencies(samples: &mut [f64]) -> (f64, f64) {
@@ -436,8 +526,7 @@ fn build_corpus() -> Result<Vec<CorpusScenario>, CoreError> {
         retrieved: Vec::new(),
         tool_refs: Vec::new(),
         spilled_payload_saved_tokens: 0,
-        mcp_progressive_saved_tokens: 420,
-        full_mcp_schema_tokens: 420,
+        inline_payload_tokens: 0,
         critical_assertions: vec![
             "REGLA CRÍTICA: nunca usar unsafe ni unwrap() en producción",
             "pub fn check_budget(max: usize)",
@@ -492,8 +581,7 @@ fn build_corpus() -> Result<Vec<CorpusScenario>, CoreError> {
         retrieved: Vec::new(),
         tool_refs: Vec::new(),
         spilled_payload_saved_tokens: 0,
-        mcp_progressive_saved_tokens: 380,
-        full_mcp_schema_tokens: 380,
+        inline_payload_tokens: 0,
         critical_assertions: vec![
             "CRITICAL: enforce effective permission intersection",
             "diff --git a/crates/acp/src/permissions.rs b/crates/acp/src/permissions.rs",
@@ -552,6 +640,12 @@ fn build_corpus() -> Result<Vec<CorpusScenario>, CoreError> {
         EventKind::AssistantMessage,
         "Earlier note: loopback broker binds 127.0.0.1:0 with per-session bearer token.",
     )?;
+    let log = (0..1_500).fold(String::new(), |mut log, step| {
+        let _ = writeln!(log, "    Checking workspace-package-{step} v0.1.0 (build profile: dev, target: x86_64-unknown-linux-gnu)");
+        log
+    });
+    let inline_payload_tokens = count_tokens(&log);
+    let preview = "cargo clippy --all-targets finished with 0 warnings (build log spilled)";
     let sc3 = CorpusScenario {
         session_id: s3.clone(),
         target_runtime: codex,
@@ -566,15 +660,12 @@ fn build_corpus() -> Result<Vec<CorpusScenario>, CoreError> {
         workspace: None,
         retrieved: vec![retrieved_hit],
         tool_refs: vec![ToolOutputRef {
-            blob_hash: ContentHash::from_bytes(b"spilled-cargo-clippy-128kb-log"),
-            byte_len: 131_072,
-            preview: "cargo clippy --all-targets finished with 0 warnings (128 KiB spilled)"
-                .to_owned(),
+            blob_hash: ContentHash::from_bytes(log.as_bytes()),
+            byte_len: log.len(),
+            preview: preview.to_owned(),
         }],
-        // Realistic ~1,600 tokens saved by spilling a 128 KiB build log into `payload_blobs`.
-        spilled_payload_saved_tokens: 1_600,
-        mcp_progressive_saved_tokens: 650,
-        full_mcp_schema_tokens: 650,
+        spilled_payload_saved_tokens: inline_payload_tokens.saturating_sub(count_tokens(preview)),
+        inline_payload_tokens,
         critical_assertions: vec![
             "Ejecuta kat0-pipeline check --strict-portable kat0-pipeline.toml",
             "`kat0-pipeline exec --history-db .kat0/history.db kat0-pipeline.toml`",
@@ -601,6 +692,14 @@ mod tests {
         let structural = &report.strategies[1];
         let lexical = &report.strategies[2];
 
+        let schema = &report.methodology.mcp_schema_tokens;
+        assert!(schema.direct > schema.progressive);
+        assert_eq!(schema.saved, schema.direct - schema.progressive);
+        assert_eq!(
+            lexical.savings.mcp_progressive_saved_tokens,
+            report.corpus_cases * schema.saved
+        );
+        assert_eq!(baseline.baseline_tokens, lexical.baseline_tokens);
         assert_eq!(baseline.net_savings_pct, 0.0);
         assert_eq!(baseline.critical_preservation_pct, 100.0);
         assert_eq!(lexical.critical_preservation_pct, 100.0);

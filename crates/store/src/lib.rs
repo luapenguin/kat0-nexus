@@ -27,3 +27,14 @@ pub fn with_in_memory_store<T>(
     let store = sqlite::SqliteStore::open_in_memory()?;
     f(&store)
 }
+
+/// Runs an offline retrieval benchmark against a fresh store ranked by BM25
+/// with the production lexical queries and candidate limits, without reranking bonuses.
+pub fn with_bm25_benchmark_store<T>(
+    f: impl FnOnce(
+        &dyn kat0_nexus_core::traits::SessionStore,
+    ) -> Result<T, kat0_nexus_core::error::CoreError>,
+) -> Result<T, kat0_nexus_core::error::CoreError> {
+    let store = sqlite::SqliteStore::open_bm25_benchmark()?;
+    f(&store)
+}

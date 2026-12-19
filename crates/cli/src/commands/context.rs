@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use clap::Subcommand;
 use kat0_nexus_context::{run_context_benchmark, run_retrieval_benchmark};
 use kat0_nexus_core::error::CoreError;
-use kat0_nexus_store::with_in_memory_store;
+use kat0_nexus_store::{with_bm25_benchmark_store, with_in_memory_store};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ContextAction {
@@ -46,12 +46,11 @@ pub(crate) async fn run_context(action: ContextAction) -> Result<ExitCode, CoreE
             }
         }
         ContextAction::BenchRetrieval { json } => {
-            let report =
-                tokio::task::spawn_blocking(|| with_in_memory_store(run_retrieval_benchmark))
-                    .await
-                    .map_err(|err| {
-                        CoreError::Storage(format!("retrieval benchmark worker failed: {err}"))
-                    })??;
+            let report = tokio::task::spawn_blocking(run_retrieval_comparison)
+                .await
+                .map_err(|err| {
+                    CoreError::Storage(format!("retrieval benchmark worker failed: {err}"))
+                })??;
             if json {
                 let rendered = serde_json::to_string_pretty(&report).map_err(|err| {
                     CoreError::Storage(format!("failed to serialize retrieval benchmark: {err}"))
@@ -63,6 +62,12 @@ pub(crate) async fn run_context(action: ContextAction) -> Result<ExitCode, CoreE
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn run_retrieval_comparison() -> Result<kat0_nexus_context::RetrievalBenchmarkReport, CoreError> {
+    let boosted = with_in_memory_store(run_retrieval_benchmark)?;
+    let bm25_only = with_bm25_benchmark_store(run_retrieval_benchmark)?;
+    Ok(boosted.with_bm25_comparison(bm25_only))
 }
 
 #[cfg(test)]
@@ -82,20 +87,54 @@ mod tests {
     #[test]
     fn retrieval_benchmark_measures_high_recall_mrr_and_end_to_end_coverage()
     -> Result<(), Box<dyn std::error::Error>> {
-        let report = with_in_memory_store(run_retrieval_benchmark)?;
+        let report = run_retrieval_comparison()?;
         assert_eq!(report.top_k, 5);
-        assert_eq!(report.scenario_count, 4);
-        assert!(
-            report.mean_recall_at_k >= 0.90,
-            "expected mean Recall@5 >= 0.90, got {:.3}",
-            report.mean_recall_at_k
-        );
-        assert!(
-            report.mean_mrr >= 0.80,
-            "expected mean MRR >= 0.80, got {:.3}",
-            report.mean_mrr
-        );
+        assert_eq!(report.scenario_count, 8);
         let serialized = serde_json::to_value(&report)?;
+        let cases = serialized["cases"]
+            .as_array()
+            .ok_or("missing retrieval cases")?;
+        let legacy = &cases[..4];
+        for (metric, threshold) in [("recall_at_k", 0.90), ("reciprocal_rank", 0.80)] {
+            let mean = legacy
+                .iter()
+                .filter_map(|case| case[metric].as_f64())
+                .sum::<f64>()
+                / 4.0;
+            assert!(
+                mean >= threshold,
+                "expected legacy {metric} >= {threshold}, got {mean}"
+            );
+        }
+        for case in &cases[4..7] {
+            assert_eq!(case["hits_in_top_k"], 0, "{case}");
+        }
+        let bm25 = serialized["bm25_only"]["cases"]
+            .as_array()
+            .ok_or("missing BM25 cases")?;
+        assert_eq!(bm25.len(), cases.len());
+        for (boosted, unboosted) in cases.iter().zip(bm25) {
+            assert_eq!(boosted["case_id"], unboosted["case_id"]);
+            if boosted["case_id"] == "overlapping-distractors" {
+                assert_eq!(boosted["reciprocal_rank"], 1.0);
+                assert_eq!(unboosted["hits_in_top_k"], 0);
+            }
+        }
+        for case in cases.iter().chain(bm25) {
+            let hits = case["hits_in_top_k"].as_f64().ok_or("missing hits")?;
+            let returned = case["retrieved_count"]
+                .as_f64()
+                .ok_or("missing retrieved count")?;
+            assert_eq!(case["precision_at_fixed_k"], hits / 5.0);
+            assert_eq!(
+                case["precision_at_k"],
+                if returned == 0.0 {
+                    0.0
+                } else {
+                    hits / returned
+                }
+            );
+        }
         let end_to_end = serialized["end_to_end"]
             .as_array()
             .ok_or("end_to_end missing from JSON report")?;
@@ -111,8 +150,8 @@ mod tests {
             "retrieval must strictly improve pre-checkpoint golden fact coverage ({with_ret:.1}% vs {without_ret:.1}%)",
         );
         assert!(
-            with_ret >= 90.0,
-            "expected >= 90% fact coverage with retrieval, got {with_ret:.1}%",
+            with_ret < 100.0,
+            "benchmark must expose lexical retrieval misses"
         );
         let rendered = report.render_text();
         assert!(rendered.contains("Recall@5="));

@@ -50,9 +50,9 @@ pub fn map_json_strings(value: &mut Value, transform: impl Fn(&str) -> String) {
 }
 
 /// Standard JSON-RPC 2.0 parse error code.
-pub const ERR_PARSE: i64 = -32700;
+pub(crate) const ERR_PARSE: i64 = -32700;
 /// Standard JSON-RPC 2.0 invalid request error code.
-pub const ERR_INVALID_REQUEST: i64 = -32600;
+pub(crate) const ERR_INVALID_REQUEST: i64 = -32600;
 /// Standard JSON-RPC 2.0 method not found error code.
 pub const ERR_METHOD_NOT_FOUND: i64 = -32601;
 /// Standard JSON-RPC 2.0 invalid params error code.

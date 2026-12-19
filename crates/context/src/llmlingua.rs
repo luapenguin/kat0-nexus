@@ -43,7 +43,7 @@ pub struct ModelArtifactSpec {
 }
 
 /// Official multilingual LLMLingua-2 BERT model evaluated in Stage 5.
-pub const LLMLINGUA2_MULTILINGUAL_SPEC: ModelArtifactSpec = ModelArtifactSpec {
+pub(crate) const LLMLINGUA2_MULTILINGUAL_SPEC: ModelArtifactSpec = ModelArtifactSpec {
     model_id: "microsoft/llmlingua-2-bert-base-multilingual-cased-meetingbank",
     spdx_license: "MIT",
     max_sequence_tokens: MAX_MODEL_WINDOW_TOKENS,

@@ -49,8 +49,11 @@ pub(crate) struct RetrievalCaseResult {
     pub(crate) hits_in_top_k: usize,
     /// `Recall@5` (`hits_in_top_k / relevant_count`, `0.0..=1.0`).
     pub(crate) recall_at_k: f64,
-    /// `Precision@5` (`hits_in_top_k / retrieved_count`, `0.0..=1.0`).
+    /// Legacy precision among returned rows (`hits_in_top_k / retrieved_count`).
     pub(crate) precision_at_k: f64,
+    /// Strict Precision@K, treating unfilled positions as misses (`hits_in_top_k / K`).
+    #[serde(default)]
+    pub(crate) precision_at_fixed_k: f64,
     /// Reciprocal rank (`1.0 / rank_of_first_relevant_hit`, `0.0` if missed).
     pub(crate) reciprocal_rank: f64,
     /// Golden fact coverage (`0.0..=100.0`) in the handoff WITHOUT retrieval.
@@ -81,17 +84,31 @@ pub struct RetrievalBenchmarkReport {
     pub scenario_count: usize,
     /// Mean `Recall@K` across all scenarios (`0.0..=1.0`).
     pub mean_recall_at_k: f64,
-    /// Mean `Precision@K` across all scenarios (`0.0..=1.0`).
+    /// Mean legacy precision among returned rows, treating empty results as zero.
     pub mean_precision_at_k: f64,
+    /// Mean strict Precision@K using a fixed denominator of K.
+    #[serde(default)]
+    pub mean_precision_at_fixed_k: f64,
     /// Mean Reciprocal Rank (`MRR`) across all scenarios (`0.0..=1.0`).
     pub mean_mrr: f64,
     /// Detailed metrics per scenario.
     pub(crate) cases: Vec<RetrievalCaseResult>,
     /// Three-way end-to-end comparison (Full History vs Optimized w/o Retrieval vs Optimized w/ Retrieval).
     pub(crate) end_to_end: Vec<EndToEndRetrievalStrategy>,
+    /// Evaluation of the same scenarios with reranking bonuses disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bm25_only: Option<Box<RetrievalBenchmarkReport>>,
 }
 
 impl RetrievalBenchmarkReport {
+    /// Adds a second report produced from the same corpus using BM25 alone.
+    #[must_use]
+    pub fn with_bm25_comparison(mut self, mut bm25_report: Self) -> Self {
+        bm25_report.bm25_only = None;
+        self.bm25_only = Some(Box::new(bm25_report));
+        self
+    }
+
     /// Formats a human-readable summary table for `kat0-nexus context bench-retrieval`.
     #[must_use]
     pub fn render_text(&self) -> String {
@@ -101,20 +118,28 @@ impl RetrievalBenchmarkReport {
             self.scenario_count, self.top_k
         ));
         out.push_str(&format!(
-            "Aggregate IR metrics: Recall@{}={:.1}% | Precision@{}={:.1}% | MRR={:.3}\n",
+            "FTS5 with bonuses: Recall@{}={:.1}% | Precision@{}={:.1}% | Returned-row precision={:.1}% | MRR={:.3}\n",
             self.top_k,
             self.mean_recall_at_k * 100.0,
             self.top_k,
+            self.mean_precision_at_fixed_k * 100.0,
             self.mean_precision_at_k * 100.0,
             self.mean_mrr,
         ));
+        if let Some(bm25) = &self.bm25_only {
+            out.push_str(&format!(
+                "BM25 without bonuses: Recall@{}={:.1}% | Precision@{}={:.1}% | Returned-row precision={:.1}% | MRR={:.3}\n",
+                self.top_k, bm25.mean_recall_at_k * 100.0, self.top_k,
+                bm25.mean_precision_at_fixed_k * 100.0, bm25.mean_precision_at_k * 100.0, bm25.mean_mrr,
+            ));
+        }
         out.push_str(
             "--------------------------------------------------------------------------------\n",
         );
         out.push_str("Per-scenario retrieval breakdown:\n");
         for case in &self.cases {
             out.push_str(&format!(
-                "- {} ({})\n  hits={}/{} (returned={}) | Recall@{}={:.1}% | Precision@{}={:.1}% | RR={:.3}\n  fact_coverage: without_retrieval={:.1}% -> with_retrieval={:.1}%\n",
+                "- {} ({})\n  hits={}/{} (returned={}) | Recall@{}={:.1}% | Precision@{}={:.1}% | Returned-row precision={:.1}% | RR={:.3}\n  fact_coverage: without_retrieval={:.1}% -> with_retrieval={:.1}%\n",
                 case.case_id,
                 case.description,
                 case.hits_in_top_k,
@@ -123,6 +148,7 @@ impl RetrievalBenchmarkReport {
                 self.top_k,
                 case.recall_at_k * 100.0,
                 self.top_k,
+                case.precision_at_fixed_k * 100.0,
                 case.precision_at_k * 100.0,
                 case.reciprocal_rank,
                 case.fact_coverage_without_retrieval_pct,
@@ -379,6 +405,7 @@ pub fn run_retrieval_benchmark(
             hits_in_top_k,
             recall_at_k,
             precision_at_k,
+            precision_at_fixed_k: hits_in_top_k as f64 / EVAL_TOP_K as f64,
             reciprocal_rank,
             fact_coverage_without_retrieval_pct: no_ret_cov,
             fact_coverage_with_retrieval_pct: with_ret_cov,
@@ -388,6 +415,7 @@ pub fn run_retrieval_benchmark(
     let n = cases.len().max(1) as f64;
     let mean_recall_at_k = cases.iter().map(|c| c.recall_at_k).sum::<f64>() / n;
     let mean_precision_at_k = cases.iter().map(|c| c.precision_at_k).sum::<f64>() / n;
+    let mean_precision_at_fixed_k = cases.iter().map(|c| c.precision_at_fixed_k).sum::<f64>() / n;
     let mean_mrr = cases.iter().map(|c| c.reciprocal_rank).sum::<f64>() / n;
 
     let savings_vs_full = |delivered: usize| -> f64 {
@@ -426,9 +454,11 @@ pub fn run_retrieval_benchmark(
         scenario_count: cases.len(),
         mean_recall_at_k,
         mean_precision_at_k,
+        mean_precision_at_fixed_k,
         mean_mrr,
         cases,
         end_to_end,
+        bm25_only: None,
     })
 }
 
@@ -456,7 +486,7 @@ fn filler_event(idx: usize, topic: &str) -> SeededEvent {
 }
 
 fn build_scenarios() -> Vec<ScenarioSpec> {
-    vec![
+    let mut scenarios = vec![
         // Scenario 1: Spanish diacritics + Rust compiler error + exact path.
         ScenarioSpec {
             case_id: "spanish-diacritics-error-path",
@@ -654,5 +684,77 @@ fn build_scenarios() -> Vec<ScenarioSpec> {
                 b"FAILURE codex_app_server_handshake: deadlock_detector_timeout_ms=45000 at crates/runtime/src/codex.rs:412\nstack frame 0: initialize_handshake\nstack frame 1: wait_for_response\n".to_vec(),
             ),
         },
+    ];
+    scenarios.extend(challenge_scenarios());
+    scenarios
+}
+
+fn challenge_scenarios() -> [ScenarioSpec; 4] {
+    [
+        challenge(
+            "paraphrase-no-overlap",
+            "English paraphrase without shared vocabulary",
+            "How do I recover a deleted document?",
+            "Restore vanished files from yesterday’s Glacier archive.",
+            "Glacier archive",
+            "The deleted document feature is covered in the onboarding slides.",
+        ),
+        challenge(
+            "cross-language-es-en",
+            "Spanish query against English history",
+            "¿Dónde guardamos las copias de seguridad nocturnas?",
+            "Nightly backups are retained in the Northstar vault.",
+            "Northstar vault",
+            "El borrador de la guía enumera copias de seguridad nocturnas.",
+        ),
+        challenge(
+            "cross-language-en-es",
+            "English query against Spanish history",
+            "How long do we retain emergency backups?",
+            "Conservar los respaldos de emergencia durante cuarenta y dos días.",
+            "cuarenta y dos días",
+            "A mock product screen asks about emergency backups but has placeholder data.",
+        ),
+        challenge(
+            "overlapping-distractors",
+            "Shared technical keywords in an extended history with irrelevant entries",
+            "sqlite checkpoint threshold wal",
+            "SQLite checkpoint threshold WAL: 4096 pages.",
+            "4096 pages",
+            "sqlite checkpoint threshold wal",
+        ),
     ]
+}
+
+fn challenge(
+    id: &'static str,
+    description: &'static str,
+    query: &'static str,
+    answer: &'static str,
+    fact: &'static str,
+    distractor: &'static str,
+) -> ScenarioSpec {
+    let mut history = vec![SeededEvent {
+        kind: EventKind::UserPrompt,
+        criticality: Criticality::Critical,
+        content: answer.to_owned(),
+        is_relevant: true,
+    }];
+    history.extend((1..=24).map(|index| filler_event(index, "editor layout")));
+    history.extend((1..=8).map(|index| SeededEvent {
+        kind: EventKind::AssistantMessage,
+        criticality: Criticality::Compressible,
+        content: format!("Draft {index}: {distractor}"),
+        is_relevant: false,
+    }));
+    ScenarioSpec {
+        case_id: id,
+        description,
+        session_id: id,
+        query,
+        pre_checkpoint: history,
+        post_checkpoint: vec![filler_event(25, "current editor layout")],
+        golden_facts: vec![fact],
+        spilled_blob: None,
+    }
 }

@@ -5,15 +5,15 @@
 
 ## Contexto
 
-`kat0-nexus` integra cuatro pilares con perfiles de dependencias y riesgos distintos: dominio de sesiones/políticas, persistencia SQLite, optimización de contexto (eventualmente con inferencia local de LLMLingua-2), broker MCP hacia MCPHub, gestión de runtimes nativos y servidor frontal ACP/CLI. Un crate monolítico mezclaría dependencias de I/O, red o inferencia pesada con el dominio puro, ralentizando compilación y pruebas y dificultando la verificación de fronteras de seguridad.
+`kat0-nexus` integra cuatro pilares con perfiles de dependencias y riesgos distintos: dominio de sesiones/políticas, persistencia SQLite, optimización de contexto (con compresión léxica heurística opcional), broker MCP hacia MCPHub, gestión de runtimes nativos y servidor frontal ACP/CLI. Un crate monolítico mezclaría dependencias de I/O, red o inferencia pesada con el dominio puro, ralentizando compilación y pruebas y dificultando la verificación de fronteras de seguridad.
 
 ## Decisión
 
 Estructurar el repositorio como un **Cargo Workspace** (`Edition 2024`, `resolver = "3"`, `rust-version = "1.89"`) organizado por capas estrictamente acíclicas:
 
-- **Capa 0/1 (Dominio puro, sin I/O ni Tokio):**
+- **Capa 0/1 (Dominio y ensamblado de contexto, sin Tokio):**
   - `kat0-nexus-core`: tipos validados, configuración estricta (`#[serde(deny_unknown_fields)]`), álgebra de permisos, redacción de secretos, límites de payload y traits de inversión de dependencias.
-  - `kat0-nexus-context`: selección incremental, deduplicación `blake3`, ensamblado de handoffs y abstracción `PromptCompressor`.
+  - `kat0-nexus-context`: selección incremental, deduplicación `blake3`, ensamblado puro de handoffs y abstracción `PromptCompressor`. Las mediciones de memoria para benchmarks y telemetría leen `VmHWM` de `/proc/self/status` en Linux. El backend de referencia tras la feature `llmlingua-reference` admite un subproceso configurable para evaluaciones controladas.
 - **Capa 2 (I/O, protocolos y subprocesos):**
   - `kat0-nexus-store`: persistencia SQLite WAL + FTS5 y fachada asíncrona.
   - `kat0-nexus-mcp`: broker MCP local, credenciales y política de herramientas.
@@ -22,7 +22,7 @@ Estructurar el repositorio como un **Cargo Workspace** (`Edition 2024`, `resolve
 - **Capa 3 (Adaptador de entrada, *sink*):**
   - `kat0-nexus` (`crates/cli`): binario CLI/ACP que compone los crates inferiores sin ser dependido por ninguno.
 
-Todas las dependencias de crates internos apuntan exclusivamente hacia capas inferiores (`Capa 3 → Capa 2 → Capa 1 → Capa 0`). Todos los crates heredan `[workspace.lints]` con `#![forbid(unsafe_code)]`, `missing_docs = "deny"`, `dead_code = "deny"` y denegación de `unwrap`/`expect`/`panic!`.
+Las dependencias internas apuntan hacia capas inferiores o, dentro de la Capa 2, desde ACP hacia los adaptadores de persistencia, MCP y runtimes. El grafo es acíclico. Todos los crates heredan `[workspace.lints]` con `#![forbid(unsafe_code)]`, `missing_docs = "deny"`, `dead_code = "deny"` y denegación de `unwrap`/`expect`/`panic!`.
 
 ## Consecuencias
 

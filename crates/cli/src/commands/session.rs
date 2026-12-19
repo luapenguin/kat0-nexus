@@ -11,9 +11,10 @@ use kat0_nexus_acp::{DebugTraceRecord, read_session_trace_records};
 use kat0_nexus_context::count_tokens;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::session::{RuntimeId, SessionEvent, SessionId};
+use kat0_nexus_core::text::truncate_utf8;
 use kat0_nexus_store::AsyncSqliteStore;
 
-use crate::paths::{AppPaths, truncate_utf8_preview};
+use crate::paths::AppPaths;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum SessionAction {
@@ -263,7 +264,7 @@ fn append_events_section(out: &mut String, events: EventTail) {
     ));
     for ev in events.recent {
         let single_line = ev.content.replace(['\r', '\n'], " ");
-        let preview = truncate_utf8_preview(&single_line, 120);
+        let preview = truncate_utf8(&single_line, 120);
         let origin_label = format_runtime_model(&ev.runtime_id, ev.model_id.as_deref());
         out.push_str(&format!(
             "  #{} [{}|{}] @ {}: {}\n",
@@ -302,7 +303,7 @@ fn format_session_trace(
         let method = rec.method.as_deref().unwrap_or("-");
         let tp = rec.traceparent.as_deref().unwrap_or("-");
         let payload_str = serde_json::to_string(&rec.payload).unwrap_or_default();
-        let preview = truncate_utf8_preview(&payload_str, 160);
+        let preview = truncate_utf8(&payload_str, 160);
         out.push_str(&format!(
             "  [{}] {} {} method={} traceparent={} {}\n",
             rec.timestamp_ms, rec.channel, arrow, method, tp, preview

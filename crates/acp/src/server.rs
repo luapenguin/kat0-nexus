@@ -41,9 +41,7 @@ use crate::session_lifecycle::{
 };
 use crate::subagents::handle_subagent_spawn;
 
-pub(crate) use prompt_content::{
-    canonicalize_cwd, random_id_nonce, spill_large_output, truncate_utf8,
-};
+pub(crate) use prompt_content::{canonicalize_cwd, random_id_nonce, spill_large_output};
 pub(crate) use session_handlers::process_client_forwarded_mcp_state;
 pub(crate) use state::{LogicalSessionState, ServerState, TurnLifecycle};
 

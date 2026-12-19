@@ -20,6 +20,7 @@ pub mod redaction;
 pub mod rules;
 pub mod runtime;
 pub mod session;
+pub mod text;
 pub mod time;
 pub mod traits;
 pub mod unicode;

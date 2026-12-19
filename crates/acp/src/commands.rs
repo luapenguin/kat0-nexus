@@ -491,11 +491,10 @@ fn truncate_excerpt(text: &str, max_bytes: usize) -> String {
     if single_line.len() <= max_bytes {
         return single_line;
     }
-    let mut end = max_bytes;
-    while end > 0 && !single_line.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &single_line[..end])
+    format!(
+        "{}...",
+        kat0_nexus_core::text::truncate_utf8(&single_line, max_bytes)
+    )
 }
 
 #[cfg(test)]

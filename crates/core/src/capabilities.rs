@@ -252,11 +252,7 @@ fn sanitize_diagnostic_token(raw: &str) -> String {
     if cleaned.len() <= MAX_CLIENT_INFO_BYTES {
         return cleaned;
     }
-    let mut end = MAX_CLIENT_INFO_BYTES;
-    while end > 0 && !cleaned.is_char_boundary(end) {
-        end -= 1;
-    }
-    cleaned[..end].to_owned()
+    crate::text::truncate_utf8(&cleaned, MAX_CLIENT_INFO_BYTES).to_owned()
 }
 
 #[cfg(test)]
