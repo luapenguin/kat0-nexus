@@ -153,12 +153,18 @@ impl AcpServer {
     }
 
     /// Serves ACP JSON-RPC 2.0 over arbitrary `reader` and `writer` streams
-    /// until `EOF` on `reader`, always cleaning up child process groups on exit.
+    /// until `EOF` on `reader`, cleaning up child process groups and shutting
+    /// down the shared SQLite worker on exit.
     pub async fn serve_io<R, W>(&self, reader: R, mut writer: W) -> Result<(), CoreError>
     where
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        if let Err(err) = self.state.store.optimize_on_open().await {
+            let error = self.state.redactor.redact(&err.to_string());
+            tracing::warn!(%error, "ACP SQLite startup optimization failed");
+        }
+
         let limits = self.state.config.limits;
         let (out_tx, mut out_rx) = mpsc::channel::<Value>(OUTBOUND_QUEUE_CAPACITY);
         let writer_tracer = self.tracer.clone();
@@ -207,6 +213,10 @@ impl AcpServer {
         {
             tracing::warn!("ACP writer shutdown exceeded its deadline");
             writer_tasks.shutdown().await;
+        }
+        if let Err(err) = self.state.store.shutdown(SERVICE_SHUTDOWN_TIMEOUT).await {
+            let error = self.state.redactor.redact(&err.to_string());
+            tracing::warn!(%error, "ACP SQLite shutdown reported an error");
         }
         Ok(())
     }

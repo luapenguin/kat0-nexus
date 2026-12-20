@@ -18,6 +18,31 @@ use rusqlite::{OptionalExtension, params};
 
 use super::{SqliteStore, events, fork, tasks};
 
+macro_rules! select_token_metrics {
+    ($order:literal) => {
+        concat!(
+            "SELECT metric_id, runtime_id, turn_id,
+                    estimated_original_bytes, estimated_final_bytes,
+                    estimated_original_tokens, estimated_final_tokens,
+                    baseline_full_history_tokens, checkpoint_saved_tokens,
+                    dedup_saved_tokens, fts5_and_ref_saved_tokens,
+                    mcp_progressive_saved_tokens, compression_saved_tokens,
+                    real_input_tokens, real_output_tokens,
+                    compression_ms, peak_rss_kb, used_fallback,
+                    compressor_backend, recorded_at_ms, model_id
+             FROM token_metrics
+             WHERE session_id = ?1
+             ORDER BY metric_id ",
+            $order
+        )
+    };
+}
+
+const LATEST_TOKEN_METRIC: &str = select_token_metrics!("DESC LIMIT 1");
+const LATEST_REPORTED_INPUT_TOKENS: &str = "SELECT real_input_tokens FROM token_metrics
+     WHERE session_id = ?1 AND runtime_id = ?2 AND real_input_tokens IS NOT NULL
+     ORDER BY metric_id DESC LIMIT 1";
+
 fn map_session_summary_row(row: &rusqlite::Row<'_>) -> Result<SessionSummary, CoreError> {
     let raw_id: String = row
         .get(0)
@@ -985,20 +1010,7 @@ impl SessionStore for SqliteStore {
     ) -> Result<Vec<TokenMetricRecord>, CoreError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
-            .prepare_cached(
-                "SELECT metric_id, runtime_id, turn_id,
-                        estimated_original_bytes, estimated_final_bytes,
-                        estimated_original_tokens, estimated_final_tokens,
-                        baseline_full_history_tokens, checkpoint_saved_tokens,
-                        dedup_saved_tokens, fts5_and_ref_saved_tokens,
-                        mcp_progressive_saved_tokens, compression_saved_tokens,
-                        real_input_tokens, real_output_tokens,
-                        compression_ms, peak_rss_kb, used_fallback,
-                        compressor_backend, recorded_at_ms, model_id
-                 FROM token_metrics
-                 WHERE session_id = ?1
-                 ORDER BY metric_id ASC",
-            )
+            .prepare_cached(select_token_metrics!("ASC"))
             .map_err(|err| CoreError::Storage(err.to_string()))?;
         let mut rows = stmt
             .query(params![session_id.as_str()])
@@ -1012,6 +1024,49 @@ impl SessionStore for SqliteStore {
             out.push(parse_token_metric_row(session_id, row)?);
         }
         Ok(out)
+    }
+}
+
+impl SqliteStore {
+    /// Reads the newest metric using the session index.
+    pub(crate) fn latest_token_metric(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<TokenMetricRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare_cached(LATEST_TOKEN_METRIC)
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let mut rows = stmt
+            .query([session_id.as_str()])
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        rows.next()
+            .map_err(|err| CoreError::Storage(err.to_string()))?
+            .map(|row| parse_token_metric_row(session_id, row))
+            .transpose()
+    }
+
+    /// Reads the newest non-null input usage for the session and runtime.
+    pub(crate) fn latest_reported_input_tokens(
+        &self,
+        session_id: &SessionId,
+        runtime_id: &RuntimeId,
+    ) -> Result<Option<u64>, CoreError> {
+        let conn = self.lock_conn()?;
+        let raw: Option<i64> = conn
+            .prepare_cached(LATEST_REPORTED_INPUT_TOKENS)
+            .and_then(|mut stmt| {
+                stmt.query_row(params![session_id.as_str(), runtime_id.as_str()], |row| {
+                    row.get(0)
+                })
+                .optional()
+            })
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        raw.map(|value| {
+            u64::try_from(value)
+                .map_err(|_| CoreError::Storage("negative real_input_tokens".to_owned()))
+        })
+        .transpose()
     }
 }
 
@@ -1072,4 +1127,33 @@ fn parse_token_metric_row(
         compressor_backend,
         recorded_at_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latest_metric_queries_use_the_session_index_in_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = SqliteStore::open_in_memory()?;
+        let conn = store.lock_conn()?;
+        for (query, bindings) in [
+            (LATEST_TOKEN_METRIC, &["session"][..]),
+            (LATEST_REPORTED_INPUT_TOKENS, &["session", "codex"][..]),
+        ] {
+            let plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {query}"))?
+                .query_map(rusqlite::params_from_iter(bindings), |row| {
+                    row.get::<_, String>(3)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(plan.len(), 1, "{plan:?}");
+            assert!(
+                plan[0].contains("SEARCH token_metrics USING INDEX idx_token_metrics_session"),
+                "{plan:?}"
+            );
+        }
+        Ok(())
+    }
 }

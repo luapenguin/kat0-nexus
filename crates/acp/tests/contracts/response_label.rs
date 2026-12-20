@@ -2,6 +2,7 @@
 
 //! Contract tests for the agent and model label shown at the top of each reply.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use kat0_nexus_core::config::NexusConfig;
@@ -52,12 +53,13 @@ async fn reply_to(client: &mut FakeAcpClient, session_id: &str, text: &str) -> T
 /// Reopens the session on a new server and returns each replayed reply.
 async fn replayed_replies(
     config: NexusConfig,
-    store: &AsyncSqliteStore,
+    db_path: &Path,
     session_id: &str,
     workspace: &TempDir,
 ) -> TestResult<Vec<String>> {
     let (codex, agy) = build_multi_runtime_adapters()?;
-    let mut client = connect(config, store, vec![codex, agy]).await?;
+    let store = AsyncSqliteStore::open(db_path).await?;
+    let mut client = connect(config, &store, vec![codex, agy]).await?;
     let (response, updates) = client
         .session_load(session_id, workspace.path(), json!([]))
         .await?;
@@ -78,7 +80,9 @@ async fn stored_events(store: &AsyncSqliteStore, id: &str) -> TestResult<Vec<Ses
 
 #[tokio::test]
 async fn reopened_replies_keep_the_label_of_the_model_that_wrote_them() -> TestResult<()> {
-    let store = AsyncSqliteStore::open_in_memory().await?;
+    let workspace = TempDir::new()?;
+    let db_path = workspace.path().join("sessions.db");
+    let store = AsyncSqliteStore::open(&db_path).await?;
     let (codex, agy) = build_multi_runtime_adapters()?;
     let mut client = connect(
         NexusConfig::default(),
@@ -89,7 +93,6 @@ async fn reopened_replies_keep_the_label_of_the_model_that_wrote_them() -> TestR
         ],
     )
     .await?;
-    let workspace = TempDir::new()?;
     let session_id = new_session(&mut client, &workspace).await?;
 
     let mut live = Vec::new();
@@ -115,10 +118,11 @@ async fn reopened_replies_keep_the_label_of_the_model_that_wrote_them() -> TestR
     client.close_and_join().await?;
 
     let reopened =
-        replayed_replies(NexusConfig::default(), &store, &session_id, &workspace).await?;
+        replayed_replies(NexusConfig::default(), &db_path, &session_id, &workspace).await?;
     assert_eq!(reopened, live);
 
-    for event in stored_events(&store, &session_id).await? {
+    let reader = AsyncSqliteStore::open(&db_path).await?;
+    for event in stored_events(&reader, &session_id).await? {
         assert!(!event.content.contains("**"), "{}", event.content);
     }
     let sent = [codex.recorded_prompts(), agy.recorded_prompts()].concat();
@@ -133,18 +137,19 @@ async fn reopened_replies_keep_the_label_of_the_model_that_wrote_them() -> TestR
 
 #[tokio::test]
 async fn disabled_announcements_hide_the_label_live_and_on_reopen() -> TestResult<()> {
-    let store = AsyncSqliteStore::open_in_memory().await?;
+    let workspace = TempDir::new()?;
+    let db_path = workspace.path().join("sessions.db");
+    let store = AsyncSqliteStore::open(&db_path).await?;
     let mut config = NexusConfig::default();
     config.session.announce_active_model = false;
     let (codex, agy) = build_multi_runtime_adapters()?;
     let mut client = connect(config.clone(), &store, vec![codex, agy]).await?;
-    let workspace = TempDir::new()?;
     let session_id = new_session(&mut client, &workspace).await?;
     let live = reply_to(&mut client, &session_id, "go").await?;
     client.close_and_join().await?;
 
     assert!(live.starts_with("CODEX"), "{live}");
-    let reopened = replayed_replies(config, &store, &session_id, &workspace).await?;
+    let reopened = replayed_replies(config, &db_path, &session_id, &workspace).await?;
     assert_eq!(reopened, [live]);
     Ok(())
 }
@@ -199,12 +204,14 @@ async fn turns_without_visible_text_have_no_label() -> TestResult<()> {
 
 #[tokio::test]
 async fn reopened_events_without_a_listed_model_fall_back_to_known_data() -> TestResult<()> {
-    let store = AsyncSqliteStore::open_in_memory().await?;
+    let workspace = TempDir::new()?;
+    let db_path = workspace.path().join("sessions.db");
+    let store = AsyncSqliteStore::open(&db_path).await?;
     let (codex, agy) = build_multi_runtime_adapters()?;
     let mut client = connect(NexusConfig::default(), &store, vec![codex, agy]).await?;
-    let workspace = TempDir::new()?;
     let session_id = new_session(&mut client, &workspace).await?;
     client.close_and_join().await?;
+    let store = AsyncSqliteStore::open(&db_path).await?;
     for (index, (model_id, content)) in [
         (None, "old"),
         (Some("retired\n# *x*"), "retired"),
@@ -227,7 +234,7 @@ async fn reopened_events_without_a_listed_model_fall_back_to_known_data() -> Tes
             .await?;
     }
     let reopened =
-        replayed_replies(NexusConfig::default(), &store, &session_id, &workspace).await?;
+        replayed_replies(NexusConfig::default(), &db_path, &session_id, &workspace).await?;
     assert_eq!(
         reopened,
         [
