@@ -363,8 +363,7 @@ async fn trailing_slash_command_asks_and_only_unanswered_requests_send_a_notice(
                 };
                 manager
                     .rpc
-                    .resolve_response(request["id"].clone(), result, error)
-                    .await;
+                    .resolve_response(request["id"].clone(), result, error);
                 Ok::<_, Box<dyn std::error::Error>>(())
             };
             let (decision, answered) = tokio::join!(

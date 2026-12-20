@@ -4,6 +4,7 @@
 //! transports for deterministic contract tests).
 
 mod config_and_cancel;
+mod dispatch;
 mod prompt_content;
 mod response_label;
 mod session_handlers;
@@ -12,24 +13,23 @@ mod turn;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use kat0_nexus_core::config::NexusConfig;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::jsonrpc::{
-    ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, InboundFrame, JsonRpcError, build_response_err,
-    build_response_ok, parse_frame,
+    ERR_METHOD_NOT_FOUND, JsonRpcError, build_response_err, build_response_ok,
 };
-use kat0_nexus_core::mcp::scrub_inbound_acp_line_for_trace;
 use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
-use kat0_nexus_core::redaction::{SharedRedactor, WireDirection, WireTracer};
+use kat0_nexus_core::redaction::{SharedRedactor, WireTracer};
 use kat0_nexus_core::traits::PromptCompressor;
 use kat0_nexus_mcp::{BrokerCredentialResolver, LocalMcpManager, LocalMcpStartOptions};
 use kat0_nexus_runtimes::AgentRegistry;
-use kat0_nexus_runtimes::jsonrpc::{read_bounded_line, write_bounded_frame};
+use kat0_nexus_runtimes::jsonrpc::write_bounded_frame;
 use kat0_nexus_store::AsyncSqliteStore;
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinSet;
 
 use crate::elicitation::ElicitationBroker;
@@ -48,18 +48,16 @@ pub(crate) use prompt_content::{
 pub(crate) use session_handlers::process_client_forwarded_mcp_state;
 pub(crate) use state::{LogicalSessionState, ServerState, TurnLifecycle};
 
-use self::config_and_cancel::{
-    handle_session_cancel, handle_set_config_option, handle_set_mode,
-    handle_workspace_revoke_notification, revoke_workspace_hot,
-};
+use self::config_and_cancel::{handle_set_config_option, handle_set_mode, revoke_workspace_hot};
 use self::session_handlers::{
     ensure_catalog, handle_auth_status, handle_initialize, handle_session_load, handle_session_new,
 };
 use self::state::{Services, build_configured_compressor};
-use self::turn::handle_session_prompt;
 
 /// Upper bound on queued outbound ACP frames to provide backpressure.
 const OUTBOUND_QUEUE_CAPACITY: usize = 128;
+const SERVICE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Frontend ACP v1 server bridging Zed (or any ACP client) to `kat0-nexus`'s
 /// shared session store, local MCP manager, and native runtime adapters.
@@ -68,6 +66,7 @@ pub struct AcpServer {
     state: Arc<ServerState>,
     tracer: WireTracer,
     codex_config: Option<PathBuf>,
+    revocation: Mutex<()>,
     #[cfg(test)]
     prompt_task_peak: std::sync::atomic::AtomicUsize,
 }
@@ -114,6 +113,7 @@ impl AcpServer {
             )),
             tracer,
             codex_config: None,
+            revocation: Mutex::new(()),
             #[cfg(test)]
             prompt_task_peak: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -153,7 +153,7 @@ impl AcpServer {
 
     /// Serves ACP JSON-RPC 2.0 over arbitrary `reader` and `writer` streams
     /// until `EOF` on `reader`, always cleaning up child process groups on exit.
-    pub async fn serve_io<R, W>(&self, mut reader: R, mut writer: W) -> Result<(), CoreError>
+    pub async fn serve_io<R, W>(&self, reader: R, mut writer: W) -> Result<(), CoreError>
     where
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -162,7 +162,8 @@ impl AcpServer {
         let (out_tx, mut out_rx) = mpsc::channel::<Value>(OUTBOUND_QUEUE_CAPACITY);
         let writer_tracer = self.tracer.clone();
 
-        let writer_task = tokio::spawn(async move {
+        let mut writer_tasks = JoinSet::new();
+        writer_tasks.spawn(async move {
             while let Some(frame) = out_rx.recv().await {
                 if let Err(err) =
                     write_bounded_frame(&mut writer, &frame, "acp", limits, &writer_tracer).await
@@ -179,99 +180,33 @@ impl AcpServer {
             .await;
         self.state.set_services(services);
 
-        let mut prompt_tasks: JoinSet<()> = JoinSet::new();
+        self.dispatch_connection(reader, &out_tx, &outbound_rpc)
+            .await;
 
-        loop {
-            while let Some(result) = prompt_tasks.try_join_next() {
-                self.report_prompt_join(result);
-            }
-            #[cfg(test)]
-            self.prompt_task_peak
-                .fetch_max(prompt_tasks.len(), std::sync::atomic::Ordering::Relaxed);
-            // Keep this read alive while reaping tasks: it may have consumed a partial frame.
-            let read = read_bounded_line(&mut reader, limits);
-            tokio::pin!(read);
-            let frame_bytes = loop {
-                tokio::select! {
-                    result = prompt_tasks.join_next(), if !prompt_tasks.is_empty() => {
-                        if let Some(result) = result {
-                            self.report_prompt_join(result);
-                        }
-                    }
-                    result = &mut read => break result,
-                }
-            };
-            let line = match frame_bytes {
-                Ok(Some(line)) => line,
-                Ok(None) => {
-                    tracing::info!("ACP stdin reached EOF; initiating clean shutdown");
-                    break;
-                }
-                Err(CoreError::BudgetExceeded { requested, limit }) => {
-                    let err = JsonRpcError::new(
-                        ERR_INVALID_PARAMS,
-                        format!("ACP frame size {requested} exceeds limit {limit}"),
-                    );
-                    let _ = out_tx.send(build_response_err(Value::Null, &err)).await;
-                    continue;
-                }
-                Err(err) => {
-                    tracing::error!("ACP read error: {err}");
-                    break;
-                }
-            };
-
-            if line.trim().is_empty() {
-                continue;
-            }
-            if self.tracer.is_enabled() || self.tracer.has_sink() {
-                let scrubbed_line = scrub_inbound_acp_line_for_trace(&line);
-                if let Some(trace_line) =
-                    self.tracer
-                        .format_frame("acp", WireDirection::Inbound, &scrubbed_line)
-                {
-                    eprintln!("{trace_line}");
-                }
-            }
-
-            let frame = match parse_frame(&line) {
-                Ok(frame) => frame,
-                Err(rpc_err) => {
-                    let _ = out_tx.send(build_response_err(Value::Null, &rpc_err)).await;
-                    continue;
-                }
-            };
-
-            if !self
-                .dispatch_frame(frame, &out_tx, &outbound_rpc, &mut prompt_tasks)
-                .await
-            {
-                break;
-            }
-        }
-
-        // Reap or abort in-flight turn tasks, shut down local MCP brokers/servers,
-        // drop outbound RPC holders, and terminate every supervised runtime process group.
-        prompt_tasks.abort_all();
-        while let Some(result) = prompt_tasks.join_next().await {
-            if result
-                .as_ref()
-                .is_err_and(tokio::task::JoinError::is_cancelled)
-            {
-                continue;
-            }
-            self.report_prompt_join(result);
-        }
         if let Some(services) = self.state.take_services()
             && let Some(mcp_mgr) = &services.mcp_manager
+            && tokio::time::timeout(SERVICE_SHUTDOWN_TIMEOUT, mcp_mgr.shutdown())
+                .await
+                .is_err()
         {
-            mcp_mgr.shutdown().await;
+            tracing::warn!("ACP MCP shutdown exceeded its deadline");
         }
-        self.state.registry.shutdown_all().await;
+        if tokio::time::timeout(SERVICE_SHUTDOWN_TIMEOUT, self.state.registry.shutdown_all())
+            .await
+            .is_err()
+        {
+            tracing::warn!("ACP runtime shutdown exceeded its deadline");
+        }
 
         drop(outbound_rpc);
         drop(out_tx);
-        let _ = writer_task.await;
+        if tokio::time::timeout(WRITER_SHUTDOWN_TIMEOUT, writer_tasks.join_next())
+            .await
+            .is_err()
+        {
+            tracing::warn!("ACP writer shutdown exceeded its deadline");
+            writer_tasks.shutdown().await;
+        }
         Ok(())
     }
 
@@ -359,64 +294,6 @@ impl AcpServer {
         })
     }
 
-    fn report_prompt_join(&self, result: Result<(), tokio::task::JoinError>) {
-        if let Err(err) = result {
-            tracing::warn!(error = %self.state.redactor.redact(&err.to_string()), "ACP prompt task failed to join");
-        }
-    }
-
-    async fn dispatch_frame(
-        &self,
-        frame: InboundFrame,
-        out_tx: &mpsc::Sender<Value>,
-        outbound_rpc: &Arc<OutboundClientRpc>,
-        prompt_tasks: &mut JoinSet<()>,
-    ) -> bool {
-        match frame {
-            InboundFrame::Request { id, method, params } => {
-                if method == "session/prompt" {
-                    let state = Arc::clone(&self.state);
-                    let tx = out_tx.clone();
-                    let (registered, wait_for_registration) = oneshot::channel();
-                    prompt_tasks.spawn(async move {
-                        handle_session_prompt(state, tx, id, params, registered).await;
-                    });
-                    // Preserve wire order without waiting for queued turns to execute.
-                    let _ = wait_for_registration.await;
-                    return true;
-                }
-                let (response, post_notifications) =
-                    self.handle_sync_request(out_tx, id, &method, params).await;
-                if out_tx.send(response).await.is_err() {
-                    return false;
-                }
-                for notif in post_notifications {
-                    if out_tx.send(notif).await.is_err() {
-                        return false;
-                    }
-                }
-                true
-            }
-            InboundFrame::Notification { method, params } => {
-                if method == "session/cancel" {
-                    handle_session_cancel(&self.state, params).await;
-                } else if method == "_nexus/workspace/revoke" {
-                    handle_workspace_revoke_notification(&self.state, params).await;
-                } else if method == "nexus/workspace/revoke" {
-                    tracing::warn!(
-                        "deprecated ACP extension notification 'nexus/workspace/revoke' received; use '_nexus/workspace/revoke'"
-                    );
-                    handle_workspace_revoke_notification(&self.state, params).await;
-                }
-                true
-            }
-            InboundFrame::Response { id, result, error } => {
-                outbound_rpc.resolve_response(id, result, error).await;
-                true
-            }
-        }
-    }
-
     async fn handle_sync_request(
         &self,
         out_tx: &mpsc::Sender<Value>,
@@ -499,6 +376,7 @@ impl AcpServer {
         &self,
         root: &CanonicalWorkspaceRoot,
     ) -> Result<bool, CoreError> {
+        let _revoking = self.revocation.lock().await;
         revoke_workspace_hot(&self.state, root).await
     }
 }

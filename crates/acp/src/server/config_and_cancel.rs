@@ -8,8 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::{
-    CancelNotification, CurrentModeUpdate, SessionId as AcpSessionId, SessionNotification,
-    SessionUpdate,
+    CurrentModeUpdate, SessionId as AcpSessionId, SessionNotification, SessionUpdate,
 };
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::jsonrpc::{
@@ -331,21 +330,11 @@ async fn cancel_sessions_and_handles(
     }
 }
 
-pub(super) async fn handle_session_cancel(state: &Arc<ServerState>, params: Value) {
-    let Ok(cancel) = serde_json::from_value::<CancelNotification>(params) else {
-        return;
-    };
-    let Ok(session_id) = SessionId::new(cancel.session_id.0.as_ref()) else {
-        return;
-    };
-
-    let mut target_ids = vec![session_id.clone()];
-    target_ids.extend(state.subagents.descendants_of(&session_id));
-
+pub(super) async fn cancel_session(state: &ServerState, target_ids: &[SessionId]) {
     let active_handles: Vec<(SessionId, RuntimeId, NativeSessionHandle)> = {
         let mut sessions = state.sessions.lock().await;
         let mut handles = Vec::new();
-        for sid in &target_ids {
+        for sid in target_ids {
             if let Some(s) = sessions.get_mut(sid) {
                 s.lifecycle.mark_cancelling();
                 if let Some(t) = s.active_turn.as_ref() {
@@ -357,19 +346,22 @@ pub(super) async fn handle_session_cancel(state: &Arc<ServerState>, params: Valu
         handles
     };
 
-    cancel_sessions_and_handles(state, &target_ids, active_handles).await;
+    cancel_sessions_and_handles(state, target_ids, active_handles).await;
 }
 
-pub(super) async fn handle_workspace_revoke_notification(state: &Arc<ServerState>, params: Value) {
+pub(super) async fn handle_workspace_revoke_notification(
+    state: &Arc<ServerState>,
+    params: Value,
+) -> bool {
     let Some(raw_path) = params
         .get("workspaceRoot")
         .or_else(|| params.get("path"))
         .and_then(Value::as_str)
     else {
-        return;
+        return true;
     };
     let Ok(root) = canonicalize_cwd(Path::new(raw_path)).await else {
-        return;
+        return true;
     };
     if let Err(err) = revoke_workspace_hot(state, &root).await {
         tracing::warn!(
@@ -377,7 +369,9 @@ pub(super) async fn handle_workspace_revoke_notification(state: &Arc<ServerState
             root.as_str(),
             state.redactor.redact(&err.to_string())
         );
+        return false;
     }
+    true
 }
 
 pub(super) async fn revoke_workspace_hot(
@@ -413,6 +407,9 @@ pub(super) async fn revoke_workspace_hot(
         let mut handles = Vec::new();
         for sid in &sids {
             if let Some(session) = sessions.get_mut(sid) {
+                // Native adapters apply the sandbox at session startup. Force a new
+                // native session so a queued prompt cannot reuse the old policy.
+                session.native_sessions.clear();
                 session.lifecycle.mark_cancelling();
                 if let Some(turn) = &session.active_turn {
                     turn.cancelled.send_replace(true);
@@ -432,6 +429,11 @@ pub(super) async fn revoke_workspace_hot(
         }
     }
     cancel_sessions_and_handles(state, &revoked_sessions, active_handles).await;
+    // Reopening a logical session can load persisted native handles. Retire the
+    // corresponding runtime slots so none of those handles can regain the old sandbox.
+    for sid in &revoked_sessions {
+        state.registry.close_session(sid).await;
+    }
     mcp_revoked?;
     revoked
 }
