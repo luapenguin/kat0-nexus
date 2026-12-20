@@ -448,6 +448,9 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                     final_text: accumulated,
                     real_input_tokens: None,
                     real_output_tokens: None,
+                    context_used_tokens: None,
+                    context_window_tokens: None,
+                    error: None,
                     confirmed_model_id,
                 })
             })

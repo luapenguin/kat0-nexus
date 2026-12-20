@@ -5,6 +5,7 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 ## [Unreleased]
 
 ### Fixed
+- Use Codex-reported token counts and context windows, and preserve the cause of failed or interrupted turns.
 - Allow normal access to project files when the workspace is inside an agent configuration root, such as a worktree under `~/.codex/worktrees`. Known credential files and the rest of the configuration root stay blocked.
 - Allow access to the `.example`, `.sample`, and `.template` variants of credential JSON files.
 

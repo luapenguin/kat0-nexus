@@ -23,11 +23,11 @@ use kat0_nexus_core::permissions::WorkspaceRootSet;
 use kat0_nexus_core::runtime::{PromptImage, PromptResource};
 use kat0_nexus_core::session::{SessionId, TurnId, TurnState};
 use kat0_nexus_core::time::now_epoch_ms;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::commands::{execute_local_command, parse_local_command};
-use crate::errors::core_to_rpc;
+use crate::errors::{core_to_rpc, core_to_rpc_with_config};
 use crate::session_lifecycle::maybe_auto_title_session;
 use crate::updates::emit_state_update;
 
@@ -37,7 +37,8 @@ use super::state::ServerState;
 use self::handoff::{HandoffBuildRequest, build_handoff_if_needed, persist_handoff_event};
 use self::native::{
     ExecutedTurn, PrepareNativeSessionRequest, TurnExecutionRequest, emit_model_banner_if_changed,
-    ensure_or_reconstruct_native_session, run_turn_with_single_reconstruction, set_active_turn,
+    emit_runtime_turn_error_notice, ensure_or_reconstruct_native_session,
+    run_turn_with_single_reconstruction, set_active_turn,
 };
 use self::persist::{
     TurnOutcomePersistence, capture_and_record_workspace_drift, emit_turn_usage_update,
@@ -363,7 +364,7 @@ async fn execute_reserved_prompt(
     )
     .await;
 
-    emit_turn_usage_update(out_tx, &session_id, &plan.model, outcome.real_input_tokens).await;
+    emit_turn_usage_update(out_tx, &session_id, &plan.model, &outcome).await;
 
     let stop_reason = match outcome.state {
         TurnState::Completed => StopReason::EndTurn,
@@ -376,7 +377,31 @@ async fn execute_reserved_prompt(
         delivery?;
     }
 
-    serde_json::to_value(PromptResponse::new(stop_reason))
+    let mut response = PromptResponse::new(stop_reason);
+    if let Some(error) = outcome.error {
+        if stop_reason != StopReason::Cancelled {
+            let negotiated_caps = *state.client_capabilities.read().await;
+            emit_runtime_turn_error_notice(
+                negotiated_caps,
+                out_tx,
+                &session_id,
+                &state.config,
+                &error,
+                &persist_redactor,
+            )
+            .await;
+            return Err(core_to_rpc_with_config(
+                &error,
+                &state.config,
+                &state.redactor,
+            ));
+        }
+        response.meta = Some(Map::from_iter([(
+            "kat0-nexus/runtimeError".to_owned(),
+            Value::String(persist_redactor.redact(&error.to_string())),
+        )]));
+    }
+    serde_json::to_value(response)
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))
 }
 

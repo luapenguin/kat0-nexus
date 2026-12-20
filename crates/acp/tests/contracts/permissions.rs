@@ -179,6 +179,9 @@ async fn concurrent_codex_sessions_scope_mcp_permissions_and_record_tool_events(
                     final_text: text,
                     real_input_tokens: None,
                     real_output_tokens: None,
+                    context_used_tokens: None,
+                    context_window_tokens: None,
+                    error: None,
                     confirmed_model_id: None,
                 })
             })
@@ -535,6 +538,9 @@ async fn stage4_workspace_trust_reuse_and_negative_security_suite()
                         final_text: "cancelled-by-hot-revoke".to_owned(),
                         real_input_tokens: None,
                         real_output_tokens: None,
+                        context_used_tokens: None,
+                        context_window_tokens: None,
+                        error: None,
                         confirmed_model_id: None,
                     });
                 }
@@ -699,6 +705,9 @@ async fn stage4_workspace_trust_reuse_and_negative_security_suite()
                     final_text: summary,
                     real_input_tokens: None,
                     real_output_tokens: None,
+                    context_used_tokens: None,
+                    context_window_tokens: None,
+                    error: None,
                     confirmed_model_id: None,
                 })
             })

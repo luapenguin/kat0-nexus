@@ -203,6 +203,9 @@ impl RuntimeAdapter for MockRuntimeAdapter {
                     final_text: String::new(),
                     real_input_tokens: None,
                     real_output_tokens: None,
+                    context_used_tokens: None,
+                    context_window_tokens: None,
+                    error: None,
                     confirmed_model_id: None,
                 });
             }
@@ -212,6 +215,9 @@ impl RuntimeAdapter for MockRuntimeAdapter {
                     final_text: String::new(),
                     real_input_tokens: None,
                     real_output_tokens: None,
+                    context_used_tokens: None,
+                    context_window_tokens: None,
+                    error: None,
                     confirmed_model_id: None,
                 });
             }
@@ -229,6 +235,9 @@ impl RuntimeAdapter for MockRuntimeAdapter {
                 final_text: text,
                 real_input_tokens: Some(10),
                 real_output_tokens: Some(5),
+                context_used_tokens: Some(10),
+                context_window_tokens: None,
+                error: None,
                 confirmed_model_id: None,
             })
         })

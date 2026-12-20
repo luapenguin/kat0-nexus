@@ -10,6 +10,7 @@ mod approvals;
 mod catalog;
 mod events;
 mod launch;
+mod turn;
 
 use std::sync::{Mutex as StdMutex, PoisonError};
 use std::time::Duration;
@@ -24,7 +25,7 @@ use kat0_nexus_core::runtime::{
     RuntimeCapabilities, RuntimeCatalog, SessionConfigRequest, TurnEvent, TurnEventSink,
     TurnOutcome,
 };
-use kat0_nexus_core::session::{RuntimeId, SessionId, TurnState};
+use kat0_nexus_core::session::{RuntimeId, SessionId};
 use kat0_nexus_core::time::now_epoch_ms;
 use serde_json::{Value, json};
 
@@ -40,11 +41,13 @@ use crate::supervisor::DEFAULT_SHUTDOWN_GRACE;
 
 use self::approvals::handle_codex_server_request;
 use self::catalog::{parse_codex_collaboration_modes, parse_codex_models};
-use self::events::{extract_codex_model, extract_usage, handle_codex_notification};
+use self::events::{extract_codex_model, handle_codex_notification};
 use self::launch::{
     build_codex_ephemeral_args, build_codex_prompt_items, build_codex_turn_start_params,
     effective_codex_sandbox_mode, map_codex_approval_policy,
 };
+
+use self::turn::{TurnCompletion, TurnNotifications};
 
 const CODEX_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const CODEX_MODES_TIMEOUT: Duration = Duration::from_secs(5);
@@ -418,7 +421,11 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                 let mediator = input.host_mediator.clone();
 
                 let mut accumulated = String::new();
-                let mut streamed_completion: Option<(TurnState, Option<u64>, Option<u64>)> = None;
+                let mut notifications = TurnNotifications::new(
+                    &input.native_session.native_session_id,
+                    self.runtime_id.as_str(),
+                    &self.tracer,
+                );
 
                 let start_res = client
                     .send_request_with_handler(
@@ -426,13 +433,14 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                         params,
                         TurnTimeouts::fixed(CODEX_RPC_TIMEOUT),
                         |method, notif| {
-                            handle_codex_notification(
-                                method,
-                                notif,
-                                &mut accumulated,
-                                &mut streamed_completion,
-                                sink.as_mut(),
-                            );
+                            if !notifications.observe(method, notif) {
+                                handle_codex_notification(
+                                    method,
+                                    notif,
+                                    &mut accumulated,
+                                    sink.as_mut(),
+                                );
+                            }
                         },
                         {
                             let session_id = session_id.clone();
@@ -475,7 +483,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                             .get("turn")
                             .and_then(|t| extract_string_field(t, &["id", "turnId"]))
                     });
-                if let Some(turn_id) = turn_id {
+                if let Some(turn_id) = turn_id.as_deref() {
                     let pending_writer = {
                         let mut control =
                             slot.control.lock().unwrap_or_else(PoisonError::into_inner);
@@ -483,7 +491,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                         control.turn = if pending {
                             CodexTurn::PendingCancel
                         } else {
-                            CodexTurn::Running(turn_id.clone())
+                            CodexTurn::Running(turn_id.to_owned())
                         };
                         if pending {
                             control
@@ -498,49 +506,44 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                         cancel_codex_turn(
                             &stdin,
                             &input.native_session.native_session_id,
-                            &turn_id,
+                            turn_id,
                             supports_interrupt,
                         )
                         .await?;
                     }
                 }
 
+                notifications.confirm_turn(turn_id);
+
                 let confirmed_model_id = extract_codex_model(&start_result)
                     .or_else(|| (!input.model_id.is_empty()).then_some(input.model_id.clone()));
 
-                if let Some(direct_text) = extract_string_field(&start_result, &["text", "output"])
-                    && !direct_text.is_empty()
-                {
-                    if accumulated.is_empty() {
-                        sink(TurnEvent::TextDelta(direct_text.clone()));
-                        accumulated.push_str(&direct_text);
-                    }
-                    let (real_in, real_out) = extract_usage(&start_result);
-                    return Ok(TurnOutcome {
-                        state: TurnState::Completed,
-                        final_text: accumulated,
-                        real_input_tokens: real_in,
-                        real_output_tokens: real_out,
-                        confirmed_model_id,
+                let direct_completion = extract_string_field(&start_result, &["text", "output"])
+                    .filter(|text| !text.is_empty())
+                    .map(|text| {
+                        if accumulated.is_empty() {
+                            accumulated.push_str(&text);
+                            sink(TurnEvent::TextDelta(text));
+                        }
+                        TurnCompletion::direct_response(&start_result)
                     });
-                }
-
-                let completion_res = match streamed_completion {
-                    Some(done) => Ok(done),
-                    None => {
+                let completion_res =
+                    if let Some(done) = notifications.take_completion().or(direct_completion) {
+                        Ok(done)
+                    } else {
                         client
                             .read_notifications_until_with_handler(
                                 self.turn_timeouts,
                                 |method, notif| {
-                                    let mut done = None;
-                                    handle_codex_notification(
-                                        method,
-                                        notif,
-                                        &mut accumulated,
-                                        &mut done,
-                                        sink.as_mut(),
-                                    );
-                                    done
+                                    if !notifications.observe(method, notif) {
+                                        handle_codex_notification(
+                                            method,
+                                            notif,
+                                            &mut accumulated,
+                                            sink.as_mut(),
+                                        );
+                                    }
+                                    notifications.take_completion()
                                 },
                                 move |req_method, req_params| {
                                     handle_codex_server_request(
@@ -554,10 +557,9 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                                 },
                             )
                             .await
-                    }
-                };
+                    };
 
-                let (state, real_in, real_out) = match completion_res {
+                let completion = match completion_res {
                     Ok(done) => done,
                     Err(err) => {
                         if is_runtime_timeout_error(&err) {
@@ -569,17 +571,13 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                                 client.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
                             }
                         }
-                        return Err(classify_codex_session_error(err));
+                        return Err(notifications
+                            .take_error()
+                            .unwrap_or_else(|| classify_codex_session_error(err)));
                     }
                 };
 
-                Ok(TurnOutcome {
-                    state,
-                    final_text: accumulated,
-                    real_input_tokens: real_in,
-                    real_output_tokens: real_out,
-                    confirmed_model_id,
-                })
+                Ok(notifications.finish(completion, accumulated, confirmed_model_id))
             })
             .await
         })

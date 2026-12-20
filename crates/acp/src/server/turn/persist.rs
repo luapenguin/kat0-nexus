@@ -407,11 +407,14 @@ pub(super) async fn emit_turn_usage_update(
     out_tx: &mpsc::Sender<Value>,
     session_id: &SessionId,
     model: &ModelDescriptor,
-    real_input_tokens: Option<u64>,
+    outcome: &TurnOutcome,
 ) {
     if let (Some(real_used), Some(window_size)) = (
-        real_input_tokens,
-        model.context_window_tokens.filter(|s| *s > 0),
+        outcome.context_used_tokens,
+        outcome
+            .context_window_tokens
+            .or(model.context_window_tokens)
+            .filter(|s| *s > 0),
     ) {
         emit_usage_update(out_tx, session_id, real_used, window_size).await;
     }

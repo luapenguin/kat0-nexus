@@ -121,6 +121,9 @@ async fn registry_discovers_in_parallel_caches_by_version_and_degrades_on_failur
                     final_text: "ok".to_owned(),
                     real_input_tokens: None,
                     real_output_tokens: None,
+                    context_used_tokens: None,
+                    context_window_tokens: None,
+                    error: None,
                     confirmed_model_id: None,
                 })
             })
@@ -230,9 +233,12 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thread-mock-1"}}}\n' "$id"
       ;;
     *'"method":"turn/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"thread-mock-1","turnId":"turn-mock-1","tokenUsage":{"total":{"inputTokens":42,"outputTokens":11},"last":{"totalTokens":19},"modelContextWindow":64000}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"error","params":{"threadId":"thread-mock-1","turnId":"turn-mock-1","willRetry":true,"error":{"message":"temporary","codexErrorInfo":"serverOverloaded"}}}'
       printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"turn-mock-1"}}}\n' "$id"
-      printf '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"Hello from Codex"}}\n'
-      printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"status":"completed","usage":{"inputTokens":42,"outputTokens":11}}}\n'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"thread-mock-1","turnId":"old","tokenUsage":{"total":{"inputTokens":999},"last":{"totalTokens":999}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"Hello from Codex"}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread-mock-1","turn":{"id":"turn-mock-1","status":"completed"}}}'
       ;;
   esac
 done
@@ -331,6 +337,9 @@ done
     assert_eq!(codex_outcome.final_text, "Hello from Codex");
     assert_eq!(codex_outcome.real_input_tokens, Some(42));
     assert_eq!(codex_outcome.real_output_tokens, Some(11));
+    assert_eq!(codex_outcome.context_used_tokens, Some(19));
+    assert_eq!(codex_outcome.context_window_tokens, Some(64_000));
+    assert!(codex_outcome.error.is_none());
     codex.shutdown().await?;
 
     let agy = build_adapter(
@@ -1190,5 +1199,102 @@ done
         shutdown?;
         assert!(matches!(turn, Err(CoreError::NativeSessionLost(_))));
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_final_error_notification_survives_abrupt_stdout_close()
+-> Result<(), Box<dyn std::error::Error>> {
+    use kat0_nexus_core::config::{PermissionsConfig, RuntimeType};
+    use kat0_nexus_core::permissions::NativeSandboxPolicy;
+    use kat0_nexus_core::session::TurnId;
+    use tempfile::TempDir;
+
+    use super::support::{build_adapter, write_executable_script};
+
+    let dir = TempDir::new()?;
+    let codex_script = dir.path().join("mock-codex-crash.sh");
+    write_executable_script(
+        &codex_script,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "codex-cli 0.179.0"
+  exit 0
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"serverInfo":{"name":"mock-codex"}}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thread-err-1"}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"turn-err-1"}}}\n' "$id"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"error","params":{"threadId":"thread-err-1","turnId":"turn-err-1","willRetry":false,"error":{"message":"plan quota reached","codexErrorInfo":"usageLimitExceeded"}}}'
+      exit 1
+      ;;
+  esac
+done
+"#,
+    )?;
+
+    let cwd = CanonicalWorkspaceRoot::new(
+        dir.path()
+            .canonicalize()?
+            .to_str()
+            .ok_or("non-utf8 tempdir")?,
+    )?;
+    let codex = build_adapter(
+        "codex",
+        RuntimeType::CodexAppServer,
+        &codex_script,
+        vec!["app-server".to_owned()],
+        None,
+    )?;
+    let sandbox_policy = NativeSandboxPolicy::from_config(&PermissionsConfig::default(), true);
+    let session = codex
+        .start_session(
+            &SessionId::new("s-err")?,
+            &cwd,
+            "gpt-5.3-codex",
+            None,
+            &[],
+            &sandbox_policy,
+        )
+        .await?;
+    let res = codex
+        .run_turn(
+            PromptInput {
+                session_id: SessionId::new("s-err")?,
+                workspace_root: cwd,
+                turn_id: TurnId::new("t-err")?,
+                native_session: session,
+                model_id: "gpt-5.3-codex".to_owned(),
+                reasoning_effort: None,
+                mode_id: None,
+                handoff_context: None,
+                prompt: "trigger quota crash".to_owned(),
+                images: Arc::from([]),
+                embedded_resources: Arc::from([]),
+                host_mediator: None,
+                traceparent: None,
+            },
+            Box::new(|_| {}),
+        )
+        .await;
+    codex.shutdown().await?;
+    assert!(
+        matches!(
+            res,
+            Err(CoreError::RuntimeQuotaExhausted { ref runtime, ref detail })
+                if runtime == "codex"
+                    && detail.contains("usageLimitExceeded")
+                    && detail.contains("plan quota reached")
+        ),
+        "expected typed quota error from final error notification, got {res:?}"
+    );
     Ok(())
 }
