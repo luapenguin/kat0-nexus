@@ -4,6 +4,8 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-20
+
 ### Added
 - Start each reply with a short label naming the agent and model that produced it, also when a session is reopened. The label is never stored or sent to a runtime, and `session.announce_active_model = false` hides it.
 
