@@ -24,6 +24,7 @@ use serde_json::Value;
 use crate::terminal_stream::{LiveTerminalRunParams, run_sandbox_command_with_live_terminal};
 
 use super::WorkspacePermissionManager;
+use super::denial::{AuthorizationHalt, PolicyDenial};
 use super::prompts::{OperationEscalation, short_op_label};
 
 pub(super) fn requires_permission_audit(
@@ -45,98 +46,30 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
         runtime_decision: PermissionDecision,
     ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>> {
         Box::pin(async move {
-            // 0. Deterministic Unicode confusable / Trojan Source guard runs before any prompt.
-            let unicode_audit = audit_operation_for_confusables(&operation);
-            if unicode_audit.is_denied() {
-                self.deny_unicode_confusable(
-                    &workspace_root,
+            let outcome = self
+                .resolve_authorization(
+                    &session_id,
+                    workspace_root,
                     &runtime_id,
                     &operation,
-                    &unicode_audit,
+                    runtime_decision,
                 )
                 .await;
-                return Ok(PermissionDecision::Deny);
+            match outcome {
+                Ok(decision) => Ok(decision),
+                Err(AuthorizationHalt::Blocked(denial)) => {
+                    self.notify_denial(&session_id, &denial).await;
+                    Ok(PermissionDecision::Deny)
+                }
+                Err(AuthorizationHalt::Failed(error)) => {
+                    let denial = PolicyDenial::new(
+                        "authorization_failed",
+                        "the operation could not be authorized because of an internal error",
+                    );
+                    self.notify_denial(&session_id, &denial).await;
+                    Err(error)
+                }
             }
-            let unicode_warning = unicode_audit.format_banner();
-
-            // Resolve the exact owning root within this session's multi-root set
-            // without inheriting trust from `primary`.
-            let effective_root = self
-                .resolve_operation_root(&session_id, workspace_root, &operation)
-                .await;
-            if let OperationKind::FilesystemWrite { path } = &operation
-                && self
-                    .check_write_preconditions(&effective_root, &runtime_id, path)
-                    .await
-                    .is_err()
-            {
-                return Ok(PermissionDecision::Deny);
-            }
-            if let OperationKind::FilesystemRead { path } = &operation
-                && self.resolves_to_credentials(&effective_root, path).await
-            {
-                let action = format!("{}:personal_credential_access", runtime_id.as_str());
-                self.record_denied_audit(effective_root, action).await;
-                return Ok(PermissionDecision::Deny);
-            }
-
-            let ctx = AuthContext {
-                session_id: &session_id,
-                effective_root: &effective_root,
-                runtime_id: &runtime_id,
-                operation: &operation,
-                runtime_decision,
-            };
-
-            let ancestors = self.collect_ancestor_chain(&session_id).await;
-            let is_subagent = !ancestors.is_empty();
-            let Some((mut trust, parent_decision_cap)) =
-                self.resolve_trust_and_cap(&ctx, &ancestors).await?
-            else {
-                return Ok(PermissionDecision::Deny);
-            };
-
-            let mut eval = self.evaluate_with_warnings(
-                &ctx,
-                trust,
-                parent_decision_cap,
-                unicode_audit.has_warnings(),
-                unicode_warning.as_deref(),
-            );
-
-            // Hard denials (sudo, personal credentials, `.git` writes, AF_UNIX, deny rules, denied workspace) are never escalated.
-            if eval.decision == PermissionDecision::Deny {
-                let action = format_eval_audit_action(&runtime_id, &eval);
-                self.record_denied_audit(effective_root, action).await;
-                return Ok(PermissionDecision::Deny);
-            }
-
-            // Lazy initial workspace trust dialog on first mediated operation when untrusted.
-            // Subagents never prompt to expand workspace trust beyond their parent.
-            if should_prompt_lazy_trust(is_subagent, trust, eval.decision) {
-                trust = self
-                    .prompt_lazy_workspace_trust(&session_id, &effective_root, &runtime_id)
-                    .await?;
-                eval = self.evaluate_with_warnings(
-                    &ctx,
-                    trust,
-                    None,
-                    unicode_audit.has_warnings(),
-                    unicode_warning.as_deref(),
-                );
-            }
-
-            let final_decision = self
-                .resolve_final_decision(&ctx, &eval, trust, unicode_warning.as_deref())
-                .await;
-            let audited = self
-                .record_eval_audit(&effective_root, &runtime_id, &eval, final_decision)
-                .await;
-
-            if !audited && requires_permission_audit(&operation, eval.category) {
-                return Ok(PermissionDecision::Deny);
-            }
-            Ok(final_decision)
         })
     }
 
@@ -310,13 +243,123 @@ struct AuthContext<'a> {
 }
 
 impl WorkspacePermissionManager {
+    /// Decides a mediated operation.
+    ///
+    /// `Ok(Deny)` means that the user rejected it in a dialog. Every denial
+    /// without a user answer is an [`AuthorizationHalt`], so the caller can
+    /// make it visible in a single place.
+    async fn resolve_authorization(
+        &self,
+        session_id: &SessionId,
+        workspace_root: CanonicalWorkspaceRoot,
+        runtime_id: &RuntimeId,
+        operation: &OperationKind,
+        runtime_decision: PermissionDecision,
+    ) -> Result<PermissionDecision, AuthorizationHalt> {
+        // 0. Deterministic Unicode confusable / Trojan Source guard runs before any prompt.
+        let unicode_audit = audit_operation_for_confusables(operation);
+        if unicode_audit.is_denied() {
+            return Err(self
+                .deny_unicode_confusable(workspace_root, runtime_id, operation, &unicode_audit)
+                .await
+                .into());
+        }
+        let unicode_warning = unicode_audit.format_banner();
+
+        // Resolve the exact owning root within this session's multi-root set
+        // without inheriting trust from `primary`.
+        let effective_root = self
+            .resolve_operation_root(session_id, workspace_root, operation)
+            .await;
+        match operation {
+            OperationKind::FilesystemWrite { path } => {
+                self.check_write_preconditions(&effective_root, runtime_id, path)
+                    .await?;
+            }
+            OperationKind::FilesystemRead { path } => {
+                self.check_credential_access(&effective_root, runtime_id, path)
+                    .await?;
+            }
+            _ => {}
+        }
+
+        let ctx = AuthContext {
+            session_id,
+            effective_root: &effective_root,
+            runtime_id,
+            operation,
+            runtime_decision,
+        };
+
+        let ancestors = self.collect_ancestor_chain(session_id).await;
+        let is_subagent = !ancestors.is_empty();
+        let (mut trust, parent_decision_cap) = self.resolve_trust_and_cap(&ctx, &ancestors).await?;
+
+        let mut eval = self.evaluate_with_warnings(
+            &ctx,
+            trust,
+            parent_decision_cap,
+            unicode_audit.has_warnings(),
+            unicode_warning.as_deref(),
+        );
+
+        // Hard denials (sudo, personal credentials, `.git` writes, AF_UNIX, deny rules, denied workspace) are never escalated.
+        if eval.decision == PermissionDecision::Deny {
+            self.record_eval_audit(&effective_root, runtime_id, &eval, PermissionDecision::Deny)
+                .await;
+            return Err(PolicyDenial::from(&eval).into());
+        }
+
+        // Lazy initial workspace trust dialog on first mediated operation when untrusted.
+        // Subagents never prompt to expand workspace trust beyond their parent.
+        if should_prompt_lazy_trust(is_subagent, trust, eval.decision) {
+            let answer = self
+                .prompt_lazy_workspace_trust(session_id, &effective_root, runtime_id)
+                .await;
+            if matches!(answer, Err(AuthorizationHalt::Blocked(_))) {
+                self.record_eval_audit(
+                    &effective_root,
+                    runtime_id,
+                    &eval,
+                    PermissionDecision::Deny,
+                )
+                .await;
+            }
+            trust = answer?;
+            eval = self.evaluate_with_warnings(
+                &ctx,
+                trust,
+                None,
+                unicode_audit.has_warnings(),
+                unicode_warning.as_deref(),
+            );
+        }
+
+        let outcome = self
+            .resolve_final_decision(&ctx, &eval, trust, unicode_warning.as_deref())
+            .await;
+        let recorded = *outcome.as_ref().unwrap_or(&PermissionDecision::Deny);
+        let audited = self
+            .record_eval_audit(&effective_root, runtime_id, &eval, recorded)
+            .await;
+
+        let decision = outcome?;
+        if decision == PermissionDecision::Allow
+            && !audited
+            && requires_permission_audit(operation, eval.category)
+        {
+            return Err(PolicyDenial::audit_unavailable().into());
+        }
+        Ok(decision)
+    }
+
     async fn deny_unicode_confusable(
         &self,
-        workspace_root: &CanonicalWorkspaceRoot,
+        workspace_root: CanonicalWorkspaceRoot,
         runtime_id: &RuntimeId,
         operation: &OperationKind,
         unicode_audit: &UnicodeAuditReport,
-    ) {
+    ) -> PolicyDenial {
         tracing::warn!(
             runtime = %runtime_id,
             op = %short_op_label(operation),
@@ -328,8 +371,24 @@ impl WorkspacePermissionManager {
             runtime_id.as_str(),
             short_op_label(operation)
         );
-        self.record_denied_audit(workspace_root.clone(), action)
-            .await;
+        self.record_denied_audit(workspace_root, action).await;
+        PolicyDenial::new(
+            "unicode_confusable_denied",
+            "the operation contains hidden or bidirectional Unicode characters",
+        )
+    }
+
+    /// Audits a block that happens before policy evaluation and describes it.
+    async fn block_operation(
+        &self,
+        root: &CanonicalWorkspaceRoot,
+        runtime_id: &RuntimeId,
+        category: &'static str,
+        reason: &'static str,
+    ) -> PolicyDenial {
+        let action = format!("{}:{category}", runtime_id.as_str());
+        self.record_denied_audit(root.clone(), action).await;
+        PolicyDenial::new(category, reason)
     }
 
     async fn resolve_operation_root(
@@ -367,17 +426,15 @@ impl WorkspacePermissionManager {
         &self,
         ctx: &AuthContext<'_>,
         ancestors: &[SessionId],
-    ) -> Result<Option<(Option<TrustScope>, Option<PermissionDecision>)>, CoreError> {
+    ) -> Result<(Option<TrustScope>, Option<PermissionDecision>), AuthorizationHalt> {
         if ancestors.is_empty() {
             let trust = self
                 .effective_trust(ctx.session_id, ctx.effective_root)
                 .await?;
-            return Ok(Some((trust, None)));
+            return Ok((trust, None));
         }
-        let Some((bounded_trust, cap)) = self.resolve_subagent_bounds(ctx, ancestors).await? else {
-            return Ok(None);
-        };
-        Ok(Some((bounded_trust, Some(cap))))
+        let (bounded_trust, cap) = self.resolve_subagent_bounds(ctx, ancestors).await?;
+        Ok((bounded_trust, Some(cap)))
     }
 
     /// Subagent privilege intersection (`child_policy ⊆ parent_policy`):
@@ -388,14 +445,12 @@ impl WorkspacePermissionManager {
         &self,
         ctx: &AuthContext<'_>,
         ancestors: &[SessionId],
-    ) -> Result<Option<(Option<TrustScope>, PermissionDecision)>, CoreError> {
+    ) -> Result<(Option<TrustScope>, PermissionDecision), AuthorizationHalt> {
         let mut intersected_cap = PermissionDecision::Allow;
         let mut effective_ancestor_trust = None;
 
         for anc_id in ancestors {
-            let Some((anc_trust, anc_decision)) = self.evaluate_ancestor(ctx, anc_id).await? else {
-                return Ok(None);
-            };
+            let (anc_trust, anc_decision) = self.evaluate_ancestor(ctx, anc_id).await?;
             intersected_cap = intersected_cap.intersect(anc_decision);
             effective_ancestor_trust = anc_trust;
         }
@@ -407,33 +462,37 @@ impl WorkspacePermissionManager {
             Some(TrustScope::Denied) => Some(TrustScope::Denied),
             _ => effective_ancestor_trust,
         };
-        Ok(Some((bounded_trust, intersected_cap)))
+        Ok((bounded_trust, intersected_cap))
     }
 
     async fn evaluate_ancestor(
         &self,
         ctx: &AuthContext<'_>,
         anc_id: &SessionId,
-    ) -> Result<Option<(Option<TrustScope>, PermissionDecision)>, CoreError> {
+    ) -> Result<(Option<TrustScope>, PermissionDecision), AuthorizationHalt> {
         if !self.ancestor_owns_root(anc_id, ctx.effective_root).await {
-            let action = format!(
-                "{}:subagent_root_escalation_denied",
-                ctx.runtime_id.as_str()
-            );
-            self.record_denied_audit(ctx.effective_root.clone(), action)
-                .await;
-            return Ok(None);
+            return Err(self
+                .block_operation(
+                    ctx.effective_root,
+                    ctx.runtime_id,
+                    "subagent_root_escalation_denied",
+                    "the subagent cannot leave the workspace roots of its parent",
+                )
+                .await
+                .into());
         }
 
         let anc_trust = self.effective_trust(anc_id, ctx.effective_root).await?;
         if !is_trusted_scope(anc_trust) {
-            let action = format!(
-                "{}:subagent_parent_untrusted_denied",
-                ctx.runtime_id.as_str()
-            );
-            self.record_denied_audit(ctx.effective_root.clone(), action)
-                .await;
-            return Ok(None);
+            return Err(self
+                .block_operation(
+                    ctx.effective_root,
+                    ctx.runtime_id,
+                    "subagent_parent_untrusted_denied",
+                    "the parent session of the subagent does not trust this workspace",
+                )
+                .await
+                .into());
         }
 
         let anc_eval = self.evaluator.evaluate(
@@ -442,7 +501,7 @@ impl WorkspacePermissionManager {
             ctx.operation,
             ctx.runtime_decision,
         );
-        Ok(Some((anc_trust, anc_eval.decision)))
+        Ok((anc_trust, anc_eval.decision))
     }
 
     async fn ancestor_owns_root(
@@ -483,14 +542,14 @@ impl WorkspacePermissionManager {
         eval: &PolicyEvaluation,
         trust: Option<TrustScope>,
         unicode_warning: Option<&str>,
-    ) -> PermissionDecision {
+    ) -> Result<PermissionDecision, PolicyDenial> {
         match eval.decision {
-            PermissionDecision::Allow => PermissionDecision::Allow,
-            PermissionDecision::Deny => PermissionDecision::Deny,
+            PermissionDecision::Allow => Ok(PermissionDecision::Allow),
+            PermissionDecision::Deny => Ok(PermissionDecision::Deny),
             PermissionDecision::Ask => {
                 if trust.is_none() {
                     // User cancelled or failed to grant workspace trust.
-                    return PermissionDecision::Deny;
+                    return Ok(PermissionDecision::Deny);
                 }
                 self.prompt_operation_escalation(OperationEscalation {
                     session_id: ctx.session_id,
@@ -544,40 +603,56 @@ impl WorkspacePermissionManager {
         }
     }
 
+    async fn check_credential_access(
+        &self,
+        effective_root: &CanonicalWorkspaceRoot,
+        runtime_id: &RuntimeId,
+        path: &str,
+    ) -> Result<(), PolicyDenial> {
+        if self.resolves_to_credentials(effective_root, path).await {
+            return Err(self
+                .block_operation(
+                    effective_root,
+                    runtime_id,
+                    "personal_credential_access",
+                    "the path resolves to a protected credential location",
+                )
+                .await);
+        }
+        Ok(())
+    }
+
     async fn check_write_preconditions(
         &self,
         effective_root: &CanonicalWorkspaceRoot,
         runtime_id: &RuntimeId,
         path: &str,
-    ) -> Result<(), CoreError> {
+    ) -> Result<(), PolicyDenial> {
         if targets_git_metadata(path) {
-            let action = format!("{}:git_metadata_write_blocked", runtime_id.as_str());
-            self.record_denied_audit(effective_root.clone(), action)
-                .await;
-            return Err(CoreError::PermissionDenied(format!(
-                "write denied for protected Git metadata path '{path}'"
-            )));
+            return Err(self
+                .block_operation(
+                    effective_root,
+                    runtime_id,
+                    "git_metadata_write_blocked",
+                    "protected Git metadata cannot be modified",
+                )
+                .await);
         }
         // Reject intra-workspace symlinks before rule evaluation so an alias
         // (`x -> .git/hooks/post-checkout` or `x -> Cargo.lock`) cannot bypass
         // `.git` write protection or declarative `fs_write` deny globs.
         if path_contains_symlink(effective_root, path).await {
-            let action = format!("{}:symlink_write_blocked", runtime_id.as_str());
-            self.record_denied_audit(effective_root.clone(), action)
-                .await;
-            return Err(CoreError::PermissionDenied(format!(
-                "write denied through symlink path '{path}'"
-            )));
+            return Err(self
+                .block_operation(
+                    effective_root,
+                    runtime_id,
+                    "symlink_write_blocked",
+                    "writes through symbolic links or parent directory components are not allowed",
+                )
+                .await);
         }
-        if self.resolves_to_credentials(effective_root, path).await {
-            let action = format!("{}:personal_credential_access", runtime_id.as_str());
-            self.record_denied_audit(effective_root.clone(), action)
-                .await;
-            return Err(CoreError::PermissionDenied(
-                "write denied for protected credential path".to_owned(),
-            ));
-        }
-        Ok(())
+        self.check_credential_access(effective_root, runtime_id, path)
+            .await
     }
 
     async fn try_client_fs_read(

@@ -672,3 +672,186 @@ fn stage1_shell_metachars_explicit_paths_outside_flags_and_allow_never_overrides
     );
     Ok(())
 }
+
+fn evaluate_trusted(
+    config: PermissionsConfig,
+    command: &str,
+    args: &[&str],
+) -> Result<PolicyEvaluation, Box<dyn std::error::Error>> {
+    let root = CanonicalWorkspaceRoot::new("/workspace/kat0-nexus")?;
+    Ok(WorkspacePolicyEvaluator::new(config).evaluate(
+        &root,
+        Some(TrustScope::Persistent),
+        &OperationKind::TerminalCommand {
+            command: command.to_owned(),
+            args: args.iter().map(|&arg| arg.to_owned()).collect(),
+        },
+        PermissionDecision::Allow,
+    ))
+}
+
+#[test]
+fn shell_strings_with_trailing_slash_ask_instead_of_being_denied_as_empty()
+-> Result<(), Box<dyn std::error::Error>> {
+    for command in [
+        r#"rg -n "foo|bar" crates/runtimes/src/"#,
+        "git status && ls crates/acp/",
+        "cargo test > target/",
+        "ls>target/",
+        "CARGO_TARGET_DIR=/tmp/ cargo test 2>&1",
+    ] {
+        let result = evaluate_trusted(PermissionsConfig::default(), command, &[])?;
+        assert_eq!(
+            result.category,
+            OperationCategory::TerminalOther,
+            "{command}"
+        );
+        assert_eq!(result.decision, PermissionDecision::Ask, "{command}");
+    }
+    Ok(())
+}
+
+#[test]
+fn unsplit_command_lines_are_never_auto_allowed() -> Result<(), Box<dyn std::error::Error>> {
+    for command in [
+        "pytest tests",
+        "cmake -P evil.cmake",
+        "eslint --fix",
+        "cargo build",
+        "git status",
+        "cargo build crates/",
+    ] {
+        let result = evaluate_trusted(PermissionsConfig::default(), command, &[])?;
+        assert_eq!(result.decision, PermissionDecision::Ask, "{command}");
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_executables_stay_denied() -> Result<(), Box<dyn std::error::Error>> {
+    for (command, args) in [
+        ("", &[][..]),
+        ("   ", &[]),
+        ("/", &[]),
+        ("/usr/bin/", &[]),
+        ("/usr/bin/", &["status"]),
+    ] {
+        let result = evaluate_trusted(PermissionsConfig::default(), command, args)?;
+        assert_eq!(result.decision, PermissionDecision::Deny, "{command:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn unsplit_command_lines_keep_hard_blocks_and_destructive_category()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (command, category) in [
+        ("sudo ls /tmp/", OperationCategory::TerminalSudo),
+        (
+            "git status && /usr/bin/sudo ls /tmp/",
+            OperationCategory::TerminalSudo,
+        ),
+        (
+            r#"bash -c "sudo ls" | tee target/"#,
+            OperationCategory::TerminalSudo,
+        ),
+        ("cat ~/.ssh/", OperationCategory::PersonalCredentialAccess),
+        (
+            "ls src | cat - ~/.ssh/",
+            OperationCategory::PersonalCredentialAccess,
+        ),
+        (
+            "curl --unix-socket /run/docker.sock http://localhost/ | tee target/",
+            OperationCategory::UnixSocketAccess,
+        ),
+        (
+            "true; nc -U /run/docker.sock > target/",
+            OperationCategory::UnixSocketAccess,
+        ),
+        (
+            "echo x | socat - UNIX-CONNECT:/run/docker.sock",
+            OperationCategory::UnixSocketAccess,
+        ),
+    ] {
+        let result = evaluate_trusted(PermissionsConfig::default(), command, &[])?;
+        assert_eq!(result.category, category, "{command}");
+        assert_eq!(result.decision, PermissionDecision::Deny, "{command}");
+    }
+
+    for command in ["rm -rf target/", "git status && rm -rf target/"] {
+        let asked = evaluate_trusted(PermissionsConfig::default(), command, &[])?;
+        assert_eq!(asked.category, OperationCategory::TerminalDestructive);
+        assert_eq!(asked.decision, PermissionDecision::Ask, "{command}");
+
+        let mut config = PermissionsConfig::default();
+        config.terminal.destructive = PermissionDecision::Deny;
+        let denied = evaluate_trusted(config, command, &[])?;
+        assert_eq!(denied.decision, PermissionDecision::Deny, "{command}");
+    }
+    Ok(())
+}
+
+#[test]
+fn shell_strings_with_trailing_slash_respect_read_only_profile_and_rules()
+-> Result<(), Box<dyn std::error::Error>> {
+    let command = "git status && ls crates/acp/";
+    let rule = |program: &str| crate::rules::PermissionRule::Exec {
+        id: None,
+        program: program.to_owned(),
+        arg_patterns: Vec::new(),
+    };
+
+    let read_only = PermissionsConfig {
+        profile: "read-only".to_owned(),
+        ..PermissionsConfig::default()
+    };
+    assert_eq!(
+        evaluate_trusted(read_only, command, &[])?.decision,
+        PermissionDecision::Deny
+    );
+
+    let mut denied = PermissionsConfig::default();
+    denied.rules.deny.push(rule("git"));
+    assert_eq!(
+        evaluate_trusted(denied, "git", &["add", "crates/acp/"])?.decision,
+        PermissionDecision::Deny
+    );
+
+    let mut allowed = PermissionsConfig::default();
+    allowed.rules.allow.push(rule("git"));
+    assert_eq!(
+        evaluate_trusted(allowed, command, &[])?.decision,
+        PermissionDecision::Ask
+    );
+    Ok(())
+}
+
+#[test]
+fn command_lines_are_tokenized_only_without_shell_metacharacters() {
+    let parse = |line: &str, args: &[&str]| match OperationKind::from_command_line(
+        line,
+        args.iter().map(ToString::to_string).collect(),
+    ) {
+        Some(OperationKind::TerminalCommand { command, args }) => Some((command, args)),
+        _ => None,
+    };
+    for line in ["", "   ", "\n"] {
+        assert_eq!(parse(line, &[]), None, "{line:?}");
+    }
+    for line in [
+        "git status && ls crates/acp/",
+        "cargo test\ncurl x",
+        "a > b",
+    ] {
+        assert_eq!(parse(line, &[]), Some((line.to_owned(), Vec::new())));
+    }
+    assert_eq!(
+        parse("  cargo   test ", &[]),
+        Some(("cargo".to_owned(), vec!["test".to_owned()]))
+    );
+    assert_eq!(
+        parse("my tool", &["a b"]),
+        Some(("my tool".to_owned(), vec!["a b".to_owned()]))
+    );
+    assert_eq!(OperationKind::from_argv(Vec::new()), None);
+}

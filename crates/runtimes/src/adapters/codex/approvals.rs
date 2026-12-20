@@ -5,9 +5,7 @@
 use std::sync::Arc;
 
 use kat0_nexus_core::jsonrpc::{ERR_METHOD_NOT_FOUND, JsonRpcError};
-use kat0_nexus_core::permissions::{
-    CanonicalWorkspaceRoot, OperationKind, PermissionDecision, has_shell_metacharacters,
-};
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, OperationKind, PermissionDecision};
 use kat0_nexus_core::runtime::{BoxFuture, RuntimeHostMediator};
 use kat0_nexus_core::session::{RuntimeId, SessionId};
 use serde_json::{Value, json};
@@ -85,54 +83,28 @@ pub(super) fn handle_codex_server_request(
 }
 
 fn extract_codex_command_operations(params: &Value) -> Vec<OperationKind> {
-    if let Some(arr) = params.get("command").and_then(Value::as_array) {
-        let parts: Vec<String> = arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
-        if let Some((cmd, args)) = parts.split_first() {
-            return vec![OperationKind::TerminalCommand {
-                command: cmd.clone(),
-                args: args.to_vec(),
-            }];
-        }
-    }
-    if let Some(cmd_str) = params.get("command").and_then(Value::as_str) {
-        let explicit_args: Vec<String> = params
+    let command = params.get("command");
+    let operation = if let Some(argv) = command.and_then(Value::as_array) {
+        OperationKind::from_argv(string_items(argv))
+    } else if let Some(line) = command.and_then(Value::as_str) {
+        let args = params
             .get("args")
             .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
+            .map(|args| string_items(args).collect())
             .unwrap_or_default();
-        if !explicit_args.is_empty() {
-            return vec![OperationKind::TerminalCommand {
-                command: cmd_str.to_owned(),
-                args: explicit_args,
-            }];
-        }
-        // Never split raw shell strings containing metacharacters (including `\n`, `&`, `>`, `<`)
-        // into synthetic argv tokens that could masquerade as an auto-allowed build command.
-        if has_shell_metacharacters(cmd_str) {
-            return vec![OperationKind::TerminalCommand {
-                command: cmd_str.to_owned(),
-                args: Vec::new(),
-            }];
-        }
-        let tokens: Vec<String> = cmd_str.split_whitespace().map(str::to_owned).collect();
-        if let Some((cmd, args)) = tokens.split_first() {
-            return vec![OperationKind::TerminalCommand {
-                command: cmd.clone(),
-                args: args.to_vec(),
-            }];
-        }
+        OperationKind::from_command_line(line, args)
+    } else {
+        None
+    };
+    if let Some(operation) = operation {
+        return vec![operation];
     }
     // Check if requestApproval carries file paths instead of a command.
     extract_codex_file_operations(params)
+}
+
+fn string_items(items: &[Value]) -> impl Iterator<Item = String> + '_ {
+    items.iter().filter_map(Value::as_str).map(str::to_owned)
 }
 
 fn extract_codex_file_operations(params: &Value) -> Vec<OperationKind> {
@@ -203,5 +175,28 @@ mod tests {
             OperationKind::TerminalCommand { command, args }
                 if command.contains('\n') && args.is_empty()
         ));
+    }
+
+    #[test]
+    fn command_parsing_matches_the_shared_core_parser() {
+        for line in [
+            r#"rg -n "foo|bar" crates/runtimes/src/"#,
+            "git status && ls crates/acp/",
+            "cargo test -p kat0-nexus-core",
+            "/usr/bin/",
+        ] {
+            let expected: Vec<_> = OperationKind::from_command_line(line, Vec::new())
+                .into_iter()
+                .collect();
+            let parsed = extract_codex_command_operations(&json!({ "command": line }));
+            assert_eq!(parsed, expected, "{line}");
+        }
+        assert_eq!(
+            extract_codex_command_operations(&json!({ "command": ["my tool", "a|b"] })),
+            [OperationKind::TerminalCommand {
+                command: "my tool".to_owned(),
+                args: vec!["a|b".to_owned()],
+            }]
+        );
     }
 }

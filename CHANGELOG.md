@@ -9,9 +9,12 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 - Use Codex-reported token counts and context windows, and preserve the cause of failed or interrupted turns.
 - Allow normal access to project files when the workspace is inside an agent configuration root, such as a worktree under `~/.codex/worktrees`. Known credential files and the rest of the configuration root stay blocked.
 - Allow access to the `.example`, `.sample`, and `.template` variants of credential JSON files.
+- Ask for confirmation instead of denying a command as empty when it contains shell metacharacters and ends in `/`, such as `rg "foo|bar" src/`.
+- Show a redacted notice in the chat when an operation is blocked without a permission dialog, so the turn no longer stops without an explanation.
 
 ### Security
 - Deny `~/` paths that point to relocated runtime configuration roots instead of asking for confirmation.
+- Deny privilege escalation and Unix socket access inside unsplit shell command lines instead of asking for confirmation.
 
 ## [0.1.4] - 2026-12-20
 

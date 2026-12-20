@@ -16,7 +16,7 @@ use agent_client_protocol::v1::schema::{
 };
 use kat0_nexus_core::config::PayloadLimits;
 use kat0_nexus_core::error::CoreError;
-use kat0_nexus_core::jsonrpc::{JsonRpcError, build_request};
+use kat0_nexus_core::jsonrpc::{JsonRpcError, build_notification, build_request};
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, PermissionAuditRecord};
 use kat0_nexus_core::redaction::SharedRedactor;
 use kat0_nexus_core::runtime::BoxFuture;
@@ -103,6 +103,20 @@ impl OutboundClientRpc {
                 timeout.as_secs()
             ))),
         }
+    }
+
+    /// Sends a notification, waiting at most `timeout` for room in the bounded
+    /// outbound queue. Returns `false` when it could not be queued.
+    pub(crate) async fn send_notification(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> bool {
+        self.out_tx
+            .send_timeout(build_notification(method, params), timeout)
+            .await
+            .is_ok()
     }
 
     #[cfg(test)]

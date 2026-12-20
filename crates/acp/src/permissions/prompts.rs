@@ -18,6 +18,7 @@ use kat0_nexus_core::time::now_epoch_ms;
 use kat0_nexus_core::unicode::escape_for_prompt_title;
 use serde_json::Value;
 
+use super::denial::PolicyDenial;
 use super::mediation::requires_permission_audit;
 use super::{PERMISSION_PROMPT_TIMEOUT, WorkspacePermissionManager};
 
@@ -28,10 +29,10 @@ impl WorkspacePermissionManager {
     pub(super) async fn prompt_operation_escalation(
         &self,
         req: OperationEscalation<'_>,
-    ) -> PermissionDecision {
+    ) -> Result<PermissionDecision, PolicyDenial> {
         let seq = self.prompt_seq.fetch_add(1, Ordering::Relaxed);
         let Ok(params) = serde_json::to_value(build_escalation_request(seq, &req)) else {
-            return PermissionDecision::Deny;
+            return Err(PolicyDenial::approval_unavailable());
         };
 
         let raw_resp = match self
@@ -44,10 +45,11 @@ impl WorkspacePermissionManager {
             .await
         {
             Ok(val) => val,
-            Err(_) => return PermissionDecision::Deny,
+            Err(_) => return Err(PolicyDenial::approval_unavailable()),
         };
 
-        let decision = parse_escalation_decision(raw_resp);
+        let decision =
+            parse_escalation_decision(raw_resp).ok_or_else(PolicyDenial::approval_unavailable)?;
         self.record_escalation_audit(&req, decision).await
     }
 
@@ -55,7 +57,7 @@ impl WorkspacePermissionManager {
         &self,
         req: &OperationEscalation<'_>,
         decision: PermissionDecision,
-    ) -> PermissionDecision {
+    ) -> Result<PermissionDecision, PolicyDenial> {
         let audited = self
             .record_audit(PermissionAuditRecord {
                 audit_id: None,
@@ -70,10 +72,13 @@ impl WorkspacePermissionManager {
             })
             .await;
 
-        if !audited && requires_permission_audit(req.operation, req.category) {
-            PermissionDecision::Deny
+        if decision == PermissionDecision::Allow
+            && !audited
+            && requires_permission_audit(req.operation, req.category)
+        {
+            Err(PolicyDenial::audit_unavailable())
         } else {
-            decision
+            Ok(decision)
         }
     }
 }
@@ -114,17 +119,16 @@ fn escalation_options() -> Vec<PermissionOption> {
     ]
 }
 
-fn parse_escalation_decision(raw_resp: Value) -> PermissionDecision {
-    let Ok(parsed) = serde_json::from_value::<RequestPermissionResponse>(raw_resp) else {
-        return PermissionDecision::Deny;
-    };
-    match parsed.outcome {
+/// Returns `None` when the client answer does not follow the protocol.
+fn parse_escalation_decision(raw_resp: Value) -> Option<PermissionDecision> {
+    let parsed = serde_json::from_value::<RequestPermissionResponse>(raw_resp).ok()?;
+    Some(match parsed.outcome {
         RequestPermissionOutcome::Selected(sel) => match sel.option_id.0.as_ref() {
             "allow_once" | "allow_always" => PermissionDecision::Allow,
             _ => PermissionDecision::Deny,
         },
         RequestPermissionOutcome::Cancelled | _ => PermissionDecision::Deny,
-    }
+    })
 }
 
 fn format_prompt_argv(command: &str, args: &[String]) -> String {

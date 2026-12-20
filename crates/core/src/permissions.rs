@@ -19,11 +19,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::PermissionsConfig;
 use crate::error::CoreError;
 
-pub(crate) use classifier::is_shell_program;
-pub use classifier::{
-    filter_allowlisted_env, git_read_subcommand, has_shell_metacharacters,
-    is_allowed_subprocess_env_key,
-};
+pub use classifier::{filter_allowlisted_env, git_read_subcommand, is_allowed_subprocess_env_key};
+pub(crate) use classifier::{has_shell_metacharacters, is_shell_program};
 pub use evaluator::{PolicyEvaluation, WorkspacePolicyEvaluator};
 pub use paths::{
     CanonicalWorkspaceRoot, LinkedGitWorktree, MAX_ADDITIONAL_ROOTS, ProtectedCredentialRoots,
@@ -199,6 +196,40 @@ pub enum OperationKind {
         /// Whether the tool touches external resources.
         external_resource: bool,
     },
+}
+
+impl OperationKind {
+    /// Builds a terminal command from an already tokenized `argv`.
+    ///
+    /// Returns `None` when `argv` is empty.
+    #[must_use]
+    pub fn from_argv(argv: impl IntoIterator<Item = String>) -> Option<Self> {
+        let mut argv = argv.into_iter();
+        argv.next().map(|command| Self::TerminalCommand {
+            command,
+            args: argv.collect(),
+        })
+    }
+
+    /// Builds a terminal command from the command string reported by a runtime.
+    ///
+    /// Non-empty `args` mean that the runtime already separated the arguments,
+    /// so both values are kept as received. Otherwise `line` is split on
+    /// whitespace, except when it contains shell metacharacters: such a line
+    /// stays whole, because synthetic `argv` tokens could pass for an
+    /// auto-allowed command.
+    ///
+    /// Returns `None` when both `line` and `args` are empty or blank.
+    #[must_use]
+    pub fn from_command_line(line: &str, args: Vec<String>) -> Option<Self> {
+        if !args.is_empty() || (has_shell_metacharacters(line) && !line.trim().is_empty()) {
+            return Some(Self::TerminalCommand {
+                command: line.to_owned(),
+                args,
+            });
+        }
+        Self::from_argv(line.split_whitespace().map(str::to_owned))
+    }
 }
 
 /// Deterministic security classification of an [`OperationKind`].

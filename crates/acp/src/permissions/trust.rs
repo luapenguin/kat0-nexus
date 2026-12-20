@@ -17,6 +17,7 @@ use kat0_nexus_core::time::now_epoch_ms;
 use kat0_nexus_core::unicode::audit_text_for_confusables;
 use std::sync::atomic::Ordering;
 
+use super::denial::{AuthorizationHalt, PolicyDenial};
 use super::{PERMISSION_PROMPT_TIMEOUT, WorkspacePermissionManager};
 
 impl WorkspacePermissionManager {
@@ -175,7 +176,7 @@ impl WorkspacePermissionManager {
         session_id: &SessionId,
         root: &CanonicalWorkspaceRoot,
         runtime_id: &RuntimeId,
-    ) -> Result<Option<TrustScope>, CoreError> {
+    ) -> Result<Option<TrustScope>, AuthorizationHalt> {
         if let Some(existing) = self.effective_trust(session_id, root).await? {
             return Ok(Some(existing));
         }
@@ -193,7 +194,11 @@ impl WorkspacePermissionManager {
                 recorded_at_ms: now_epoch_ms(),
             })
             .await;
-            return Ok(Some(TrustScope::Denied));
+            return Err(PolicyDenial::new(
+                "unicode_confusable_denied",
+                "the workspace path contains hidden or bidirectional Unicode characters",
+            )
+            .into());
         }
 
         let seq = self.prompt_seq.fetch_add(1, Ordering::Relaxed);
@@ -219,11 +224,11 @@ impl WorkspacePermissionManager {
             .await
         {
             Ok(val) => val,
-            Err(_) => return Ok(None),
+            Err(_) => return Err(PolicyDenial::approval_unavailable().into()),
         };
 
         let Ok(parsed) = serde_json::from_value::<RequestPermissionResponse>(raw_resp) else {
-            return Ok(None);
+            return Err(PolicyDenial::approval_unavailable().into());
         };
 
         let chosen = parse_trust_outcome(parsed.outcome, self.workspace_cfg.persist_trust);
