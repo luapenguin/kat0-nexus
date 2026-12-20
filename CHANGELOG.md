@@ -4,6 +4,9 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+### Changed
+- Extend `context bench` with fixed large MCP JSON, noisy terminal, and many-reference handoff workloads. Report model payload bytes, estimated tokens, and wall time for each workload, plus thread CPU time and process peak RSS where available.
+
 ## [0.1.6] - 2026-12-20
 
 ### Security

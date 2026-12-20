@@ -445,68 +445,94 @@ mod tests {
         }
     }
 
+    struct AllowAllMediator;
+    impl RuntimeHostMediator for AllowAllMediator {
+        fn authorize_operation(
+            &self,
+            _: SessionId,
+            _: CanonicalWorkspaceRoot,
+            _: RuntimeId,
+            _: OperationKind,
+            _: PermissionDecision,
+        ) -> BoxFuture<'_, Result<PermissionDecision, kat0_nexus_core::error::CoreError>> {
+            Box::pin(async { Ok(PermissionDecision::Allow) })
+        }
+        fn read_file(
+            &self,
+            _: SessionId,
+            _: CanonicalWorkspaceRoot,
+            _: RuntimeId,
+            _: String,
+        ) -> BoxFuture<'_, Result<String, kat0_nexus_core::error::CoreError>> {
+            Box::pin(async { Ok(String::new()) })
+        }
+        fn write_file(
+            &self,
+            _: SessionId,
+            _: CanonicalWorkspaceRoot,
+            _: RuntimeId,
+            _: String,
+            _: String,
+        ) -> BoxFuture<'_, Result<(), kat0_nexus_core::error::CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn run_command(
+            &self,
+            _: SessionId,
+            _: CanonicalWorkspaceRoot,
+            _: RuntimeId,
+            _: String,
+            _: Vec<String>,
+        ) -> BoxFuture<'_, Result<MediatedCommandOutput, kat0_nexus_core::error::CoreError>>
+        {
+            Box::pin(async {
+                Ok(MediatedCommandOutput {
+                    exit_code: Some(0),
+                    output: "terminal fixture".to_owned(),
+                    truncated: false,
+                })
+            })
+        }
+        fn request_elicitation(
+            &self,
+            _: SessionId,
+            _: RuntimeId,
+            _: Value,
+        ) -> BoxFuture<'_, Result<Value, kat0_nexus_core::error::CoreError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+    }
+
+    #[tokio::test]
+    async fn stage_0_h4_terminal_output_limit_is_ignored() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let context = AcpCallbackContext {
+            session_id: SessionId::new("s-1")?,
+            workspace_root: CanonicalWorkspaceRoot::new("/workspace/app")?,
+            runtime_id: RuntimeId::new("antigravity")?,
+            mediator: Some(Arc::new(AllowAllMediator)),
+            terminals: Arc::new(Mutex::new(HashMap::new())),
+            next_term_seq: Arc::new(AtomicU64::new(1)),
+        };
+        let terminal = handle_terminal_create_callback(
+            &context,
+            &AllowAllMediator,
+            &json!({ "command": "echo", "args": ["fixture"], "outputByteLimit": 4 }),
+        )
+        .await
+        .map_err(|error| error.message)?;
+        let output = handle_terminal_output_callback(&context, &terminal)
+            .await
+            .map_err(|error| error.message)?;
+        // Stage 1 changes this baseline to return only the requested suffix.
+        assert_eq!(output["output"], "terminal fixture");
+        assert_eq!(output["truncated"], false);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn stage1_acp_permission_bridge_never_selects_allow_always()
     -> Result<(), Box<dyn std::error::Error>> {
-        struct AllowAllMediator;
-        impl RuntimeHostMediator for AllowAllMediator {
-            fn authorize_operation(
-                &self,
-                _: SessionId,
-                _: CanonicalWorkspaceRoot,
-                _: RuntimeId,
-                _: OperationKind,
-                _: PermissionDecision,
-            ) -> BoxFuture<'_, Result<PermissionDecision, kat0_nexus_core::error::CoreError>>
-            {
-                Box::pin(async { Ok(PermissionDecision::Allow) })
-            }
-            fn read_file(
-                &self,
-                _: SessionId,
-                _: CanonicalWorkspaceRoot,
-                _: RuntimeId,
-                _: String,
-            ) -> BoxFuture<'_, Result<String, kat0_nexus_core::error::CoreError>> {
-                Box::pin(async { Ok(String::new()) })
-            }
-            fn write_file(
-                &self,
-                _: SessionId,
-                _: CanonicalWorkspaceRoot,
-                _: RuntimeId,
-                _: String,
-                _: String,
-            ) -> BoxFuture<'_, Result<(), kat0_nexus_core::error::CoreError>> {
-                Box::pin(async { Ok(()) })
-            }
-            fn run_command(
-                &self,
-                _: SessionId,
-                _: CanonicalWorkspaceRoot,
-                _: RuntimeId,
-                _: String,
-                _: Vec<String>,
-            ) -> BoxFuture<'_, Result<MediatedCommandOutput, kat0_nexus_core::error::CoreError>>
-            {
-                Box::pin(async {
-                    Ok(MediatedCommandOutput {
-                        exit_code: Some(0),
-                        output: String::new(),
-                        truncated: false,
-                    })
-                })
-            }
-            fn request_elicitation(
-                &self,
-                _: SessionId,
-                _: RuntimeId,
-                _: Value,
-            ) -> BoxFuture<'_, Result<Value, kat0_nexus_core::error::CoreError>> {
-                Box::pin(async { Ok(json!({})) })
-            }
-        }
-
         let req_only_always = RequestPermissionRequest::new(
             agent_client_protocol::v1::schema::SessionId::new("s-1"),
             ToolCallUpdate::new(

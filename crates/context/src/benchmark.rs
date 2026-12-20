@@ -13,6 +13,8 @@
 //! compiler errors, and exact CLI commands, and reports net token savings,
 //! disaggregated savings, p95 latency, and process peak RSS.
 
+mod fixtures;
+
 use std::fmt::Write as _;
 use std::time::Instant;
 
@@ -83,6 +85,8 @@ pub struct ContextBenchmarkReport {
     pub(crate) strategies: Vec<StrategyBenchmarkResult>,
     #[serde(default)]
     methodology: BenchmarkMethodology,
+    #[serde(default)]
+    workloads: Vec<fixtures::WorkloadMeasurement>,
 }
 
 impl ContextBenchmarkReport {
@@ -105,7 +109,7 @@ impl ContextBenchmarkReport {
         let schema = &self.methodology.mcp_schema_tokens;
         let _ = writeln!(
             out,
-            "Measured: {}\nSimulated: {}\nMCP schema tokens per scenario: direct={} progressive={} saved={}",
+            "Measured: {}\nSimulated: {}\nEstimated MCP schema tokens per scenario: direct={} progressive={} saved={}",
             self.methodology.measured.join("; "),
             self.methodology.simulated.join("; "),
             schema.direct,
@@ -121,7 +125,7 @@ impl ContextBenchmarkReport {
                 |kb| format!("{:.1} MiB", kb as f64 / 1024.0),
             );
             out.push_str(&format!(
-                "- {}\n  tokens: {} -> {} (net savings: {:.1}%)\n  breakdown (disjoint): checkpoint={}, dedup={}, fts5/ref={}, mcp_prog={}, compression={}\n  latency: avg={:.2}ms, p95={:.2}ms | peak_rss={} | critical_preserved={:.1}% | fallbacks={}\n",
+                "- {}\n  estimated tokens: {} -> {} (net savings: {:.1}%)\n  breakdown (disjoint): checkpoint={}, dedup={}, fts5/ref={}, mcp_prog={}, compression={}\n  latency: avg={:.2}ms, p95={:.2}ms | peak_rss={} | critical_preserved={:.1}% | fallbacks={}\n",
                 s.strategy_name,
                 s.baseline_tokens,
                 s.final_tokens,
@@ -137,6 +141,15 @@ impl ContextBenchmarkReport {
                 s.critical_preservation_pct,
                 s.fallback_count,
             ));
+        }
+        if !self.workloads.is_empty() {
+            out.push_str(
+                "\nPerformance workloads (local inline MCP and terminal simulations, measured handoff)\n",
+            );
+            out.push_str("CPU is benchmark-thread time. Peak RSS is cumulative for the process.\n");
+            for workload in &self.workloads {
+                workload.render_text(&mut out);
+            }
         }
         out
     }
@@ -215,10 +228,12 @@ pub fn run_context_benchmark(iterations: usize) -> Result<ContextBenchmarkReport
         corpus_cases: scenarios.len(),
         iterations: iters,
         strategies: vec![baseline, structural, combined],
+        workloads: fixtures::measure_workloads(iters)?,
         methodology: BenchmarkMethodology {
             measured: [
                 "local BPE token counts for rendered content and serialized MCP descriptors",
                 "local rendering and token-counting latency",
+                "workload wall time and thread CPU time when available",
                 "process-wide peak RSS when available",
                 "verbatim preservation on the fixture",
             ]
@@ -227,6 +242,7 @@ pub fn run_context_benchmark(iterations: usize) -> Result<ContextBenchmarkReport
             simulated: [
                 "checkpoint, retrieved events and spilled build log supplied as fixtures",
                 "direct MCP catalog versus progressive discovery plus one described tool",
+                "local inline MCP and terminal payloads, without transport or process I/O",
             ]
             .map(str::to_owned)
             .into(),
