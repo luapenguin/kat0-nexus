@@ -427,7 +427,7 @@ pub(super) fn targets_agent_control_files(path: &str) -> bool {
 /// (`~/.ssh`, `~/.gnupg`, `~/.codex`, `~/.gemini`, `~/.aws`, `~/.kube`,
 /// `~/.netrc`, `/etc/shadow`, `~/.config/kat0-nexus`, etc.).
 #[must_use]
-pub fn targets_personal_credentials(raw: &str) -> bool {
+pub(super) fn targets_personal_credentials(raw: &str) -> bool {
     let normalized = raw.to_ascii_lowercase();
     credential_path_components(&normalized)
         || normalized
@@ -511,4 +511,42 @@ fn path_token_is_outside(workspace_root: &CanonicalWorkspaceRoot, token: &str) -
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod generated_tests {
+    use super::*;
+
+    #[test]
+    fn relocated_credentials_stay_protected_under_generated_path_variants() -> Result<(), CoreError>
+    {
+        const SEED: u32 = 0x52a7_3401;
+        let workspace = CanonicalWorkspaceRoot::new("/home/example/workspace")?;
+        let roots = ProtectedCredentialRoots::new(
+            Some("/home/example".into()),
+            vec!["/home/example/runtime-data".into()],
+        );
+        let mut sample = SEED;
+        for case in 0..32 {
+            sample = sample.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let leaf = format!("group-{sample:08x}/fixture.json");
+            for path in [
+                format!("/home/example/runtime-data/{leaf}"),
+                format!("~/runtime-data/{leaf}"),
+                format!("../runtime-data/sibling-{sample}/../{leaf}"),
+                format!(".././runtime-data/{leaf}"),
+            ] {
+                assert!(
+                    roots.protects_path(&workspace, &path),
+                    "seed={SEED:#x} case={case} path={path}"
+                );
+            }
+            let adjacent = format!("../runtime-data-{sample}/{leaf}");
+            assert!(
+                !roots.protects_path(&workspace, &adjacent),
+                "seed={SEED:#x} case={case} path={adjacent}"
+            );
+        }
+        Ok(())
+    }
 }
