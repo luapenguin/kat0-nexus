@@ -367,7 +367,7 @@ fn path_starts_with(path: &Path, root: &Path) -> bool {
     })
 }
 
-fn path_token_separator(c: char) -> bool {
+pub(super) fn path_token_separator(c: char) -> bool {
     c.is_whitespace()
         || matches!(
             c,

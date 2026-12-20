@@ -2,7 +2,7 @@
 
 //! Deterministic classification of filesystem and terminal operations.
 
-use super::paths::{looks_like_outside_path, targets_agent_control_files};
+use super::paths::{looks_like_outside_path, path_token_separator, targets_agent_control_files};
 use super::{
     CanonicalWorkspaceRoot, OperationCategory, PermissionDecision, WorkspacePolicyEvaluator,
     targets_git_metadata,
@@ -119,38 +119,49 @@ fn any_arg_matches_prefix(args: &[String], prefixes: &[&str]) -> bool {
         .any(|arg| prefixes.iter().any(|prefix| arg.starts_with(prefix)))
 }
 
-fn targets_curl_unix_socket(args: &[String]) -> bool {
-    args.iter().any(|arg| {
-        let lower = arg.to_ascii_lowercase();
-        CURL_UNIX_SOCKET_FLAGS.contains(&lower.as_str())
-            || CURL_UNIX_SOCKET_PREFIXES
-                .iter()
-                .any(|prefix| lower.starts_with(prefix))
-    })
+fn is_curl_unix_socket_option(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    CURL_UNIX_SOCKET_FLAGS.contains(&lower.as_str())
+        || CURL_UNIX_SOCKET_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
 }
 
-fn targets_socat_unix_socket(args: &[String]) -> bool {
-    args.iter().any(|arg| {
-        let upper = arg.to_ascii_uppercase();
-        SOCAT_UNIX_PATTERNS
-            .iter()
-            .any(|pattern| upper.contains(pattern))
-    })
+fn is_socat_unix_address(token: &str) -> bool {
+    let upper = token.to_ascii_uppercase();
+    SOCAT_UNIX_PATTERNS
+        .iter()
+        .any(|pattern| upper.contains(pattern))
 }
 
 /// Returns `true` when `command` and `args` attempt to open, bind, or connect
 /// to an arbitrary Unix domain socket (`AF_UNIX`), such as `curl --unix-socket`,
 /// `nc -U`, or `socat UNIX-CONNECT:...`.
+///
+/// `command` may be an unsplit shell string, so each of its tokens is considered
+/// both as a program and as an option.
 #[must_use]
-fn targets_arbitrary_unix_socket(base_cmd: &str, args: &[String]) -> bool {
-    let cmd = base_cmd.to_ascii_lowercase();
-    if cmd == "curl" {
-        return targets_curl_unix_socket(args);
+fn targets_arbitrary_unix_socket(command: &str, args: &[String]) -> bool {
+    let (mut curl, mut netcat, mut socat) = (false, false, false);
+    for token in command.split(path_token_separator) {
+        let program = token
+            .rsplit('/')
+            .next()
+            .unwrap_or(token)
+            .to_ascii_lowercase();
+        curl |= program == "curl";
+        netcat |= NETCAT_BINARIES.contains(&program.as_str());
+        socat |= program == "socat";
     }
-    if NETCAT_BINARIES.contains(&cmd.as_str()) {
-        return args.iter().any(|arg| arg == "-U" || arg == "--unixsock");
-    }
-    cmd == "socat" && targets_socat_unix_socket(args)
+    (curl || netcat || socat)
+        && command
+            .split(path_token_separator)
+            .chain(args.iter().map(String::as_str))
+            .any(|token| {
+                (curl && is_curl_unix_socket_option(token))
+                    || (netcat && matches!(token, "-U" | "--unixsock"))
+                    || (socat && is_socat_unix_address(token))
+            })
 }
 
 fn is_path_inside_workspace(workspace_root: &CanonicalWorkspaceRoot, raw_path: &str) -> bool {
@@ -256,14 +267,13 @@ impl WorkspacePolicyEvaluator {
         command: &str,
         args: &[String],
     ) -> Classification {
-        let base_cmd = command.rsplit('/').next().unwrap_or(command).trim();
-        if base_cmd.is_empty() {
+        let Some(base_cmd) = executable_base_name(command, args) else {
             return (
                 OperationCategory::TerminalOther,
                 PermissionDecision::Deny,
                 "empty command".to_owned(),
             );
-        }
+        };
         if let Some(blocked) =
             self.classify_command_hard_blocks(workspace_root, base_cmd, command, args)
         {
@@ -294,8 +304,10 @@ impl WorkspacePolicyEvaluator {
         command: &str,
         args: &[String],
     ) -> Option<Classification> {
-        // 1. Privilege escalation is denied unconditionally (even inside shell args).
-        if is_privilege_escalation(base_cmd)
+        // 1. Privilege escalation is denied unconditionally (even inside shell strings or args).
+        if command
+            .split(path_token_separator)
+            .any(contains_privilege_escalation_token)
             || args
                 .iter()
                 .any(|arg| contains_privilege_escalation_token(arg))
@@ -324,7 +336,7 @@ impl WorkspacePolicyEvaluator {
             ));
         }
         // 2b. Arbitrary Unix domain socket (`AF_UNIX`) tools/flags are denied by default.
-        if targets_arbitrary_unix_socket(base_cmd, args) {
+        if targets_arbitrary_unix_socket(command, args) {
             return Some((
                 OperationCategory::UnixSocketAccess,
                 PermissionDecision::Deny,
@@ -376,6 +388,15 @@ impl WorkspacePolicyEvaluator {
                 OperationCategory::TerminalOther,
                 PermissionDecision::Ask,
                 format!("command with explicit path '{command}' requires explicit approval"),
+            ));
+        }
+        // 5c. An unsplit command line has no argv to inspect, so its program name alone
+        //     never qualifies for auto-approval.
+        if command.split_whitespace().nth(1).is_some() {
+            return Some((
+                OperationCategory::TerminalOther,
+                PermissionDecision::Ask,
+                format!("unsplit command line '{command}' requires explicit approval"),
             ));
         }
         None
@@ -598,6 +619,28 @@ impl WorkspacePolicyEvaluator {
     }
 }
 
+/// Returns the program name that `command` runs, or `None` when there is no valid one.
+///
+/// Runtimes send command lines with shell metacharacters unsplit. Only their first token
+/// names the program: a `/` in a later argument must not be read as part of its path.
+fn executable_base_name<'a>(command: &'a str, args: &[String]) -> Option<&'a str> {
+    let command = command.trim();
+    let program = if args.is_empty() || has_shell_metacharacters(command) {
+        command
+            .split(|c: char| c.is_whitespace() || is_shell_metacharacter(c))
+            .find(|token| !token.is_empty())
+            .unwrap_or(command)
+    } else {
+        command
+    };
+    match program.rsplit('/').next() {
+        Some(name) if !name.is_empty() => Some(name),
+        // A directory such as `/usr/bin/` is not a program, but a longer command line
+        // starting with one still goes through the remaining checks.
+        _ => (program != command).then_some(program),
+    }
+}
+
 fn is_shell_invocation(base_cmd: &str, command: &str, args: &[String]) -> bool {
     is_shell_program(base_cmd)
         || has_shell_metacharacters(command)
@@ -708,16 +751,18 @@ pub(crate) fn is_shell_program(program: &str) -> bool {
 /// or line-breaking metacharacters (`\n`, `\r`, `;`, `|`, `&`, `` ` ``, `$`, `>`,
 /// `<`, `(`, `)`).
 ///
-/// Shared across command classification, declarative rules, and runtime approval
-/// extractors so raw shell strings cannot bypass classification via `split_whitespace`.
+/// Shared across command classification, declarative rules, and
+/// [`OperationKind::from_command_line`] so raw shell strings cannot bypass classification via `split_whitespace`.
 #[must_use]
-pub fn has_shell_metacharacters(token: &str) -> bool {
-    token.chars().any(|c| {
-        matches!(
-            c,
-            '\n' | '\r' | ';' | '|' | '&' | '`' | '$' | '>' | '<' | '(' | ')'
-        )
-    })
+pub(crate) fn has_shell_metacharacters(token: &str) -> bool {
+    token.chars().any(is_shell_metacharacter)
+}
+
+const fn is_shell_metacharacter(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | ';' | '|' | '&' | '`' | '$' | '>' | '<' | '(' | ')'
+    )
 }
 
 /// Returns `true` when environment variable `key` belongs to the minimal safe

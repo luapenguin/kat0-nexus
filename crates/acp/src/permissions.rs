@@ -8,6 +8,7 @@
 //! revocation, and isolated `permission_audit` logging that can never be
 //! mutated by agent responses, MCP tool outputs, or compressed prompt text.
 
+mod denial;
 mod mediation;
 mod prompts;
 #[cfg(test)]

@@ -14,9 +14,7 @@ use agent_client_protocol::v1::schema::{
 use kat0_nexus_core::jsonrpc::{
     ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, JsonRpcError,
 };
-use kat0_nexus_core::permissions::{
-    CanonicalWorkspaceRoot, OperationKind, PermissionDecision, has_shell_metacharacters,
-};
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, OperationKind, PermissionDecision};
 use kat0_nexus_core::runtime::{BoxFuture, MediatedCommandOutput, RuntimeHostMediator};
 use kat0_nexus_core::session::{RuntimeId, SessionId};
 use serde_json::{Value, json};
@@ -300,22 +298,6 @@ async fn handle_terminal_wait_callback(
     Ok(json!({ "exitCode": entry.exit_code }))
 }
 
-fn parse_command_string_to_operation(raw_cmd: &str) -> Option<OperationKind> {
-    if has_shell_metacharacters(raw_cmd) {
-        return Some(OperationKind::TerminalCommand {
-            command: raw_cmd.to_owned(),
-            args: Vec::new(),
-        });
-    }
-    let parts: Vec<String> = raw_cmd.split_whitespace().map(str::to_owned).collect();
-    parts
-        .split_first()
-        .map(|(head, tail)| OperationKind::TerminalCommand {
-            command: head.clone(),
-            args: tail.to_vec(),
-        })
-}
-
 fn classify_acp_permission_request(req: &RequestPermissionRequest) -> Vec<OperationKind> {
     let fields = &req.tool_call.fields;
     let raw_input = fields.raw_input.as_ref();
@@ -338,18 +320,18 @@ fn classify_acp_permission_request(req: &RequestPermissionRequest) -> Vec<Operat
                         .collect()
                 })
                 .unwrap_or_default();
-            if args.is_empty()
-                && let Some(parsed) = parse_command_string_to_operation(cmd)
-            {
-                return vec![parsed];
-            }
-            return vec![OperationKind::TerminalCommand {
-                command: cmd.to_owned(),
-                args,
-            }];
+            // A blank command stays a command, so the mediator denies it explicitly.
+            return vec![
+                OperationKind::from_command_line(cmd, args).unwrap_or_else(|| {
+                    OperationKind::TerminalCommand {
+                        command: cmd.to_owned(),
+                        args: Vec::new(),
+                    }
+                }),
+            ];
         }
         if let Some(title) = fields.title.as_deref()
-            && let Some(parsed) = parse_command_string_to_operation(title)
+            && let Some(parsed) = OperationKind::from_command_line(title, Vec::new())
         {
             return vec![parsed];
         }
@@ -600,5 +582,31 @@ mod tests {
             RequestPermissionOutcome::Selected(sel) if sel.option_id.0.as_ref() == "once"
         ));
         Ok(())
+    }
+
+    #[test]
+    fn command_parsing_matches_the_shared_core_parser() {
+        for line in [
+            r#"rg -n "foo|bar" crates/runtimes/src/"#,
+            "git status && ls crates/acp/",
+            "cargo test -p kat0-nexus-core",
+            "/usr/bin/",
+        ] {
+            let expected: Vec<_> = OperationKind::from_command_line(line, Vec::new())
+                .into_iter()
+                .collect();
+            let raw_input = ToolCallUpdateFields::new().raw_input(json!({ "command": line }));
+            let title = ToolCallUpdateFields::new()
+                .kind(ToolKind::Execute)
+                .title(line);
+            for fields in [raw_input, title] {
+                let req = RequestPermissionRequest::new(
+                    agent_client_protocol::v1::schema::SessionId::new("s-1"),
+                    ToolCallUpdate::new(ToolCallId::new("c-1"), fields),
+                    vec![],
+                );
+                assert_eq!(classify_acp_permission_request(&req), expected, "{line}");
+            }
+        }
     }
 }
