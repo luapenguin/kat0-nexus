@@ -4,6 +4,8 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-20
+
 ### Security
 - Require the release checksum manifest to list each expected archive exactly once, using plain filenames.
 
