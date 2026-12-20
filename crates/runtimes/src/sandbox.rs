@@ -395,6 +395,35 @@ impl WorkspaceSandbox {
         max_output_bytes: usize,
         chunk_tx: Option<mpsc::Sender<String>>,
     ) -> Result<MediatedCommandOutput, CoreError> {
+        Self::run_command_until(
+            root,
+            command,
+            args,
+            timeout,
+            max_output_bytes,
+            chunk_tx,
+            std::future::pending(),
+        )
+        .await
+    }
+
+    /// Executes a sandboxed command, terminating its process group and reaping
+    /// the child before returning when `cancelled` resolves or a timeout expires.
+    pub async fn run_command_until(
+        root: &CanonicalWorkspaceRoot,
+        command: &str,
+        args: &[String],
+        timeout: Duration,
+        max_output_bytes: usize,
+        chunk_tx: Option<mpsc::Sender<String>>,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<MediatedCommandOutput, CoreError> {
+        tokio::pin!(cancelled);
+        tokio::select! {
+            biased;
+            () = &mut cancelled => return Err(CoreError::Runtime("mediated command cancelled".to_owned())),
+            () = std::future::ready(()) => {}
+        }
         let mut hardened_args;
         let args = if command
             .rsplit('/')
@@ -435,6 +464,7 @@ impl WorkspaceSandbox {
                 DEFAULT_SHUTDOWN_GRACE,
                 max_output_bytes,
                 chunk_tx,
+                cancelled,
             )
             .await
         {
@@ -465,6 +495,9 @@ impl WorkspaceSandbox {
                 "command '{command}' timed out after {}s and was terminated",
                 timeout.as_secs()
             ))),
+            Err(ProcessRunError::Cancelled) => {
+                Err(CoreError::Runtime("mediated command cancelled".to_owned()))
+            }
             Err(ProcessRunError::Io(err)) => Err(CoreError::Runtime(format!(
                 "I/O error while executing '{command}': {err}"
             ))),

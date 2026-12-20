@@ -427,10 +427,11 @@ pub(crate) async fn handle_session_close(
     for (sid, mut closed) in removed_sessions {
         closed.lifecycle.mark_cancelling();
         closed.queued_prompts.clear();
-        if let Some(active) = closed.active_turn
-            && let Some(adapter) = state.registry.adapter(&active.runtime_id)
-        {
-            let _ = adapter.cancel_turn(sid, &active.native_session).await;
+        if let Some(active) = closed.active_turn {
+            active.cancelled.send_replace(true);
+            if let Some(adapter) = state.registry.adapter(&active.runtime_id) {
+                let _ = adapter.cancel_turn(sid, &active.native_session).await;
+            }
         }
     }
 

@@ -273,8 +273,6 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
 
             let mut out = run_sandbox_command_with_live_terminal(LiveTerminalRunParams {
                 caps,
-                out_tx: &self.out_tx,
-                session_id: &session_id,
                 workspace_root: &workspace_root,
                 call_id: &call_id,
                 terminal_id: &terminal_id,
@@ -282,8 +280,6 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                 args: &args,
                 timeout: DEFAULT_COMMAND_TIMEOUT,
                 max_output_bytes: self.limits.max_tool_output_bytes,
-                max_stream_bytes: self.limits.max_terminal_stream_bytes,
-                redactor: &redactor,
             })
             .await?;
             out.output = redactor.redact(&out.output);

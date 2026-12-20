@@ -45,6 +45,7 @@ pub(crate) struct ActiveTurn {
     pub(crate) model_id: String,
     pub(crate) runtime_id: RuntimeId,
     pub(crate) native_session: NativeSessionHandle,
+    pub(crate) cancelled: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

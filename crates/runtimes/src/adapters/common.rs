@@ -73,6 +73,32 @@ pub(crate) fn classify_session_error(
     err
 }
 
+/// Returns whether `err` is a structured JSON-RPC error response to `method`
+/// on `channel` (meaning the runtime rejected the request cleanly rather than
+/// failing mid-flight after potential side effects).
+pub(crate) fn is_clean_rpc_rejection(err: &CoreError, channel: &str, method: &str) -> bool {
+    let CoreError::Runtime(message) = err else {
+        return false;
+    };
+    let Some(rest) = message
+        .strip_prefix(channel)
+        .and_then(|rest| rest.strip_prefix(" RPC error "))
+    else {
+        return false;
+    };
+    let suffix = format!(" on '{method}': ");
+    rest.split_once(&suffix)
+        .is_some_and(|(code, _)| code.parse::<i64>().is_ok())
+}
+
+/// Prevents automatic replay when a prompt could have performed external work.
+pub(crate) fn restrict_session_retry(error: CoreError, may_retry: bool) -> CoreError {
+    match error {
+        CoreError::NativeSessionLost(reason) if !may_retry => CoreError::Runtime(reason),
+        error => error,
+    }
+}
+
 /// Extracts the first non-null string field matching any candidate key.
 pub(crate) fn extract_string_field(value: &Value, keys: &[&str]) -> Option<String> {
     keys.iter()
@@ -96,4 +122,86 @@ pub(crate) fn extract_context_window(item: &Value) -> Option<u64> {
     item.get("_meta")
         .and_then(Value::as_object)
         .and_then(extract_context_window_from_map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_rpc_rejection_matches_structured_errors_only() {
+        let clean_codex = CoreError::Runtime(
+            "codex RPC error -32001 on 'turn/start': thread not found".to_owned(),
+        );
+        assert!(is_clean_rpc_rejection(&clean_codex, "codex", "turn/start"));
+        assert!(!is_clean_rpc_rejection(
+            &clean_codex,
+            "acp-child",
+            "turn/start"
+        ));
+        assert!(!is_clean_rpc_rejection(
+            &clean_codex,
+            "codex",
+            "session/prompt"
+        ));
+
+        let clean_acp = CoreError::Runtime(
+            "acp-child RPC error -32602 on 'session/prompt': unknown session".to_owned(),
+        );
+        assert!(is_clean_rpc_rejection(
+            &clean_acp,
+            "acp-child",
+            "session/prompt"
+        ));
+
+        let non_numeric_code =
+            CoreError::Runtime("codex RPC error abc on 'turn/start': thread not found".to_owned());
+        assert!(!is_clean_rpc_rejection(
+            &non_numeric_code,
+            "codex",
+            "turn/start"
+        ));
+
+        let crash = CoreError::Runtime(
+            "codex runtime closed stdout before responding to 'turn/start'".to_owned(),
+        );
+        assert!(!is_clean_rpc_rejection(&crash, "codex", "turn/start"));
+
+        let timeout = CoreError::Runtime(
+            "acp-child idle timeout after 120000ms without activity waiting for 'session/prompt'"
+                .to_owned(),
+        );
+        assert!(!is_clean_rpc_rejection(
+            &timeout,
+            "acp-child",
+            "session/prompt"
+        ));
+    }
+
+    #[test]
+    fn restrict_session_retry_downgrades_only_native_session_lost() {
+        assert!(matches!(
+            restrict_session_retry(
+                CoreError::NativeSessionLost("thread not found".to_owned()),
+                true,
+            ),
+            CoreError::NativeSessionLost(ref msg) if msg == "thread not found"
+        ));
+        assert!(matches!(
+            restrict_session_retry(
+                CoreError::NativeSessionLost("thread not found".to_owned()),
+                false,
+            ),
+            CoreError::Runtime(ref msg) if msg == "thread not found"
+        ));
+
+        let auth = CoreError::RuntimeAuthRequired {
+            runtime: "codex".to_owned(),
+            detail: "login required".to_owned(),
+        };
+        assert!(matches!(
+            restrict_session_retry(auth, false),
+            CoreError::RuntimeAuthRequired { .. }
+        ));
+    }
 }

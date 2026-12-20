@@ -41,6 +41,8 @@ pub(super) enum DeliveryFailure {
     ChannelClosed,
     /// The client fell behind by more than [`MAX_PENDING_BYTES`].
     PendingLimitExceeded,
+    /// The runtime exceeded the per-attempt activity tracking limits.
+    ActivityLimitExceeded,
 }
 
 impl From<DeliveryFailure> for JsonRpcError {
@@ -49,6 +51,9 @@ impl From<DeliveryFailure> for JsonRpcError {
             DeliveryFailure::ChannelClosed => {
                 "turn output is incomplete: the client connection closed before delivery finished"
                     .to_owned()
+            }
+            DeliveryFailure::ActivityLimitExceeded => {
+                "turn output was truncated: runtime activity tracking limit exceeded".to_owned()
             }
             DeliveryFailure::PendingLimitExceeded => format!(
                 "turn output was truncated: the client fell more than {MAX_PENDING_BYTES} bytes behind"
@@ -79,6 +84,7 @@ struct OutboxState {
     pending_bytes: usize,
     failure: Option<DeliveryFailure>,
     finished: bool,
+    rejected_activity: bool,
 }
 
 impl OutboxState {
@@ -116,6 +122,14 @@ pub(super) struct Outbox {
 }
 
 impl Outbox {
+    pub(super) fn reject_activity(&self) {
+        self.lock().rejected_activity = true;
+    }
+
+    pub(super) fn accepts_input(&self) -> bool {
+        self.lock().accepts_input()
+    }
+
     /// Redacts and enqueues a streamed text delta.
     pub(super) fn push_text(&self, stream: TextStream, delta: &str) {
         let mut state = self.lock();
@@ -130,25 +144,82 @@ impl Outbox {
     }
 
     /// Enqueues an already redacted `session/update` notification.
-    pub(super) fn push_frame(&self, frame: Value) {
+    ///
+    /// Returns `true` when the frame was sent or queued, or `false` when the
+    /// outbox is finished, closed, or exceeded [`MAX_PENDING_BYTES`].
+    pub(super) fn push_frame(&self, frame: Value) -> bool {
         let mut state = self.lock();
         if !state.accepts_input() {
+            return false;
+        }
+        let Some(frame) = self.send_if_idle(&mut state, frame) else {
+            return state.failure.is_none();
+        };
+        let bytes = frame.to_string().len();
+        if state.reserve_pending(bytes) {
+            state.pending.push_back(PendingFrame::Raw { frame, bytes });
+            self.wakeup.notify_one();
+            return true;
+        }
+        false
+    }
+
+    /// Preserves a bounded activity closure even after normal output overflows.
+    ///
+    /// Only admitted activities can enqueue these frames, once each. Their
+    /// compact payloads and total count are bounded by the activity trackers.
+    fn push_closure(&self, frame: Value, compact: impl FnOnce(Value) -> Option<Value>) {
+        let mut state = self.lock();
+        if state.finished || state.failure == Some(DeliveryFailure::ChannelClosed) {
             return;
         }
-        if let Some(frame) = self.send_if_idle(&mut state, frame) {
+        let frame = if state.failure.is_none() {
+            let Some(frame) = self.send_if_idle(&mut state, frame) else {
+                return;
+            };
             let bytes = frame.to_string().len();
             if state.reserve_pending(bytes) {
                 state.pending.push_back(PendingFrame::Raw { frame, bytes });
                 self.wakeup.notify_one();
+                return;
             }
+            frame
+        } else {
+            frame
+        };
+        if let Some(frame) = compact(frame) {
+            // This frame does not count against the normal output budget.
+            state
+                .pending
+                .push_back(PendingFrame::Raw { frame, bytes: 0 });
+            self.wakeup.notify_one();
+        }
+    }
+
+    /// Enqueues the terminal exit independently of its optional output tail.
+    pub(super) fn push_terminal_frame(&self, frame: Value) -> bool {
+        if frame["params"]["update"]["_meta"]
+            .get("terminal_exit")
+            .is_some()
+        {
+            self.push_closure(frame, Some);
+            true
+        } else {
+            self.push_frame(frame)
+        }
+    }
+
+    /// Keeps the final status if accompanying output or diffs exceed the queue budget.
+    pub(super) fn push_tool_closure(&self, update: SessionUpdate, compact: SessionUpdate) {
+        if let Some(frame) = self.render_update(update, false) {
+            self.push_closure(frame, |_| self.render_update(compact, false));
         }
     }
 
     /// Enqueues a typed session update.
-    pub(super) fn push_update(&self, update: SessionUpdate) {
-        if let Some(frame) = self.render_update(update, false) {
-            self.push_frame(frame);
-        }
+    pub(super) fn push_update(&self, update: SessionUpdate) -> bool {
+        self.render_update(update, false)
+            .is_some_and(|frame| self.push_frame(frame))
     }
 
     fn enqueue_text(&self, state: &mut OutboxState, stream: TextStream, mut text: &str) {
@@ -307,6 +378,7 @@ impl TurnDelivery {
                     pending_bytes: 0,
                     failure: None,
                     finished: false,
+                    rejected_activity: false,
                 }),
                 wakeup: Notify::new(),
             }),
@@ -350,7 +422,15 @@ impl TurnDelivery {
             state.finished = true;
         }
         while self.outbox.deliver_next().await {}
-        self.outbox.lock().failure.map_or(Ok(()), Err)
+        let state = self.outbox.lock();
+        state
+            .failure
+            .or_else(|| {
+                state
+                    .rejected_activity
+                    .then_some(DeliveryFailure::ActivityLimitExceeded)
+            })
+            .map_or(Ok(()), Err)
     }
 }
 
@@ -504,11 +584,18 @@ mod tests {
         }
         assert!(outbox.lock().pending_bytes <= MAX_PENDING_BYTES);
         outbox.push_text(TextStream::Message, "after the gap");
+        outbox.push_closure(json!({"raw": "large final"}), |_| {
+            Some(json!({"raw": "compact final"}))
+        });
         drop(outbox);
         let (finished, frames) = tokio::join!(delivery.finish(), received(out_rx));
         assert_eq!(finished, Err(DeliveryFailure::PendingLimitExceeded));
         assert!(!frames.is_empty());
         assert!(!frames.iter().any(|frame| frame.contains("after the gap")));
+        assert_eq!(
+            frames.last().map(String::as_str),
+            Some(r#"R:"compact final""#)
+        );
         Ok(())
     }
 

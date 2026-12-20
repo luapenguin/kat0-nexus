@@ -29,8 +29,7 @@ use kat0_nexus_core::redaction::SharedRedactor;
 use kat0_nexus_core::session::SessionId;
 use kat0_nexus_core::traits::ClientFsDelegate;
 use kat0_nexus_store::AsyncSqliteStore;
-use serde_json::Value;
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::RwLock;
 
 use crate::elicitation::ElicitationBroker;
 use crate::mcp_bridge::OutboundClientRpc;
@@ -46,7 +45,6 @@ pub(crate) struct PermissionManagerInit {
     pub(crate) store: AsyncSqliteStore,
     pub(crate) redactor: SharedRedactor,
     pub(crate) rpc: Arc<OutboundClientRpc>,
-    pub(crate) out_tx: mpsc::Sender<Value>,
     pub(crate) client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
     pub(crate) client_fs: Option<Arc<dyn ClientFsDelegate>>,
     pub(crate) elicitation_broker: Arc<ElicitationBroker>,
@@ -63,7 +61,6 @@ pub(crate) struct WorkspacePermissionManager {
     store: AsyncSqliteStore,
     redactor: SharedRedactor,
     rpc: Arc<OutboundClientRpc>,
-    out_tx: mpsc::Sender<Value>,
     client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
     client_fs: Option<Arc<dyn ClientFsDelegate>>,
     elicitation_broker: Arc<ElicitationBroker>,
@@ -105,7 +102,6 @@ impl WorkspacePermissionManager {
             store,
             redactor,
             rpc,
-            out_tx,
             client_capabilities,
             client_fs,
             elicitation_broker,
@@ -120,7 +116,6 @@ impl WorkspacePermissionManager {
             store,
             redactor,
             rpc,
-            out_tx,
             client_capabilities,
             client_fs,
             elicitation_broker,

@@ -765,3 +765,217 @@ async fn stage4_linked_git_worktree_snapshot_and_git_metadata_write_protection()
     client.close_and_join().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn failed_attempt_closes_activity_without_replaying_the_prompt() -> TestResult<()> {
+    let (codex, _) = build_multi_runtime_adapters()?;
+    let workspace = TempDir::new()?;
+    let server = build_test_server(
+        NexusConfig::default(),
+        AsyncSqliteStore::open_in_memory().await?,
+        vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+        SecretRedactor::new(),
+        false,
+    )
+    .await?;
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    client.initialize().await?;
+    let new = client.session_new(workspace.path(), json!([])).await?;
+    let session_id = new["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?;
+
+    codex.set_extra_turn_events(vec![
+        TurnEvent::ToolCallStarted {
+            call_id: "interrupted-command".to_owned(),
+            title: "Execute command".to_owned(),
+            kind: ToolCallEventKind::Execute,
+            status: ToolCallEventStatus::InProgress,
+            locations: vec![],
+            diff: None,
+        },
+        TurnEvent::TerminalOutputDelta {
+            call_id: "interrupted-command".to_owned(),
+            terminal_id: "interrupted-terminal".to_owned(),
+            chunk: "running".to_owned(),
+        },
+    ]);
+    codex.set_forced_error(Some(CoreError::NativeSessionLost(
+        "session lost".to_owned(),
+    )));
+    let prompt = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "Run once"}],
+            }),
+        )
+        .await?;
+    let (response, updates) = client
+        .read_until_response(prompt, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert!(response.get("error").is_some());
+    assert_eq!(codex.recorded_prompts().len(), 1);
+    let finals: Vec<_> = updates
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .filter(|update| {
+            update["toolCallId"] == "interrupted-command"
+                && (update["_meta"].get("terminal_exit").is_some() || update["status"] == "failed")
+        })
+        .collect();
+    assert_eq!(finals.len(), 2);
+    assert_eq!(
+        finals[0]["_meta"]["terminal_exit"]["terminal_id"],
+        "interrupted-terminal"
+    );
+    assert_eq!(finals[1]["status"], "failed");
+    client.close_and_join().await
+}
+
+#[tokio::test]
+async fn cancelled_turn_closes_open_tool_and_terminal_before_response() -> TestResult<()> {
+    let (codex, _) = build_multi_runtime_adapters()?;
+    let workspace = TempDir::new()?;
+    let server = build_test_server(
+        NexusConfig::default(),
+        AsyncSqliteStore::open_in_memory().await?,
+        vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+        SecretRedactor::new(),
+        false,
+    )
+    .await?;
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    client.initialize().await?;
+    let new = client.session_new(workspace.path(), json!([])).await?;
+    let session_id = new["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?;
+
+    codex.set_extra_turn_events(vec![
+        TurnEvent::ToolCallStarted {
+            call_id: "cancel-cmd".to_owned(),
+            title: "Long running command".to_owned(),
+            kind: ToolCallEventKind::Execute,
+            status: ToolCallEventStatus::InProgress,
+            locations: vec![],
+            diff: None,
+        },
+        TurnEvent::TerminalOutputDelta {
+            call_id: "cancel-cmd".to_owned(),
+            terminal_id: "cancel-term".to_owned(),
+            chunk: "still running".to_owned(),
+        },
+    ]);
+    codex.set_block_until_released(true);
+    let turn_started = codex.turn_started_notify();
+
+    let prompt = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "Run until cancelled"}],
+            }),
+        )
+        .await?;
+    tokio::time::timeout(DEFAULT_IO_TIMEOUT, turn_started.notified()).await?;
+
+    client
+        .send_notification("session/cancel", json!({ "sessionId": session_id }))
+        .await?;
+    codex.release_cancelled_turn();
+
+    let (response, updates) = client
+        .read_until_response(prompt, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert_eq!(response["result"]["stopReason"], "cancelled");
+
+    let finals: Vec<_> = updates
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .filter(|update| {
+            update["toolCallId"] == "cancel-cmd"
+                && (update["_meta"].get("terminal_exit").is_some() || update["status"] == "failed")
+        })
+        .collect();
+    assert_eq!(finals.len(), 2);
+    assert_eq!(
+        finals[0]["_meta"]["terminal_exit"]["terminal_id"],
+        "cancel-term"
+    );
+    assert_eq!(finals[0]["_meta"]["terminal_exit"]["truncated"], true);
+    assert!(finals[0]["_meta"]["terminal_exit"]["exit_code"].is_null());
+    assert_eq!(finals[1]["status"], "failed");
+    client.close_and_join().await
+}
+
+#[tokio::test]
+async fn runtime_crash_closes_open_tool_and_terminal_before_error_response() -> TestResult<()> {
+    let (codex, _) = build_multi_runtime_adapters()?;
+    let workspace = TempDir::new()?;
+    let server = build_test_server(
+        NexusConfig::default(),
+        AsyncSqliteStore::open_in_memory().await?,
+        vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+        SecretRedactor::new(),
+        false,
+    )
+    .await?;
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    client.initialize().await?;
+    let new = client.session_new(workspace.path(), json!([])).await?;
+    let session_id = new["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?;
+
+    codex.set_extra_turn_events(vec![
+        TurnEvent::ToolCallStarted {
+            call_id: "crashed-cmd".to_owned(),
+            title: "Crashing command".to_owned(),
+            kind: ToolCallEventKind::Execute,
+            status: ToolCallEventStatus::InProgress,
+            locations: vec![],
+            diff: None,
+        },
+        TurnEvent::TerminalOutputDelta {
+            call_id: "crashed-cmd".to_owned(),
+            terminal_id: "crashed-term".to_owned(),
+            chunk: "partial output".to_owned(),
+        },
+    ]);
+    codex.set_forced_error(Some(CoreError::Runtime(
+        "codex runtime exited while streaming turn".to_owned(),
+    )));
+
+    let prompt = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "Crash mid-tool"}],
+            }),
+        )
+        .await?;
+    let (response, updates) = client
+        .read_until_response(prompt, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert!(response.get("error").is_some());
+
+    let finals: Vec<_> = updates
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .filter(|update| {
+            update["toolCallId"] == "crashed-cmd"
+                && (update["_meta"].get("terminal_exit").is_some() || update["status"] == "failed")
+        })
+        .collect();
+    assert_eq!(finals.len(), 2);
+    assert_eq!(
+        finals[0]["_meta"]["terminal_exit"]["terminal_id"],
+        "crashed-term"
+    );
+    assert_eq!(finals[1]["status"], "failed");
+    client.close_and_join().await
+}

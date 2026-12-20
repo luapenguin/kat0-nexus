@@ -62,6 +62,8 @@ pub(crate) struct CapturedOutput {
 pub(crate) enum ProcessRunError {
     /// Execution exceeded the configured timeout and was terminated.
     TimedOut { shutdown: ShutdownStage },
+    /// The caller cancelled execution and the child was reaped.
+    Cancelled,
     /// Underlying OS I/O error while waiting or reading pipes.
     Io(std::io::Error),
 }
@@ -200,8 +202,14 @@ impl ManagedProcess {
         grace: Duration,
         max_output_bytes: usize,
     ) -> Result<CapturedOutput, ProcessRunError> {
-        self.wait_with_streaming_output_timeout(timeout, grace, max_output_bytes, None)
-            .await
+        self.wait_with_streaming_output_timeout(
+            timeout,
+            grace,
+            max_output_bytes,
+            None,
+            std::future::pending(),
+        )
+        .await
     }
 
     /// Awaits process completion while streaming incremental stdout/stderr UTF-8
@@ -213,6 +221,7 @@ impl ManagedProcess {
         grace: Duration,
         max_output_bytes: usize,
         chunk_tx: Option<mpsc::Sender<String>>,
+        cancelled: impl Future<Output = ()>,
     ) -> Result<CapturedOutput, ProcessRunError> {
         let stdout_pipe = self.child.stdout.take();
         let stderr_pipe = self.child.stderr.take();
@@ -232,8 +241,13 @@ impl ManagedProcess {
             })
         };
 
-        match tokio::time::timeout(timeout, run_future).await {
-            Ok(Ok(output)) => {
+        let result = tokio::select! {
+            biased;
+            () = cancelled => None,
+            result = tokio::time::timeout(timeout, run_future) => Some(result),
+        };
+        match result {
+            Some(Ok(Ok(output))) => {
                 self.reaped = true;
                 #[cfg(unix)]
                 if let Some(pgid) = self.pgid {
@@ -241,11 +255,15 @@ impl ManagedProcess {
                 }
                 Ok(output)
             }
-            Ok(Err(err)) => {
+            Some(Ok(Err(err))) => {
                 let _ = self.shutdown_gracefully(grace).await;
                 Err(ProcessRunError::Io(err))
             }
-            Err(_) => {
+            None => {
+                self.shutdown_gracefully(grace).await;
+                Err(ProcessRunError::Cancelled)
+            }
+            Some(Err(_)) => {
                 let shutdown = self.shutdown_gracefully(grace).await;
                 Err(ProcessRunError::TimedOut { shutdown })
             }
