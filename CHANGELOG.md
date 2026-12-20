@@ -4,8 +4,16 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+### Fixed
+- Fixed intermittent SQLite lock errors when multiple instances enable WAL on a new database at startup.
+
 ### Changed
 - Updated local verification and GitHub Actions to `kat0-pipeline` 0.24.1.
+
+### Security
+- Block access to Claude credential files and protect relocated runtime configuration roots from mediated operations and prompt attachments.
+- Require confirmation for mediated writes to agent hooks, commands, definitions, settings, and project MCP configuration unless an explicit file rule allows the operation.
+- Bound external MCP configuration reads to regular files up to 2 MiB and report unreadable or invalid files without logging their contents.
 
 ## [0.1.3] - 2026-12-19
 

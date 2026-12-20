@@ -12,7 +12,7 @@ use kat0_nexus_mcp::EnvCredentialProvider;
 use kat0_nexus_runtimes::AgentRegistry;
 use kat0_nexus_store::AsyncSqliteStore;
 
-use crate::paths::{AppPaths, build_redactor_and_tracer, load_config};
+use crate::paths::{AppPaths, ExternalAgentPaths, build_redactor_and_tracer, load_config};
 
 pub(crate) async fn run_acp(
     paths: AppPaths,
@@ -21,6 +21,7 @@ pub(crate) async fn run_acp(
     debug_log_dir: Option<PathBuf>,
 ) -> Result<ExitCode, CoreError> {
     let (config, _) = load_config(&paths.config_path)?;
+    let external = ExternalAgentPaths::resolve().await?;
     let creds = EnvCredentialProvider;
     let (redactor, mut tracer) = build_redactor_and_tracer(&config, trace_wire, &creds)?;
     if debug_log {
@@ -39,7 +40,8 @@ pub(crate) async fn run_acp(
         tracer,
         Some(paths.config_path),
         Some(paths.db_path),
-    );
+    )
+    .with_external_agent_paths(external.credential_roots, external.codex_config)?;
     server.serve_stdio().await?;
     Ok(ExitCode::SUCCESS)
 }

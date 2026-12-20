@@ -7,7 +7,8 @@ use crate::rules::RuleMatch;
 
 use super::classifier::is_read_only_git_query;
 use super::{
-    CanonicalWorkspaceRoot, OperationCategory, OperationKind, PermissionDecision, TrustScope,
+    CanonicalWorkspaceRoot, OperationCategory, OperationKind, PermissionDecision,
+    ProtectedCredentialRoots, TrustScope,
 };
 
 /// Deterministic result of evaluating an [`OperationKind`] under
@@ -31,13 +32,24 @@ pub struct PolicyEvaluation {
 #[derive(Debug, Clone)]
 pub struct WorkspacePolicyEvaluator {
     pub(super) config: PermissionsConfig,
+    pub(super) credential_roots: ProtectedCredentialRoots,
 }
 
 impl WorkspacePolicyEvaluator {
     /// Creates an evaluator backed by validated `kat0-nexus.toml` permission defaults.
     #[must_use]
     pub fn new(config: PermissionsConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            credential_roots: ProtectedCredentialRoots::default(),
+        }
+    }
+
+    /// Adds runtime configuration roots to the evaluator's hard credential blocks.
+    #[must_use]
+    pub fn with_credential_roots(mut self, roots: ProtectedCredentialRoots) -> Self {
+        self.credential_roots = roots;
+        self
     }
 
     /// Evaluates `operation` for `workspace_root` given explicit `trust` (for

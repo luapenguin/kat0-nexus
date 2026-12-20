@@ -11,7 +11,7 @@ mod tasks;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kat0_nexus_core::error::CoreError;
 use rusqlite::Connection;
@@ -42,6 +42,31 @@ pub(crate) struct SqliteStore {
     conn: Mutex<Connection>,
     path: Option<PathBuf>,
     retrieval_boosts: bool,
+}
+
+// Concurrent journal-mode upgrades can return SQLITE_BUSY without invoking
+// SQLite's busy handler. Share the existing timeout across all attempts.
+fn activate_wal(conn: &Connection) -> Result<(), CoreError> {
+    let timeout = Duration::from_millis(BUSY_TIMEOUT_MS);
+    let start = Instant::now();
+    let mut delay = Duration::from_millis(2);
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Ok(()) => break,
+            Err(err)
+                if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && start.elapsed() + delay < timeout =>
+            {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(50));
+                conn.busy_timeout(timeout.saturating_sub(start.elapsed()))
+                    .map_err(|err| CoreError::storage("failed to adjust busy_timeout", err))?;
+            }
+            Err(err) => return Err(CoreError::storage("failed to set WAL mode", err)),
+        }
+    }
+    conn.busy_timeout(timeout)
+        .map_err(|err| CoreError::storage("failed to restore busy_timeout", err))
 }
 
 impl SqliteStore {
@@ -95,8 +120,7 @@ impl SqliteStore {
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(|err| CoreError::Storage(format!("failed to enable foreign_keys: {err}")))?;
         if enable_wal {
-            conn.pragma_update(None, "journal_mode", "WAL")
-                .map_err(|err| CoreError::Storage(format!("failed to set WAL mode: {err}")))?;
+            activate_wal(&conn)?;
             conn.pragma_update(None, "synchronous", "NORMAL")
                 .map_err(|err| CoreError::Storage(format!("failed to set synchronous: {err}")))?;
         }

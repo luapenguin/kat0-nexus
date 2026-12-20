@@ -26,8 +26,8 @@ pub use classifier::{
 };
 pub use evaluator::{PolicyEvaluation, WorkspacePolicyEvaluator};
 pub use paths::{
-    CanonicalWorkspaceRoot, LinkedGitWorktree, MAX_ADDITIONAL_ROOTS, WorkspaceRootSet,
-    targets_git_metadata, targets_personal_credentials,
+    CanonicalWorkspaceRoot, LinkedGitWorktree, MAX_ADDITIONAL_ROOTS, ProtectedCredentialRoots,
+    WorkspaceRootSet, targets_git_metadata, targets_personal_credentials,
 };
 
 /// Scope of explicit user trust granted to a canonical workspace root.

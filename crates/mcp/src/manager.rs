@@ -55,6 +55,8 @@ struct ManagedBroker {
 pub struct LocalMcpStartOptions<'a> {
     /// Validated orchestrator configuration.
     pub config: &'a NexusConfig,
+    /// Resolved Codex config to inspect for duplicate MCP registrations.
+    pub codex_config: Option<&'a std::path::Path>,
     /// Optional grant/recall persistence store.
     pub store: Option<Arc<dyn McpBrokerStore>>,
     /// Live shared secret redactor populated with resolved upstream credentials.
@@ -123,6 +125,7 @@ impl LocalMcpManager {
     ) -> Result<(Self, LocalMcpStartupReport), CoreError> {
         let LocalMcpStartOptions {
             config,
+            codex_config,
             store,
             redactor,
             credential_resolver,
@@ -169,7 +172,14 @@ impl LocalMcpManager {
         }
 
         report.enabled_servers = enabled_servers.len();
-        report.duplicate_warnings = detect_duplicate_mcp_configs(&enabled_servers);
+        let codex_config = codex_config.map(std::path::Path::to_path_buf);
+        let (enabled_servers, warnings) = tokio::task::spawn_blocking(move || {
+            let warnings = detect_duplicate_mcp_configs(&enabled_servers, codex_config.as_deref());
+            (enabled_servers, warnings)
+        })
+        .await
+        .map_err(|error| CoreError::Runtime(format!("external MCP scan task failed: {error}")))?;
+        report.duplicate_warnings = warnings;
 
         let discovery_mode = config.mcp.tool_discovery;
         let service_cfg = McpBrokerServiceConfig {

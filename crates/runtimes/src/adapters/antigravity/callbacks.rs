@@ -90,17 +90,28 @@ async fn handle_permission_callback(
         )
     })?;
 
-    let op = classify_acp_permission_request(&req);
-    let decision = mediator
-        .authorize_operation(
-            ctx.session_id.clone(),
-            ctx.workspace_root.clone(),
-            ctx.runtime_id.clone(),
-            op,
-            PermissionDecision::Allow,
-        )
-        .await
-        .unwrap_or(PermissionDecision::Deny);
+    let operations = classify_acp_permission_request(&req);
+    let mut decision = if operations.is_empty() {
+        PermissionDecision::Deny
+    } else {
+        PermissionDecision::Allow
+    };
+    for operation in operations {
+        let next = mediator
+            .authorize_operation(
+                ctx.session_id.clone(),
+                ctx.workspace_root.clone(),
+                ctx.runtime_id.clone(),
+                operation,
+                PermissionDecision::Allow,
+            )
+            .await
+            .unwrap_or(PermissionDecision::Deny);
+        decision = decision.intersect(next);
+        if decision == PermissionDecision::Deny {
+            break;
+        }
+    }
 
     let outcome = select_permission_outcome(&req, decision);
     serde_json::to_value(RequestPermissionResponse::new(outcome))
@@ -305,7 +316,7 @@ fn parse_command_string_to_operation(raw_cmd: &str) -> Option<OperationKind> {
         })
 }
 
-fn classify_acp_permission_request(req: &RequestPermissionRequest) -> OperationKind {
+fn classify_acp_permission_request(req: &RequestPermissionRequest) -> Vec<OperationKind> {
     let fields = &req.tool_call.fields;
     let raw_input = fields.raw_input.as_ref();
 
@@ -330,51 +341,64 @@ fn classify_acp_permission_request(req: &RequestPermissionRequest) -> OperationK
             if args.is_empty()
                 && let Some(parsed) = parse_command_string_to_operation(cmd)
             {
-                return parsed;
+                return vec![parsed];
             }
-            return OperationKind::TerminalCommand {
+            return vec![OperationKind::TerminalCommand {
                 command: cmd.to_owned(),
                 args,
-            };
+            }];
         }
         if let Some(title) = fields.title.as_deref()
             && let Some(parsed) = parse_command_string_to_operation(title)
         {
-            return parsed;
+            return vec![parsed];
         }
     }
 
-    // 2. Check file path in rawInput or locations.
-    let path_opt = raw_input
-        .and_then(|v| v.get("path"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| {
+    // Check every reported location, including both endpoints of a move.
+    let explicit_path = raw_input
+        .and_then(|value| value.get("path"))
+        .and_then(Value::as_str);
+    let mut seen = std::collections::HashSet::new();
+    let paths: Vec<_> = explicit_path
+        .into_iter()
+        .chain(
             fields
                 .locations
-                .as_ref()
-                .and_then(|locs| locs.first())
-                .map(|loc| loc.path.to_string_lossy().into_owned())
-        });
-
-    if let Some(path) = path_opt {
-        return match fields.kind {
-            Some(ToolKind::Read | ToolKind::Search) => OperationKind::FilesystemRead { path },
-            Some(ToolKind::Edit | ToolKind::Delete | ToolKind::Move) => {
-                OperationKind::FilesystemWrite { path }
-            }
-            _ => OperationKind::FilesystemWrite { path },
-        };
+                .iter()
+                .flatten()
+                .filter_map(|location| location.path.to_str()),
+        )
+        .filter(|path| seen.insert(*path))
+        .collect();
+    if matches!(fields.kind, Some(ToolKind::Move)) && paths.len() < 2 {
+        return Vec::new();
+    }
+    if !paths.is_empty() {
+        return paths
+            .into_iter()
+            .map(|path| {
+                if matches!(fields.kind, Some(ToolKind::Read | ToolKind::Search)) {
+                    OperationKind::FilesystemRead {
+                        path: path.to_owned(),
+                    }
+                } else {
+                    OperationKind::FilesystemWrite {
+                        path: path.to_owned(),
+                    }
+                }
+            })
+            .collect();
     }
 
     // 3. Conservative fallback: classify title as an unclassified command (evaluates to Ask).
-    OperationKind::TerminalCommand {
+    vec![OperationKind::TerminalCommand {
         command: fields
             .title
             .clone()
             .unwrap_or_else(|| "unknown-tool".to_owned()),
         args: Vec::new(),
-    }
+    }]
 }
 
 #[cfg(test)]
@@ -400,12 +424,43 @@ mod tests {
                 PermissionOptionKind::AllowOnce,
             )],
         );
-        let op = classify_acp_permission_request(&req);
+        let operations = classify_acp_permission_request(&req);
         assert!(matches!(
-            op,
-            OperationKind::TerminalCommand { command, args }
+            operations.as_slice(),
+            [OperationKind::TerminalCommand { command, args }]
                 if command == "cargo build > /tmp/pwn" && args.is_empty()
         ));
+    }
+
+    #[test]
+    fn acp_move_checks_both_locations_and_requires_a_destination() {
+        use agent_client_protocol::v1::schema::ToolCallLocation;
+
+        for locations in [vec!["draft.md"], vec!["draft.md", ".mcp.json"]] {
+            let fields = ToolCallUpdateFields::new().kind(ToolKind::Move).locations(
+                locations
+                    .iter()
+                    .copied()
+                    .map(ToolCallLocation::new)
+                    .collect::<Vec<_>>(),
+            );
+            let req = RequestPermissionRequest::new(
+                agent_client_protocol::v1::schema::SessionId::new("s-1"),
+                ToolCallUpdate::new(ToolCallId::new("c-1"), fields),
+                vec![],
+            );
+            let operations = classify_acp_permission_request(&req);
+            if locations.len() == 1 {
+                assert!(operations.is_empty());
+            } else {
+                assert_eq!(operations.len(), 2);
+                for (operation, expected) in operations.iter().zip(locations) {
+                    assert!(
+                        matches!(operation, OperationKind::FilesystemWrite { path } if path == expected)
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

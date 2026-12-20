@@ -17,7 +17,7 @@ use kat0_nexus_mcp::{
 use kat0_nexus_runtimes::{RuntimeProbeReport, probe_configured_runtimes};
 use kat0_nexus_store::{AsyncSqliteStore, StoreHealth};
 
-use crate::paths::{AppPaths, build_redactor_and_tracer, load_config};
+use crate::paths::{AppPaths, ExternalAgentPaths, build_redactor_and_tracer, load_config};
 
 pub(crate) async fn run_doctor_cmd(
     paths: &AppPaths,
@@ -89,6 +89,24 @@ async fn run_doctor(paths: &AppPaths, trace_wire: bool) -> Result<bool, CoreErro
     );
 
     print_mcp_doctor_summary(&config);
+    if !config.mcp.servers.is_empty() {
+        let external = ExternalAgentPaths::resolve().await?;
+        let servers = config.mcp.servers.clone();
+        let duplicates = tokio::task::spawn_blocking(move || {
+            detect_duplicate_mcp_configs(&servers, Some(&external.codex_config))
+        })
+        .await
+        .map_err(|error| CoreError::Runtime(format!("external MCP scan task failed: {error}")))?;
+        for dup in duplicates {
+            println!(
+                "       [warn] duplicate global MCP '{}' in {} ({}): {}",
+                dup.entry_name,
+                dup.runtime_or_editor,
+                dup.config_path.display(),
+                dup.detail
+            );
+        }
+    }
 
     let reports = probe_configured_runtimes(&config).await;
     let any_enabled_available = print_runtime_reports(&reports);
@@ -140,16 +158,6 @@ fn print_mcp_doctor_summary(config: &kat0_nexus_core::config::NexusConfig) {
             server.role.as_str(),
             server.transport,
             server.enabled,
-        );
-    }
-    let duplicates = detect_duplicate_mcp_configs(&config.mcp.servers);
-    for dup in duplicates {
-        println!(
-            "       [warn] duplicate global MCP '{}' in {} ({}): {}",
-            dup.entry_name,
-            dup.runtime_or_editor,
-            dup.config_path.display(),
-            dup.detail
         );
     }
 }

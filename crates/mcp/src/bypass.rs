@@ -7,6 +7,7 @@
 //! Never modifies any global runtime or editor configuration file.
 
 use std::collections::BTreeMap;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use directories::BaseDirs;
@@ -34,16 +35,18 @@ pub struct DuplicateMcpWarning {
 #[must_use]
 pub fn detect_duplicate_mcp_configs(
     managed_servers: &BTreeMap<String, McpServerConfig>,
+    codex_config: Option<&Path>,
 ) -> Vec<DuplicateMcpWarning> {
     let Some(base) = BaseDirs::new() else {
         return Vec::new();
     };
     let home = base.home_dir();
-    let codex_path = home.join(".codex").join("config.toml");
+    let default_codex = home.join(".codex").join("config.toml");
+    let codex_path = codex_config.unwrap_or(&default_codex);
     let gemini_path = home.join(".gemini").join("config").join("mcp_config.json");
     let zed_path = base.config_dir().join("zed").join("settings.json");
 
-    detect_duplicate_mcp_configs_in_paths(managed_servers, &codex_path, &gemini_path, &zed_path)
+    detect_duplicate_mcp_configs_in_paths(managed_servers, codex_path, &gemini_path, &zed_path)
 }
 
 /// Path-injectable version of [`detect_duplicate_mcp_configs`] for deterministic testing.
@@ -77,15 +80,72 @@ fn detect_duplicate_mcp_configs_in_paths(
     warnings
 }
 
+const MAX_EXTERNAL_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+
+fn read_external_config(path: &Path) -> io::Result<Option<zeroize::Zeroizing<String>>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular file",
+        ));
+    }
+    let too_large = || io::Error::new(io::ErrorKind::InvalidData, "file exceeds 2 MiB");
+    if metadata.len() > MAX_EXTERNAL_CONFIG_BYTES {
+        return Err(too_large());
+    }
+    let mut raw = zeroize::Zeroizing::new(String::new());
+    file.take(MAX_EXTERNAL_CONFIG_BYTES + 1)
+        .read_to_string(&mut raw)?;
+    if raw.len() as u64 > MAX_EXTERNAL_CONFIG_BYTES {
+        return Err(too_large());
+    }
+    Ok(Some(raw))
+}
+
+fn scan_config<T>(
+    path: &Path,
+    parse: impl FnOnce(&str) -> Option<T>,
+    invalid_syntax: &'static str,
+) -> Option<T> {
+    match read_external_config(path) {
+        Ok(Some(raw)) => {
+            let parsed = parse(&raw);
+            if parsed.is_none() {
+                tracing::warn!(path = %path.display(), reason = invalid_syntax, "external MCP configuration ignored");
+            }
+            parsed
+        }
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), reason = %error, "external MCP configuration ignored");
+            None
+        }
+    }
+}
+
 fn scan_codex_toml(
     managed_servers: &BTreeMap<String, McpServerConfig>,
     path: &Path,
     warnings: &mut Vec<DuplicateMcpWarning>,
 ) {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return;
-    };
-    let Ok(parsed) = toml::from_str::<toml::Value>(&raw) else {
+    let Some(parsed) = scan_config(
+        path,
+        |raw| toml::from_str::<toml::Value>(raw).ok(),
+        "invalid TOML",
+    ) else {
         return;
     };
     let Some(table) = parsed.get("mcp_servers").and_then(toml::Value::as_table) else {
@@ -116,10 +176,11 @@ fn scan_json_mcp_map(
     top_key: &str,
     warnings: &mut Vec<DuplicateMcpWarning>,
 ) {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return;
-    };
-    let Ok(parsed) = serde_json::from_str::<JsonValue>(&raw) else {
+    let Some(parsed) = scan_config(
+        path,
+        |raw| serde_json::from_str::<JsonValue>(raw).ok(),
+        "invalid JSON",
+    ) else {
         return;
     };
     let Some(map) = parsed.get(top_key).and_then(JsonValue::as_object) else {
@@ -185,6 +246,44 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn external_config_open_is_bounded_and_rejects_non_regular_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let fifo = dir.path().join("fifo");
+        let status = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+        assert!(status.success());
+
+        let directory = dir.path().to_path_buf();
+        let large = dir.path().join("large.toml");
+        std::fs::File::create(&large)?.set_len(MAX_EXTERNAL_CONFIG_BYTES + 1)?;
+        let missing = dir.path().join("missing");
+
+        // A regression that blocks on the FIFO must fail within the timeout.
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let reader = std::thread::spawn(move || {
+            sender.send((
+                read_external_config(&fifo),
+                read_external_config(&directory),
+                read_external_config(&large),
+                read_external_config(&missing),
+            ))
+        });
+        let (fifo, directory, large, missing) =
+            receiver.recv_timeout(std::time::Duration::from_secs(2))?;
+        reader
+            .join()
+            .map_err(|_| "external config reader thread failed")?
+            .map_err(|_| "external config reader could not deliver results")?;
+        for result in [fifo, directory] {
+            assert!(matches!(result, Err(err) if err.kind() == io::ErrorKind::InvalidData));
+        }
+        assert!(matches!(large, Err(err) if err.to_string().contains("exceeds 2 MiB")));
+        assert!(missing?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn detects_duplicate_individual_and_broker_entries_without_modifying_files()

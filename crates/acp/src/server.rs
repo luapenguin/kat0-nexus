@@ -41,7 +41,9 @@ use crate::session_lifecycle::{
 };
 use crate::subagents::handle_subagent_spawn;
 
-pub(crate) use prompt_content::{canonicalize_cwd, random_id_nonce, spill_large_output};
+pub(crate) use prompt_content::{
+    canonicalize_cwd, random_id_nonce, resolve_resource_path, spill_large_output,
+};
 pub(crate) use session_handlers::process_client_forwarded_mcp_state;
 pub(crate) use state::{LogicalSessionState, ServerState, TurnLifecycle};
 
@@ -64,6 +66,7 @@ const OUTBOUND_QUEUE_CAPACITY: usize = 128;
 pub struct AcpServer {
     state: Arc<ServerState>,
     tracer: WireTracer,
+    codex_config: Option<PathBuf>,
     #[cfg(test)]
     prompt_task_peak: std::sync::atomic::AtomicUsize,
 }
@@ -109,9 +112,24 @@ impl AcpServer {
                 db_path,
             )),
             tracer,
+            codex_config: None,
             #[cfg(test)]
             prompt_task_peak: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Injects the resolved credential roots and external Codex config before serving ACP.
+    pub fn with_external_agent_paths(
+        mut self,
+        credential_roots: kat0_nexus_core::permissions::ProtectedCredentialRoots,
+        codex_config: PathBuf,
+    ) -> Result<Self, CoreError> {
+        let state = Arc::get_mut(&mut self.state).ok_or_else(|| {
+            CoreError::Runtime("credential roots must be set before serving ACP".into())
+        })?;
+        state.credential_roots = credential_roots;
+        self.codex_config = Some(codex_config);
+        Ok(self)
     }
 
     /// Overrides the injected [`PromptCompressor`] used for non-critical handoff
@@ -275,6 +293,7 @@ impl AcpServer {
         ));
         let permission_manager = Arc::new(WorkspacePermissionManager::new(PermissionManagerInit {
             permissions_cfg: self.state.config.permissions.clone(),
+            credential_roots: self.state.credential_roots.clone(),
             workspace_cfg: self.state.config.workspace.clone(),
             limits: self.state.config.limits,
             store: self.state.store.clone(),
@@ -296,6 +315,7 @@ impl AcpServer {
         let cred_resolver = BrokerCredentialResolver::default();
         let mcp_manager = match LocalMcpManager::start(LocalMcpStartOptions {
             config: &self.state.config,
+            codex_config: self.codex_config.as_deref(),
             store: Some(Arc::new(self.state.store.clone())),
             redactor: &self.state.redactor,
             credential_resolver: &cred_resolver,

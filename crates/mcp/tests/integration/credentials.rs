@@ -33,6 +33,7 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
     let default_cfg = NexusConfig::default();
     let redactor = SharedRedactor::default();
     let (none_mgr, none_report) = LocalMcpManager::start(LocalMcpStartOptions {
+        codex_config: None,
         config: &default_cfg,
         store: None,
         redactor: &redactor,
@@ -87,6 +88,7 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
         },
     );
     let (indiv_mgr, indiv_report) = LocalMcpManager::start(LocalMcpStartOptions {
+        codex_config: None,
         config: &indiv_cfg,
         store: None,
         redactor: &redactor,
@@ -161,6 +163,7 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
 
     let store = AsyncSqliteStore::open_in_memory().await?;
     let (broker_mgr, broker_report) = LocalMcpManager::start(LocalMcpStartOptions {
+        codex_config: None,
         config: &broker_cfg,
         store: Some(Arc::new(store.clone())),
         redactor: &redactor,

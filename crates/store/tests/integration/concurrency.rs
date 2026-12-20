@@ -319,7 +319,9 @@ async fn concurrent_open_creates_a_new_database_at_the_latest_schema()
         });
     }
     while let Some(health) = tasks.join_next().await {
-        assert_eq!(health??.schema_version, EXPECTED_LATEST_SCHEMA_VERSION);
+        let health = health??;
+        assert_eq!(health.journal_mode, "wal");
+        assert_eq!(health.schema_version, EXPECTED_LATEST_SCHEMA_VERSION);
     }
     let applied: u32 = Connection::open(&db_path)?.query_row(
         "SELECT COUNT(*) FROM schema_migrations",

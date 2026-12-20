@@ -2,10 +2,10 @@
 
 //! Deterministic classification of filesystem and terminal operations.
 
-use super::paths::looks_like_outside_path;
+use super::paths::{looks_like_outside_path, targets_agent_control_files};
 use super::{
     CanonicalWorkspaceRoot, OperationCategory, PermissionDecision, WorkspacePolicyEvaluator,
-    targets_git_metadata, targets_personal_credentials,
+    targets_git_metadata,
 };
 
 type Classification = (OperationCategory, PermissionDecision, String);
@@ -176,13 +176,22 @@ impl WorkspacePolicyEvaluator {
         raw_path: &str,
         is_write: bool,
     ) -> Classification {
-        if let Some(blocked) = self.classify_blocked_filesystem(raw_path, is_write) {
+        if let Some(blocked) = self.classify_blocked_filesystem(workspace_root, raw_path, is_write)
+        {
             return blocked;
         }
+        let writes_control_file = is_write && targets_agent_control_files(raw_path);
         if !is_path_inside_workspace(workspace_root, raw_path) {
             return (
                 OperationCategory::FilesystemOutsideWorkspace,
-                self.config.filesystem.outside_workspace,
+                if writes_control_file {
+                    self.config
+                        .filesystem
+                        .outside_workspace
+                        .intersect(PermissionDecision::Ask)
+                } else {
+                    self.config.filesystem.outside_workspace
+                },
                 format!(
                     "path '{raw_path}' lies outside authorized workspace '{}'",
                     workspace_root.as_str()
@@ -192,7 +201,11 @@ impl WorkspacePolicyEvaluator {
         if is_write {
             (
                 OperationCategory::FilesystemWriteInsideWorkspace,
-                bool_to_decision(self.config.filesystem.write),
+                if writes_control_file {
+                    PermissionDecision::Ask
+                } else {
+                    bool_to_decision(self.config.filesystem.write)
+                },
                 format!("workspace write '{raw_path}'"),
             )
         } else {
@@ -206,6 +219,7 @@ impl WorkspacePolicyEvaluator {
 
     fn classify_blocked_filesystem(
         &self,
+        workspace_root: &CanonicalWorkspaceRoot,
         raw_path: &str,
         is_write: bool,
     ) -> Option<Classification> {
@@ -216,7 +230,10 @@ impl WorkspacePolicyEvaluator {
                 "invalid empty or NUL filesystem path".to_owned(),
             ));
         }
-        if targets_personal_credentials(raw_path) {
+        if self
+            .credential_roots
+            .protects_path(workspace_root, raw_path)
+        {
             return Some((
                 OperationCategory::PersonalCredentialAccess,
                 PermissionDecision::Deny,
@@ -247,7 +264,9 @@ impl WorkspacePolicyEvaluator {
                 "empty command".to_owned(),
             );
         }
-        if let Some(blocked) = self.classify_command_hard_blocks(base_cmd, command, args) {
+        if let Some(blocked) =
+            self.classify_command_hard_blocks(workspace_root, base_cmd, command, args)
+        {
             return blocked;
         }
         if let Some(escalated) =
@@ -270,6 +289,7 @@ impl WorkspacePolicyEvaluator {
 
     fn classify_command_hard_blocks(
         &self,
+        workspace_root: &CanonicalWorkspaceRoot,
         base_cmd: &str,
         command: &str,
         args: &[String],
@@ -290,8 +310,12 @@ impl WorkspacePolicyEvaluator {
             ));
         }
         // 2. Any reference to personal credential directories/files is denied unconditionally.
-        if targets_personal_credentials(command)
-            || args.iter().any(|arg| targets_personal_credentials(arg))
+        if self
+            .credential_roots
+            .protects_argument(workspace_root, command)
+            || args
+                .iter()
+                .any(|arg| self.credential_roots.protects_argument(workspace_root, arg))
         {
             return Some((
                 OperationCategory::PersonalCredentialAccess,

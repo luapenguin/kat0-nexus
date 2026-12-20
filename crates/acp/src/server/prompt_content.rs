@@ -11,7 +11,7 @@ use agent_client_protocol::v1::schema::{ContentBlock, EmbeddedResourceResource};
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::jsonrpc::{ERR_INVALID_PARAMS, JsonRpcError};
 use kat0_nexus_core::permissions::{
-    CanonicalWorkspaceRoot, WorkspaceRootSet, targets_personal_credentials,
+    CanonicalWorkspaceRoot, ProtectedCredentialRoots, WorkspaceRootSet,
 };
 use kat0_nexus_core::redaction::SecretRedactor;
 use kat0_nexus_core::runtime::{
@@ -27,6 +27,7 @@ const MAX_SPILL_PREVIEW_BYTES: usize = 256;
 pub(super) async fn extract_prompt_content(
     blocks: &[ContentBlock],
     roots: &WorkspaceRootSet,
+    credential_roots: &ProtectedCredentialRoots,
     redactor: &SecretRedactor,
 ) -> Result<(String, Vec<PromptImage>, Vec<PromptResource>), JsonRpcError> {
     let mut text_parts = Vec::new();
@@ -50,7 +51,12 @@ pub(super) async fn extract_prompt_content(
                 ensure_resource_capacity(&resources)?;
                 match &embedded.resource {
                     EmbeddedResourceResource::TextResourceContents(text_res) => {
-                        validate_resource_uri_inside_workspace(&text_res.uri, roots).await?;
+                        validate_resource_uri_inside_workspace(
+                            &text_res.uri,
+                            roots,
+                            credential_roots,
+                        )
+                        .await?;
                         let redacted_body = redactor.redact(&text_res.text);
                         let validated = PromptResource::embedded_text(
                             &text_res.uri,
@@ -70,7 +76,7 @@ pub(super) async fn extract_prompt_content(
             }
             ContentBlock::ResourceLink(link) => {
                 ensure_resource_capacity(&resources)?;
-                validate_resource_uri_inside_workspace(&link.uri, roots).await?;
+                validate_resource_uri_inside_workspace(&link.uri, roots, credential_roots).await?;
                 let validated =
                     PromptResource::resource_link(&link.name, &link.uri, link.mime_type.clone())
                         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
@@ -95,6 +101,7 @@ fn ensure_resource_capacity(resources: &[PromptResource]) -> Result<(), JsonRpcE
 async fn validate_resource_uri_inside_workspace(
     uri: &str,
     roots: &WorkspaceRootSet,
+    credential_roots: &ProtectedCredentialRoots,
 ) -> Result<(), JsonRpcError> {
     let Some(path) = extract_file_uri_path(uri)
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?
@@ -130,7 +137,12 @@ async fn validate_resource_uri_inside_workspace(
             "embedded resource path is not valid UTF-8",
         )
     })?;
-    if targets_personal_credentials(path_str) || targets_personal_credentials(resolved_str) {
+    let workspace = roots
+        .resolve_owning_root(resolved_str)
+        .unwrap_or_else(|| roots.primary());
+    if credential_roots.protects_path(workspace, path_str)
+        || credential_roots.protects_path(workspace, resolved_str)
+    {
         return Err(JsonRpcError::new(
             ERR_INVALID_PARAMS,
             "embedded resource targets a protected credential path",
@@ -145,7 +157,7 @@ async fn validate_resource_uri_inside_workspace(
     Ok(())
 }
 
-async fn resolve_resource_path(path: &Path) -> io::Result<PathBuf> {
+pub(crate) async fn resolve_resource_path(path: &Path) -> io::Result<PathBuf> {
     for ancestor in path.ancestors() {
         match tokio::fs::symlink_metadata(ancestor).await {
             Ok(metadata) => {
@@ -238,6 +250,12 @@ mod tests {
             )?],
         )?;
 
+        let relocated = primary.join("agent-data");
+        std::fs::create_dir(&relocated)?;
+        std::fs::write(relocated.join("state.txt"), "test fixture")?;
+        std::os::unix::fs::symlink("agent-data/state.txt", primary.join("alias.txt"))?;
+        let protected = ProtectedCredentialRoots::new(None, vec![relocated.clone()]);
+
         let alias_parent = tempfile::tempdir()?;
         let alias_primary = alias_parent.path().join("primary-link");
         std::os::unix::fs::symlink(&primary, &alias_primary)?;
@@ -245,6 +263,9 @@ mod tests {
         for candidate in [
             primary.join(".env"),
             primary.join("config"),
+            relocated.join("state.txt"),
+            primary.join("alias.txt"),
+            primary.join("missing/../agent-data/state.txt"),
             primary.join("outside/missing/file.txt"),
             alias_primary.join(".env"),
             alias_primary.join("outside/missing/file.txt"),
@@ -252,7 +273,8 @@ mod tests {
             assert!(
                 validate_resource_uri_inside_workspace(
                     candidate.to_str().ok_or("invalid UTF-8")?,
-                    &roots
+                    &roots,
+                    &protected,
                 )
                 .await
                 .is_err()
@@ -260,13 +282,15 @@ mod tests {
         }
         for candidate in [
             primary.join(".env.example"),
+            primary.join(".claude/CLAUDE.md"),
             extra.join("src/missing.txt"),
             alias_primary.join("src/missing.txt"),
         ] {
             assert!(
                 validate_resource_uri_inside_workspace(
                     candidate.to_str().ok_or("invalid UTF-8")?,
-                    &roots
+                    &roots,
+                    &protected,
                 )
                 .await
                 .is_ok()

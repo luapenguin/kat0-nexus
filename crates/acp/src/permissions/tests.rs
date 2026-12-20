@@ -53,6 +53,7 @@ async fn audit_storage_failure_blocks_mutations_and_redacts_the_warning()
         redactor.clone(),
     ));
     let manager = WorkspacePermissionManager::new(PermissionManagerInit {
+        credential_roots: Default::default(),
         permissions_cfg: PermissionsConfig::default(),
         workspace_cfg: WorkspaceConfig::default(),
         limits: PayloadLimits::default(),
