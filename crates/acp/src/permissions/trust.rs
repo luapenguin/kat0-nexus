@@ -126,7 +126,7 @@ impl WorkspacePermissionManager {
     }
 
     /// Clears ephemeral session-scoped trust, registered multi-root metadata,
-    /// and subagent parent linkage for a closed session without altering
+    /// the step output exception, and subagent parent linkage for a closed session without altering
     /// persisted workspace trusts or other active sessions.
     pub(crate) async fn clear_session_trust(&self, session_id: &SessionId) {
         {
@@ -135,6 +135,7 @@ impl WorkspacePermissionManager {
         }
         self.session_roots.write().await.remove(session_id);
         self.session_parents.write().await.remove(session_id);
+        self.revoke_step_outputs(session_id).await;
     }
 
     /// Hot-revokes both in-memory session trust and persisted SQLite trust for `root`.

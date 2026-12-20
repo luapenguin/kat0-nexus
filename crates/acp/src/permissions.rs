@@ -11,6 +11,7 @@
 mod denial;
 mod mediation;
 mod prompts;
+mod step_outputs;
 #[cfg(test)]
 mod tests;
 mod trust;
@@ -23,8 +24,8 @@ use std::time::Duration;
 use kat0_nexus_core::capabilities::NegotiatedClientCapabilities;
 use kat0_nexus_core::config::{PayloadLimits, PermissionsConfig, WorkspaceConfig};
 use kat0_nexus_core::permissions::{
-    CanonicalWorkspaceRoot, PermissionAuditRecord, ProtectedCredentialRoots, TrustScope,
-    WorkspacePolicyEvaluator, WorkspaceRootSet,
+    CanonicalWorkspaceRoot, PermissionAuditRecord, ProtectedCredentialRoots, StepOutputScope,
+    TrustScope, WorkspacePolicyEvaluator, WorkspaceRootSet,
 };
 use kat0_nexus_core::redaction::SharedRedactor;
 use kat0_nexus_core::session::SessionId;
@@ -68,6 +69,8 @@ pub(crate) struct WorkspacePermissionManager {
     session_trusts: RwLock<HashMap<(SessionId, CanonicalWorkspaceRoot), TrustScope>>,
     session_roots: RwLock<HashMap<SessionId, WorkspaceRootSet>>,
     session_parents: RwLock<HashMap<SessionId, SessionId>>,
+    /// Step output exception of each session whose active runtime is `agy`.
+    step_outputs: RwLock<HashMap<SessionId, StepOutputScope>>,
     prompt_seq: AtomicU64,
 }
 
@@ -123,6 +126,7 @@ impl WorkspacePermissionManager {
             session_trusts: RwLock::new(HashMap::new()),
             session_roots: RwLock::new(HashMap::new()),
             session_parents: RwLock::new(HashMap::new()),
+            step_outputs: RwLock::new(HashMap::new()),
             prompt_seq: AtomicU64::new(1),
         }
     }

@@ -438,13 +438,19 @@ mod tests {
 
     use kat0_nexus_core::config::{CompressionBackend, NexusConfig};
     use kat0_nexus_core::error::CoreError;
+    use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, ProtectedCredentialRoots};
     use kat0_nexus_core::redaction::{SharedRedactor, WireTracer};
+    use kat0_nexus_core::runtime::{ModelDescriptor, NativeSessionHandle};
     use kat0_nexus_core::session::{Criticality, EventKind, RuntimeId, TokenBudget};
     use kat0_nexus_core::traits::{NewSessionEvent, PromptCompressor};
     use kat0_nexus_runtimes::AgentRegistry;
     use kat0_nexus_store::AsyncSqliteStore;
 
     use crate::AcpServer;
+    use crate::config_options::SessionSelection;
+    use crate::mcp_bridge::OutboundClientRpc;
+    use crate::server::LogicalSessionState;
+    use crate::session_lifecycle::handle_session_close;
 
     use super::*;
 
@@ -511,6 +517,87 @@ mod tests {
 
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(built.0.rendered.contains("[injected]"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn step_outputs_follow_the_native_session_until_it_is_revoked_or_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let redactor = SharedRedactor::default();
+        let mut config = NexusConfig::default();
+        config.mcp.enabled = false;
+        let server = AcpServer::new(
+            config,
+            AsyncSqliteStore::open_in_memory().await?,
+            AgentRegistry::with_adapters(Vec::new(), 0, None),
+            redactor.clone(),
+            WireTracer::new(false, 512, redactor)?,
+        )
+        .with_external_agent_paths(
+            ProtectedCredentialRoots::new(Some("/home/dev".into()), Vec::new()),
+            "/home/dev/.codex/config.toml".into(),
+        )?;
+        let state = &server.state;
+        let (out_tx, _out_rx) = mpsc::channel::<Value>(16);
+        let rpc = Arc::new(OutboundClientRpc::new(out_tx.clone()));
+        state.set_services(server.start_connection_services(&out_tx, rpc).await);
+        let permissions = state.permission_manager().ok_or("missing services")?;
+
+        let temp = tempfile::tempdir()?;
+        let cwd = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+        let sid = SessionId::new("sess-steps")?;
+        let agy = RuntimeId::new("antigravity")?;
+        let open_session = async || {
+            let selection = SessionSelection::initial(&Default::default(), "test", false);
+            state.sessions.lock().await.insert(
+                sid.clone(),
+                LogicalSessionState::new(cwd.clone(), selection, false),
+            );
+        };
+        let activate = async |runtime: &str, native_session: &str| {
+            let runtime_id = RuntimeId::new(runtime)?;
+            let model = ModelDescriptor {
+                runtime_id: runtime_id.clone(),
+                provider: "Test".to_owned(),
+                model_id: "test".to_owned(),
+                display_name: "Test".to_owned(),
+                reasoning_options: Vec::new(),
+                default_reasoning: None,
+                context_window_tokens: None,
+            };
+            let native_session = NativeSessionHandle {
+                runtime_id,
+                native_session_id: native_session.to_owned(),
+            };
+            Ok::<_, CoreError>(set_active_turn(state, &sid, &model, &native_session).await)
+        };
+        let directory = async || {
+            let scope = permissions.step_output_scope(&sid, &agy).await;
+            scope.map(|scope| scope.directory().to_owned())
+        };
+
+        open_session().await;
+        for native_session in ["first", "second"] {
+            assert!(!activate("antigravity", native_session).await?);
+            let active = directory().await.ok_or("missing scope")?;
+            assert!(active.contains(&format!("/brain/{native_session}/")));
+        }
+        assert!(!activate("codex", "second").await?);
+        assert_eq!(directory().await, None);
+
+        activate("antigravity", "second").await?;
+        crate::server::revoke_workspace_hot(state, &cwd).await?;
+        assert_eq!(directory().await, None);
+
+        open_session().await;
+        activate("antigravity", "third").await?;
+        assert!(directory().await.is_some());
+        handle_session_close(state, serde_json::json!({"sessionId": sid.as_str()}))
+            .await
+            .map_err(|err| err.message)?;
+        assert_eq!(directory().await, None);
+        assert!(activate("antigravity", "third").await?);
+        assert_eq!(directory().await, None);
         Ok(())
     }
 }

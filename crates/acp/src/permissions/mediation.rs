@@ -10,7 +10,7 @@ use kat0_nexus_core::config::FsBackend;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, OperationCategory, OperationKind, PermissionAuditRecord,
-    PermissionDecision, PolicyEvaluation, TrustScope, targets_git_metadata,
+    PermissionDecision, PolicyEvaluation, StepOutputScope, TrustScope, targets_git_metadata,
 };
 use kat0_nexus_core::runtime::{BoxFuture, MediatedCommandOutput, RuntimeHostMediator};
 use kat0_nexus_core::session::{RuntimeId, SessionId};
@@ -26,6 +26,10 @@ use crate::terminal_stream::{LiveTerminalRunParams, run_sandbox_command_with_liv
 use super::WorkspacePermissionManager;
 use super::denial::{AuthorizationHalt, PolicyDenial};
 use super::prompts::{OperationEscalation, short_op_label};
+use super::step_outputs::resolve_inside;
+
+const CREDENTIAL_ACCESS_CATEGORY: &str = "personal_credential_access";
+const CREDENTIAL_ACCESS_REASON: &str = "the path resolves to a protected credential location";
 
 pub(super) fn requires_permission_audit(
     operation: &OperationKind,
@@ -84,6 +88,9 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
             let effective_root = self
                 .resolve_effective_root(&session_id, &workspace_root, &path)
                 .await;
+            // Captured before authorizing, so a later revocation cannot turn an approved
+            // step output into a regular read.
+            let step_outputs = self.step_output_scope(&session_id, &runtime_id).await;
             let decision = self
                 .authorize_operation(
                     session_id.clone(),
@@ -97,6 +104,12 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                 return Err(CoreError::PermissionDenied(format!(
                     "read denied for '{path}'"
                 )));
+            }
+
+            if let Some(scope) = step_outputs
+                && let Some(output) = scope.relative_output(&path)
+            {
+                return self.read_step_output(&scope, output).await;
             }
 
             if let Some(content) = self
@@ -240,6 +253,8 @@ struct AuthContext<'a> {
     runtime_id: &'a RuntimeId,
     operation: &'a OperationKind,
     runtime_decision: PermissionDecision,
+    /// Exception of the requesting session, never the one of an ancestor.
+    step_outputs: Option<&'a StepOutputScope>,
 }
 
 impl WorkspacePermissionManager {
@@ -271,16 +286,30 @@ impl WorkspacePermissionManager {
         let effective_root = self
             .resolve_operation_root(session_id, workspace_root, operation)
             .await;
+        let step_outputs = self.step_output_scope(session_id, runtime_id).await;
+        let step_reads = step_outputs
+            .as_ref()
+            .map(|scope| scope.referenced_paths(operation))
+            .unwrap_or_default();
         match operation {
             OperationKind::FilesystemWrite { path } => {
                 self.check_write_preconditions(&effective_root, runtime_id, path)
                     .await?;
             }
-            OperationKind::FilesystemRead { path } => {
+            OperationKind::FilesystemRead { path } if step_reads.is_empty() => {
                 self.check_credential_access(&effective_root, runtime_id, path)
                     .await?;
             }
-            _ => {}
+            _ => {
+                if let Some(scope) = &step_outputs
+                    && !resolve_inside(scope, &step_reads).await
+                {
+                    return Err(self
+                        .block_credential_access(&effective_root, runtime_id)
+                        .await
+                        .into());
+                }
+            }
         }
 
         let ctx = AuthContext {
@@ -289,6 +318,7 @@ impl WorkspacePermissionManager {
             runtime_id,
             operation,
             runtime_decision,
+            step_outputs: step_outputs.as_ref(),
         };
 
         let ancestors = self.collect_ancestor_chain(session_id).await;
@@ -335,9 +365,25 @@ impl WorkspacePermissionManager {
             );
         }
 
-        let outcome = self
+        let mut outcome = self
             .resolve_final_decision(&ctx, &eval, trust, unicode_warning.as_deref())
             .await;
+        // The disk or the active native session may have changed while a dialog was open.
+        if let Some(scope) = &step_outputs
+            && !step_reads.is_empty()
+            && matches!(outcome, Ok(PermissionDecision::Allow))
+            && !(self
+                .step_output_scope(session_id, runtime_id)
+                .await
+                .as_ref()
+                == Some(scope)
+                && resolve_inside(scope, &step_reads).await)
+        {
+            outcome = Err(PolicyDenial::new(
+                CREDENTIAL_ACCESS_CATEGORY,
+                CREDENTIAL_ACCESS_REASON,
+            ));
+        }
         let recorded = *outcome.as_ref().unwrap_or(&PermissionDecision::Deny);
         let audited = self
             .record_eval_audit(&effective_root, runtime_id, &eval, recorded)
@@ -495,11 +541,12 @@ impl WorkspacePermissionManager {
                 .into());
         }
 
-        let anc_eval = self.evaluator.evaluate(
+        let anc_eval = self.evaluator.evaluate_with_step_outputs(
             ctx.effective_root,
             anc_trust,
             ctx.operation,
             ctx.runtime_decision,
+            ctx.step_outputs,
         );
         Ok((anc_trust, anc_eval.decision))
     }
@@ -523,11 +570,12 @@ impl WorkspacePermissionManager {
         has_unicode_warnings: bool,
         unicode_warning: Option<&str>,
     ) -> PolicyEvaluation {
-        let mut eval = self.evaluator.evaluate(
+        let mut eval = self.evaluator.evaluate_with_step_outputs(
             ctx.effective_root,
             trust,
             ctx.operation,
             ctx.runtime_decision,
+            ctx.step_outputs,
         );
         if let Some(cap) = parent_cap {
             eval.decision = eval.decision.intersect(cap);
@@ -611,15 +659,24 @@ impl WorkspacePermissionManager {
     ) -> Result<(), PolicyDenial> {
         if self.resolves_to_credentials(effective_root, path).await {
             return Err(self
-                .block_operation(
-                    effective_root,
-                    runtime_id,
-                    "personal_credential_access",
-                    "the path resolves to a protected credential location",
-                )
+                .block_credential_access(effective_root, runtime_id)
                 .await);
         }
         Ok(())
+    }
+
+    async fn block_credential_access(
+        &self,
+        root: &CanonicalWorkspaceRoot,
+        runtime_id: &RuntimeId,
+    ) -> PolicyDenial {
+        self.block_operation(
+            root,
+            runtime_id,
+            CREDENTIAL_ACCESS_CATEGORY,
+            CREDENTIAL_ACCESS_REASON,
+        )
+        .await
     }
 
     async fn check_write_preconditions(
