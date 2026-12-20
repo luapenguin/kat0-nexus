@@ -379,6 +379,8 @@ pub(super) async fn ensure_or_reconstruct_native_session(
     }
 }
 
+/// Installs the active turn and binds the step output exception to its native
+/// session. Returns whether the turn must stop instead of running.
 pub(super) async fn set_active_turn(
     state: &Arc<ServerState>,
     session_id: &SessionId,
@@ -393,7 +395,16 @@ pub(super) async fn set_active_turn(
             native_session: native_session.clone(),
             cancelled: watch::Sender::new(session.lifecycle.is_cancelling()),
         });
-        return session.lifecycle.is_cancelling();
+        let is_cancelling = session.lifecycle.is_cancelling();
+        // Holding the session lock orders this with closures and workspace revocations.
+        if let Some(perm_mgr) = state.permission_manager() {
+            if is_cancelling {
+                perm_mgr.revoke_step_outputs(session_id).await;
+            } else {
+                perm_mgr.bind_step_outputs(session_id, native_session).await;
+            }
+        }
+        return is_cancelling;
     }
     true
 }

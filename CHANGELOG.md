@@ -7,6 +7,7 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 ### Fixed
 - Process ACP cancellations, workspace trust revocations, and client replies while an earlier request is still running. Keep ordinary requests in arrival order and reject excess requests when the queue is full.
 - Cancel prompts waiting in the ACP dispatch queue and bound connection shutdown when work or output is stalled.
+- Let `agy` read and search the truncated tool outputs of its own active session, after the usual confirmation, instead of blocking them as credentials. The rest of `~/.gemini`, other sessions, other runtimes, and all writes stay blocked.
 
 ## [0.1.5] - 2026-12-20
 

@@ -855,3 +855,160 @@ fn command_lines_are_tokenized_only_without_shell_metacharacters() {
     );
     assert_eq!(OperationKind::from_argv(Vec::new()), None);
 }
+
+const STEPS: &str = "/home/dev/.gemini/antigravity-cli/brain/active-1/.system_generated/steps";
+
+fn evaluate_step_operation(
+    operation: &OperationKind,
+    with_scope: bool,
+) -> Result<PolicyEvaluation, Box<dyn std::error::Error>> {
+    let roots = ProtectedCredentialRoots::new(
+        Some("/home/dev".into()),
+        vec!["/home/dev/.codex".into(), "/home/dev/.gemini".into()],
+    );
+    let scope = roots.step_output_scope("active-1").ok_or("missing scope")?;
+    Ok(WorkspacePolicyEvaluator::new(PermissionsConfig::default())
+        .with_credential_roots(roots)
+        .evaluate_with_step_outputs(
+            &CanonicalWorkspaceRoot::new("/workspace/kat0-nexus")?,
+            Some(TrustScope::Persistent),
+            operation,
+            PermissionDecision::Allow,
+            with_scope.then_some(&scope),
+        ))
+}
+
+fn command_line(line: &str) -> Result<OperationKind, Box<dyn std::error::Error>> {
+    Ok(OperationKind::from_command_line(line, Vec::new()).ok_or("empty command line")?)
+}
+
+#[test]
+fn step_output_scope_requires_a_home_and_a_single_safe_segment() {
+    let roots = ProtectedCredentialRoots::new(Some("/home/dev".into()), Vec::new());
+    for id in ["", ".", "..", "a/b", "a\\b", "a\0b", "a b", "a*"] {
+        assert!(roots.step_output_scope(id).is_none(), "{id:?}");
+    }
+    assert!(roots.step_output_scope(&"a".repeat(129)).is_none());
+    assert!(
+        ProtectedCredentialRoots::default()
+            .step_output_scope("active-1")
+            .is_none()
+    );
+}
+
+#[test]
+fn own_step_outputs_follow_the_regular_read_policy() -> Result<(), Box<dyn std::error::Error>> {
+    let output = format!("{STEPS}/26/output.txt");
+    let home_relative = output.replace("/home/dev", "~");
+    let mut operations = vec![
+        OperationKind::FilesystemRead {
+            path: output.clone(),
+        },
+        OperationKind::FilesystemRead {
+            path: home_relative.clone(),
+        },
+        OperationKind::TerminalCommand {
+            command: "rg".to_owned(),
+            args: vec!["foo bar|baz".to_owned(), output.clone()],
+        },
+    ];
+    for line in [
+        format!("rg -n needle {output}"),
+        format!("rg --line-number \"two words\" '{output}'"),
+        format!(r#"rg "foo\.rs|bar" {output}"#),
+        format!("rg 'end$' {home_relative}"),
+        format!("cat {output} | grep -i error | head -n 20"),
+        format!("rg needle {STEPS}/26/"),
+    ] {
+        operations.push(command_line(&line)?);
+    }
+    for operation in &operations {
+        let eval = evaluate_step_operation(operation, true)?;
+        assert_eq!(
+            eval.decision,
+            PermissionDecision::Ask,
+            "{operation:?}: {}",
+            eval.reason
+        );
+        let blocked = evaluate_step_operation(operation, false)?;
+        assert_eq!(blocked.decision, PermissionDecision::Deny);
+        assert_eq!(
+            blocked.category,
+            OperationCategory::PersonalCredentialAccess
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn step_output_exception_never_widens_reads_or_allows_writes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let output = format!("{STEPS}/26/output.txt");
+    let mut operations = vec![OperationKind::FilesystemWrite {
+        path: output.clone(),
+    }];
+    for path in [
+        "/home/dev/.gemini/oauth_creds.json".to_owned(),
+        "/home/dev/.gemini/config/mcp_config.json".to_owned(),
+        STEPS.to_owned(),
+        format!("{STEPS}/"),
+        format!("{STEPS}-other/1/output.txt"),
+        STEPS.replace("active-1", "other-2") + "/1/output.txt",
+        STEPS.replace("/steps", "/logs/transcript.jsonl"),
+        STEPS.replace("/.system_generated/steps", "/scratch/notes.txt"),
+        format!("{STEPS}/../../oauth_creds.json"),
+        format!("{STEPS}/1/.ssh/id_ed25519"),
+        format!("{STEPS}/1\\..\\..\\x"),
+        format!("{STEPS}/*/output.txt"),
+    ] {
+        operations.push(command_line(&format!("cat {path}"))?);
+        operations.push(command_line(&format!("rg 'a|b' {output} {path}"))?);
+        operations.push(OperationKind::FilesystemRead { path });
+    }
+    for line in [
+        format!("echo x > {output}"),
+        format!("cat {output} > {output}"),
+        format!("cat /etc/hostname | tee {output}"),
+        format!("cat {output} | sh"),
+        format!("cat {output} && rm {output}"),
+        format!("cat {output} || true"),
+        format!("cat {output}\nrm {output}"),
+        format!("rm -rf {STEPS}/26"),
+        format!("sed -i s/a/b/ {output}"),
+        format!("cp {output} copy.txt"),
+        format!("./rg needle {output}"),
+        format!("bash -c 'cat {output}'"),
+        format!("rg \"$(id)\" {output}"),
+        format!("rg --pre=./run.sh needle {output}"),
+        format!("rg '--pre=./run.sh' needle {output}"),
+        format!("rg --p\\re ./run.sh needle {output}"),
+        format!("rg {{--pre,./run.sh}} needle {output}"),
+        format!("rg --follow needle {STEPS}/26"),
+        format!("rg -nL needle {STEPS}/26"),
+        format!("grep -R needle {STEPS}/26"),
+        format!("rg -f /etc/hosts {output}"),
+        format!("rg -f/srv/custom-codex/auth.json {output}"),
+        format!("grep -f /etc/hosts {output}"),
+        format!("rg -z needle {output}"),
+        format!("tail -F {output}"),
+        format!("wc --files0-from={output}"),
+        format!("cat {output} ~/.ssh/id_ed25519"),
+        format!("cat '{output}"),
+    ] {
+        operations.push(command_line(&line)?);
+    }
+    operations.push(OperationKind::TerminalCommand {
+        command: "cat".to_owned(),
+        args: vec!["a b".to_owned(), ">".to_owned(), output],
+    });
+    for operation in &operations {
+        let eval = evaluate_step_operation(operation, true)?;
+        assert_eq!(eval.decision, PermissionDecision::Deny, "{operation:?}");
+        assert_eq!(
+            eval.category,
+            OperationCategory::PersonalCredentialAccess,
+            "{operation:?}"
+        );
+    }
+    Ok(())
+}

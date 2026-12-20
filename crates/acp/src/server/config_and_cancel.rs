@@ -217,6 +217,9 @@ async fn commit_config_candidate(
     {
         session.native_sessions.remove(&lost.runtime_id);
         session.last_announced_model = None;
+        if let Some(perm_mgr) = state.permission_manager() {
+            perm_mgr.revoke_step_outputs(session_id).await;
+        }
     }
     let prev_mode = session.selection.mode.clone();
     let next_mode = candidate_selection.mode.clone();
@@ -411,6 +414,9 @@ pub(super) async fn revoke_workspace_hot(
                 // native session so a queued prompt cannot reuse the old policy.
                 session.native_sessions.clear();
                 session.lifecycle.mark_cancelling();
+                if let Some(perm_mgr) = state.permission_manager() {
+                    perm_mgr.revoke_step_outputs(sid).await;
+                }
                 if let Some(turn) = &session.active_turn {
                     turn.cancelled.send_replace(true);
                     handles.push((

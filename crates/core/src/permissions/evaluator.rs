@@ -8,7 +8,7 @@ use crate::rules::RuleMatch;
 use super::classifier::is_read_only_git_query;
 use super::{
     CanonicalWorkspaceRoot, OperationCategory, OperationKind, PermissionDecision,
-    ProtectedCredentialRoots, TrustScope,
+    ProtectedCredentialRoots, StepOutputScope, TrustScope,
 };
 
 /// Deterministic result of evaluating an [`OperationKind`] under
@@ -62,7 +62,23 @@ impl WorkspacePolicyEvaluator {
         operation: &OperationKind,
         runtime_decision: PermissionDecision,
     ) -> PolicyEvaluation {
-        let (category, base_decision, reason) = self.classify_operation(workspace_root, operation);
+        self.evaluate_with_step_outputs(workspace_root, trust, operation, runtime_decision, None)
+    }
+
+    /// Evaluates `operation` like [`Self::evaluate`], except that reads of the
+    /// caller's own `step_outputs` follow the regular workspace policy instead of
+    /// the unconditional credential block.
+    #[must_use]
+    pub fn evaluate_with_step_outputs(
+        &self,
+        workspace_root: &CanonicalWorkspaceRoot,
+        trust: Option<TrustScope>,
+        operation: &OperationKind,
+        runtime_decision: PermissionDecision,
+        step_outputs: Option<&StepOutputScope>,
+    ) -> PolicyEvaluation {
+        let (category, base_decision, reason) =
+            self.classify_operation(workspace_root, operation, step_outputs);
 
         if is_unconditional_hard_block(category) {
             return denied_evaluation(category, reason, None);
@@ -100,16 +116,17 @@ impl WorkspacePolicyEvaluator {
         &self,
         workspace_root: &CanonicalWorkspaceRoot,
         operation: &OperationKind,
+        step_outputs: Option<&StepOutputScope>,
     ) -> (OperationCategory, PermissionDecision, String) {
         match operation {
             OperationKind::FilesystemRead { path } => {
-                self.classify_filesystem(workspace_root, path, false)
+                self.classify_filesystem(workspace_root, path, false, step_outputs)
             }
             OperationKind::FilesystemWrite { path } => {
-                self.classify_filesystem(workspace_root, path, true)
+                self.classify_filesystem(workspace_root, path, true, None)
             }
             OperationKind::TerminalCommand { command, args } => {
-                self.classify_command(workspace_root, command, args)
+                self.classify_command(workspace_root, command, args, step_outputs)
             }
             OperationKind::McpTool {
                 server_name,

@@ -10,7 +10,7 @@ use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::jsonrpc::JsonRpcError;
 use kat0_nexus_core::permissions::{OperationKind, PermissionDecision};
 use kat0_nexus_core::rules::PermissionRule;
-use kat0_nexus_core::runtime::RuntimeHostMediator;
+use kat0_nexus_core::runtime::{NativeSessionHandle, RuntimeHostMediator};
 use kat0_nexus_core::session::RuntimeId;
 use serde_json::{Value, json};
 use tracing::instrument::WithSubscriber;
@@ -385,5 +385,353 @@ async fn trailing_slash_command_asks_and_only_unanswered_requests_send_a_notice(
             }
         }
     }
+    Ok(())
+}
+
+/// Fake home with the native `agy` sessions `active-1` and `other-2`.
+struct StepOutputFixture {
+    _temp: tempfile::TempDir,
+    home: std::path::PathBuf,
+    root: CanonicalWorkspaceRoot,
+    session_id: SessionId,
+    manager: WorkspacePermissionManager,
+    out_rx: mpsc::Receiver<Value>,
+}
+
+impl StepOutputFixture {
+    async fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?;
+        std::fs::create_dir(home.join("project"))?;
+        let root = CanonicalWorkspaceRoot::new(home.join("project").to_string_lossy())?;
+        let (manager, out_rx) = test_manager(
+            AsyncSqliteStore::open_in_memory().await?,
+            SharedRedactor::default(),
+            ProtectedCredentialRoots::new(Some(home.clone()), Vec::new()),
+            PermissionsConfig::default(),
+        );
+        let fixture = Self {
+            _temp: temp,
+            home,
+            root,
+            session_id: SessionId::new("step-test")?,
+            manager,
+            out_rx,
+        };
+        for (path, content) in [
+            (fixture.step("active-1", "26/output.txt"), "truncated tail"),
+            (fixture.step("other-2", "1/output.txt"), "other session"),
+            (
+                fixture.step("active-1", "../logs/transcript.jsonl"),
+                "transcript",
+            ),
+            (fixture.home_path(".gemini/oauth_creds.json"), "oauth"),
+            (fixture.home_path(".gemini/config/mcp_config.json"), "mcp"),
+            (fixture.home_path(".ssh/id_ed25519"), "key"),
+        ] {
+            let path = std::path::PathBuf::from(path);
+            std::fs::create_dir_all(path.parent().ok_or("missing parent")?)?;
+            std::fs::write(path, content)?;
+        }
+        fixture.trust(&fixture.session_id).await;
+        fixture.bind("antigravity", "active-1").await?;
+        Ok(fixture)
+    }
+
+    fn home_path(&self, relative: &str) -> String {
+        self.home.join(relative).to_string_lossy().into_owned()
+    }
+
+    fn step(&self, native_session: &str, output: &str) -> String {
+        self.home_path(&format!(
+            ".gemini/antigravity-cli/brain/{native_session}/.system_generated/steps/{output}"
+        ))
+    }
+
+    async fn trust(&self, session_id: &SessionId) {
+        self.manager
+            .session_trusts
+            .write()
+            .await
+            .insert((session_id.clone(), self.root.clone()), TrustScope::Session);
+    }
+
+    async fn bind(
+        &self,
+        runtime: &str,
+        native_session: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let native_session = NativeSessionHandle {
+            runtime_id: RuntimeId::new(runtime)?,
+            native_session_id: native_session.to_owned(),
+        };
+        self.manager
+            .bind_step_outputs(&self.session_id, &native_session)
+            .await;
+        Ok(())
+    }
+
+    /// Authorizes `operation`, approving its dialog after running `before_answer`.
+    async fn authorize(
+        &mut self,
+        session_id: &SessionId,
+        runtime: &str,
+        operation: OperationKind,
+        before_answer: impl AsyncFnOnce(&WorkspacePermissionManager) -> io::Result<()>,
+    ) -> Result<(PermissionDecision, bool), Box<dyn std::error::Error>> {
+        let Self {
+            manager,
+            out_rx,
+            root,
+            ..
+        } = self;
+        let mut authorization = manager.authorize_operation(
+            session_id.clone(),
+            root.clone(),
+            RuntimeId::new(runtime)?,
+            operation,
+            PermissionDecision::Allow,
+        );
+        let decision = tokio::select! {
+            biased;
+            decision = &mut authorization => decision?,
+            Some(request) = out_rx.recv() => {
+                if request["method"] == "session/request_permission" {
+                    before_answer(manager).await?;
+                    manager.rpc.resolve_response(
+                        request["id"].clone(),
+                        Some(json!({"outcome": {"outcome": "selected", "optionId": "allow_once"}})),
+                        None,
+                    );
+                    let decision = authorization.await?;
+                    while out_rx.try_recv().is_ok() {}
+                    return Ok((decision, true));
+                }
+                authorization.await?
+            }
+        };
+        let notice = out_rx.try_recv();
+        if let Ok(notice) = &notice {
+            let text = notice["params"]["update"]["content"]["text"].as_str();
+            assert!(
+                text.is_some_and(|text| text.contains("personal_credential_access")),
+                "{text:?}"
+            );
+        }
+        Ok((decision, false))
+    }
+
+    async fn assert_blocked(
+        &mut self,
+        runtime: &str,
+        operation: OperationKind,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let label = format!("{runtime}: {operation:?}");
+        let session_id = self.session_id.clone();
+        let outcome = self
+            .authorize(&session_id, runtime, operation, async |_| Ok(()))
+            .await?;
+        assert_eq!(outcome, (PermissionDecision::Deny, false), "{label}");
+        Ok(())
+    }
+
+    async fn assert_asks(
+        &mut self,
+        operation: OperationKind,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let label = format!("{operation:?}");
+        let session_id = self.session_id.clone();
+        let outcome = self
+            .authorize(&session_id, "antigravity", operation, async |_| Ok(()))
+            .await?;
+        assert_eq!(outcome, (PermissionDecision::Allow, true), "{label}");
+        Ok(())
+    }
+}
+
+fn read_operation(path: &str) -> OperationKind {
+    OperationKind::FilesystemRead {
+        path: path.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn agy_reads_only_the_step_outputs_of_its_active_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = StepOutputFixture::new().await?;
+    let output = fixture.step("active-1", "26/output.txt");
+    fixture.assert_asks(read_operation(&output)).await?;
+    fixture
+        .assert_asks(command(&format!("rg -n \"tail|head\" {output}")))
+        .await?;
+
+    let ssh_link = fixture.step("active-1", "26/ssh.txt");
+    let other_link = fixture.step("active-1", "26/other.txt");
+    std::os::unix::fs::symlink(fixture.home_path(".ssh/id_ed25519"), &ssh_link)?;
+    std::os::unix::fs::symlink(fixture.step("other-2", "1/output.txt"), &other_link)?;
+    for path in [
+        fixture.home_path(".gemini/oauth_creds.json"),
+        fixture.home_path(".gemini/config/mcp_config.json"),
+        fixture.step("other-2", "1/output.txt"),
+        fixture.step("active-1", "../logs/transcript.jsonl"),
+        fixture.step("active-1", "../../oauth_creds.json"),
+        fixture.step("active-1", "26/missing.txt"),
+        ssh_link,
+        other_link,
+    ] {
+        fixture
+            .assert_blocked("antigravity", read_operation(&path))
+            .await?;
+        fixture
+            .assert_blocked("antigravity", command(&format!("rg 'a|b' {path}")))
+            .await?;
+    }
+    for operation in [
+        OperationKind::FilesystemWrite {
+            path: output.clone(),
+        },
+        command(&format!("echo x > {output}")),
+        command(&format!("rm -f {output}")),
+    ] {
+        fixture.assert_blocked("antigravity", operation).await?;
+    }
+    fixture
+        .assert_blocked("codex", read_operation(&output))
+        .await
+}
+
+#[tokio::test]
+async fn step_outputs_are_not_shared_and_end_with_the_native_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = StepOutputFixture::new().await?;
+    let output = fixture.step("active-1", "26/output.txt");
+    let other_session = SessionId::new("other-logical")?;
+    fixture.trust(&other_session).await;
+    let outcome = fixture
+        .authorize(
+            &other_session,
+            "antigravity",
+            read_operation(&output),
+            async |_| Ok(()),
+        )
+        .await?;
+    assert_eq!(outcome, (PermissionDecision::Deny, false));
+
+    fixture.bind("antigravity", "other-2").await?;
+    fixture
+        .assert_blocked("antigravity", read_operation(&output))
+        .await?;
+    let replacement = fixture.step("other-2", "1/output.txt");
+    fixture.assert_asks(read_operation(&replacement)).await?;
+
+    for (runtime, native_session) in [("codex", "active-1"), ("antigravity", "../active-1")] {
+        fixture.bind("antigravity", "active-1").await?;
+        fixture.bind(runtime, native_session).await?;
+        fixture
+            .assert_blocked("antigravity", read_operation(&output))
+            .await?;
+    }
+
+    fixture.bind("antigravity", "active-1").await?;
+    let session_id = fixture.session_id.clone();
+    fixture.manager.clear_session_trust(&session_id).await;
+    fixture.trust(&session_id).await;
+    fixture
+        .assert_blocked("antigravity", read_operation(&output))
+        .await
+}
+
+#[tokio::test]
+async fn step_outputs_are_verified_again_after_the_dialog() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut fixture = StepOutputFixture::new().await?;
+    let session_id = fixture.session_id.clone();
+    let output = fixture.step("active-1", "26/output.txt");
+    let key = fixture.home_path(".ssh/id_ed25519");
+
+    let revoked = fixture
+        .authorize(
+            &session_id,
+            "antigravity",
+            read_operation(&output),
+            async |manager| {
+                manager.revoke_step_outputs(&session_id).await;
+                Ok(())
+            },
+        )
+        .await?;
+    assert_eq!(revoked, (PermissionDecision::Deny, true));
+
+    fixture.bind("antigravity", "active-1").await?;
+    let swapped = fixture
+        .authorize(
+            &session_id,
+            "antigravity",
+            command(&format!("rg 'a|b' {output}")),
+            async |_| {
+                std::fs::remove_file(&output)?;
+                std::os::unix::fs::symlink(&key, &output)
+            },
+        )
+        .await?;
+    assert_eq!(swapped, (PermissionDecision::Deny, true));
+    Ok(())
+}
+
+#[tokio::test]
+async fn step_output_reads_cannot_leave_their_directory() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut fixture = StepOutputFixture::new().await?;
+    let output = fixture.step("active-1", "26/output.txt");
+    let StepOutputFixture {
+        manager,
+        out_rx,
+        root,
+        session_id,
+        ..
+    } = &mut fixture;
+    let approve = async {
+        let request = out_rx.recv().await.ok_or("missing request")?;
+        manager.rpc.resolve_response(
+            request["id"].clone(),
+            Some(json!({"outcome": {"outcome": "selected", "optionId": "allow_once"}})),
+            None,
+        );
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let agy = RuntimeId::new("antigravity")?;
+    let (content, approved) = tokio::join!(
+        manager.read_file(session_id.clone(), root.clone(), agy.clone(), output),
+        approve
+    );
+    approved?;
+    assert_eq!(content?, "truncated tail");
+
+    let scope = manager
+        .step_output_scope(session_id, &agy)
+        .await
+        .ok_or("missing scope")?;
+    let directory = std::path::PathBuf::from(scope.directory());
+    std::os::unix::fs::symlink(
+        "../../../../other-2/.system_generated/steps/1/output.txt",
+        directory.join("26/alias.txt"),
+    )?;
+    assert!(directory.join("26/alias.txt").is_file());
+    assert!(
+        manager
+            .read_step_output(&scope, "26/alias.txt")
+            .await
+            .is_err()
+    );
+
+    let moved = directory.with_file_name("moved");
+    std::fs::rename(&directory, &moved)?;
+    std::os::unix::fs::symlink(&moved, &directory)?;
+    assert!(
+        manager
+            .read_step_output(&scope, "26/output.txt")
+            .await
+            .is_err()
+    );
     Ok(())
 }

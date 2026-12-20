@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 
+use super::StepOutputScope;
+
 /// Validated canonical workspace root string (normalized by the caller).
 ///
 /// # Examples
@@ -242,6 +244,13 @@ impl ProtectedCredentialRoots {
             !self.is_system_or_home_root(root)
                 && path_starts_with(Path::new(workspace.as_str()), root)
         })
+    }
+
+    /// Builds the read-only scope of the step outputs written by the native `agy`
+    /// session `native_session_id`, or `None` when it cannot be named safely.
+    #[must_use]
+    pub fn step_output_scope(&self, native_session_id: &str) -> Option<StepOutputScope> {
+        StepOutputScope::new(self.home.as_deref()?, native_session_id)
     }
 
     /// Tests a literal absolute, home-relative (`~/`), or workspace-relative filesystem path.

@@ -4,8 +4,8 @@
 
 use super::paths::{looks_like_outside_path, path_token_separator, targets_agent_control_files};
 use super::{
-    CanonicalWorkspaceRoot, OperationCategory, PermissionDecision, WorkspacePolicyEvaluator,
-    targets_git_metadata,
+    CanonicalWorkspaceRoot, OperationCategory, PermissionDecision, StepOutputScope,
+    WorkspacePolicyEvaluator, targets_git_metadata,
 };
 
 type Classification = (OperationCategory, PermissionDecision, String);
@@ -186,8 +186,10 @@ impl WorkspacePolicyEvaluator {
         workspace_root: &CanonicalWorkspaceRoot,
         raw_path: &str,
         is_write: bool,
+        step_outputs: Option<&StepOutputScope>,
     ) -> Classification {
-        if let Some(blocked) = self.classify_blocked_filesystem(workspace_root, raw_path, is_write)
+        if let Some(blocked) =
+            self.classify_blocked_filesystem(workspace_root, raw_path, is_write, step_outputs)
         {
             return blocked;
         }
@@ -233,6 +235,7 @@ impl WorkspacePolicyEvaluator {
         workspace_root: &CanonicalWorkspaceRoot,
         raw_path: &str,
         is_write: bool,
+        step_outputs: Option<&StepOutputScope>,
     ) -> Option<Classification> {
         if raw_path.is_empty() || raw_path.contains('\0') {
             return Some((
@@ -241,9 +244,12 @@ impl WorkspacePolicyEvaluator {
                 "invalid empty or NUL filesystem path".to_owned(),
             ));
         }
-        if self
-            .credential_roots
-            .protects_path(workspace_root, raw_path)
+        let reads_step_output = !is_write
+            && step_outputs.is_some_and(|scope| scope.relative_output(raw_path).is_some());
+        if !reads_step_output
+            && self
+                .credential_roots
+                .protects_path(workspace_root, raw_path)
         {
             return Some((
                 OperationCategory::PersonalCredentialAccess,
@@ -266,6 +272,7 @@ impl WorkspacePolicyEvaluator {
         workspace_root: &CanonicalWorkspaceRoot,
         command: &str,
         args: &[String],
+        step_outputs: Option<&StepOutputScope>,
     ) -> Classification {
         let Some(base_cmd) = executable_base_name(command, args) else {
             return (
@@ -275,7 +282,7 @@ impl WorkspacePolicyEvaluator {
             );
         };
         if let Some(blocked) =
-            self.classify_command_hard_blocks(workspace_root, base_cmd, command, args)
+            self.classify_command_hard_blocks(workspace_root, base_cmd, command, args, step_outputs)
         {
             return blocked;
         }
@@ -303,6 +310,7 @@ impl WorkspacePolicyEvaluator {
         base_cmd: &str,
         command: &str,
         args: &[String],
+        step_outputs: Option<&StepOutputScope>,
     ) -> Option<Classification> {
         // 1. Privilege escalation is denied unconditionally (even inside shell strings or args).
         if command
@@ -321,14 +329,9 @@ impl WorkspacePolicyEvaluator {
                 format!("privilege escalation via '{base_cmd}' is denied by default"),
             ));
         }
-        // 2. Any reference to personal credential directories/files is denied unconditionally.
-        if self
-            .credential_roots
-            .protects_argument(workspace_root, command)
-            || args
-                .iter()
-                .any(|arg| self.credential_roots.protects_argument(workspace_root, arg))
-        {
+        // 2. Any reference to personal credential directories/files is denied unconditionally,
+        //    except for reads of the caller's own step outputs.
+        if self.command_targets_credentials(workspace_root, command, args, step_outputs) {
             return Some((
                 OperationCategory::PersonalCredentialAccess,
                 PermissionDecision::Deny,
@@ -346,6 +349,22 @@ impl WorkspacePolicyEvaluator {
             ));
         }
         None
+    }
+
+    fn command_targets_credentials(
+        &self,
+        workspace_root: &CanonicalWorkspaceRoot,
+        command: &str,
+        args: &[String],
+        step_outputs: Option<&StepOutputScope>,
+    ) -> bool {
+        let is_protected = |arg: &str| self.credential_roots.protects_argument(workspace_root, arg);
+        if !is_protected(command) && !args.iter().any(|arg| is_protected(arg)) {
+            return false;
+        }
+        step_outputs
+            .and_then(|scope| scope.read_only_query(command, args))
+            .is_none_or(|query| query.other_words.iter().any(|word| is_protected(word)))
     }
 
     fn classify_restricted_command(

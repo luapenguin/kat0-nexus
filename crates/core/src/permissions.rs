@@ -11,6 +11,7 @@
 mod classifier;
 mod evaluator;
 mod paths;
+mod step_outputs;
 #[cfg(test)]
 mod tests;
 
@@ -26,6 +27,7 @@ pub use paths::{
     CanonicalWorkspaceRoot, LinkedGitWorktree, MAX_ADDITIONAL_ROOTS, ProtectedCredentialRoots,
     WorkspaceRootSet, targets_git_metadata, targets_personal_credentials,
 };
+pub use step_outputs::StepOutputScope;
 
 /// Scope of explicit user trust granted to a canonical workspace root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
