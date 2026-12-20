@@ -4,6 +4,9 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+### Added
+- Start each reply with a short label naming the agent and model that produced it, also when a session is reopened. The label is never stored or sent to a runtime, and `session.announce_active_model = false` hides it.
+
 ### Fixed
 - Close unfinished tool calls and terminal streams before returning a prompt result, and prevent automatic replay after potentially effectful work.
 - Use Codex-reported token counts and context windows, and preserve the cause of failed or interrupted turns.

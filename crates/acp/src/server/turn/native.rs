@@ -33,6 +33,8 @@ use crate::errors::{core_to_rpc, core_to_rpc_with_config, runtime_login_command}
 use crate::terminal_stream::{MEDIATED_TERMINAL_CONTEXT, MediatedTerminalContext};
 use crate::updates::emit_notice_if_supported;
 
+use super::super::response_label::{PendingLabel, format_response_label};
+use super::super::session_handlers::ensure_catalog;
 use super::super::state::{ActiveTurn, AnnouncedSessionState, ServerState};
 use super::delivery::{DeliveryFailure, TurnDelivery};
 use super::handoff::{HandoffBuildRequest, build_handoff_if_needed, persist_handoff_event};
@@ -42,6 +44,8 @@ use super::sink::{TurnActivityTracker, TurnSinkContext, make_turn_sink};
 pub(super) struct PreparedNativeSession {
     pub(super) native_session: NativeSessionHandle,
     pub(super) verified_by_runtime: bool,
+    /// Model the runtime session is set to, as recorded for the turn.
+    pub(super) effective_model_id: String,
     pub(super) effective_reasoning: Option<String>,
     pub(super) effective_mode: Option<String>,
 }
@@ -60,6 +64,7 @@ pub(super) struct TurnExecutionRequest<'a> {
     pub(super) active_workspace: Option<&'a WorkspaceSnapshot>,
     pub(super) user_prompt_event_id: EventId,
     pub(super) stream_message_id: String,
+    pub(super) label: PendingLabel,
     pub(super) prompt_text: String,
     pub(super) prompt_images: Arc<[PromptImage]>,
     pub(super) prompt_resources: Arc<[PromptResource]>,
@@ -230,6 +235,9 @@ async fn start_and_configure_native_session(
         .await
         .ok();
     let verified = confirmed.as_ref().is_some_and(|c| c.verified_by_runtime);
+    let effective_model_id = confirmed
+        .as_ref()
+        .map_or_else(|| plan.model.model_id.clone(), |c| c.model_id.clone());
     let eff_reasoning = confirmed
         .as_ref()
         .filter(|c| c.verified_by_runtime)
@@ -243,6 +251,7 @@ async fn start_and_configure_native_session(
     Ok(PreparedNativeSession {
         native_session: started,
         verified_by_runtime: verified,
+        effective_model_id,
         effective_reasoning: eff_reasoning,
         effective_mode: eff_mode,
     })
@@ -305,6 +314,7 @@ pub(super) async fn ensure_or_reconstruct_native_session(
             Ok(PreparedNativeSession {
                 native_session: handle,
                 verified_by_runtime: confirmed.verified_by_runtime,
+                effective_model_id: confirmed.model_id,
                 effective_reasoning: eff_reasoning,
                 effective_mode: eff_mode,
             })
@@ -440,6 +450,25 @@ pub(super) async fn emit_model_banner_if_changed(
     }
 }
 
+/// Builds the label of the turn, or an empty one when announcements are disabled.
+pub(super) async fn turn_response_label(
+    state: &Arc<ServerState>,
+    runtime_id: &RuntimeId,
+    effective_model_id: &str,
+    turn_redactor: &SecretRedactor,
+) -> PendingLabel {
+    if !state.config.session.announce_active_model {
+        return PendingLabel::default();
+    }
+    let catalog = ensure_catalog(state).await;
+    PendingLabel::new(format_response_label(
+        &catalog,
+        runtime_id,
+        Some(effective_model_id),
+        turn_redactor,
+    ))
+}
+
 fn format_active_model_banner(
     previous: Option<&AnnouncedSessionState>,
     runtime_id: &RuntimeId,
@@ -507,6 +536,7 @@ async fn run_turn_delivering_updates(
         req.out_tx.clone(),
         req.session_id,
         req.stream_message_id.clone(),
+        req.label.clone(),
         limits,
         redactor,
     );

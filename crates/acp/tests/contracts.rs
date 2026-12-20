@@ -11,6 +11,7 @@ mod contracts {
     pub(crate) mod permissions;
     pub(crate) mod persistence;
     pub(crate) mod resilience;
+    pub(crate) mod response_label;
     pub(crate) mod streaming;
     pub(crate) mod subagents_multiroot;
     pub(crate) mod terminal_elicitation;

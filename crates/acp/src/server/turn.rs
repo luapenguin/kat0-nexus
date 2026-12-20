@@ -38,7 +38,7 @@ use self::handoff::{HandoffBuildRequest, build_handoff_if_needed, persist_handof
 use self::native::{
     ExecutedTurn, PrepareNativeSessionRequest, TurnExecutionRequest, emit_model_banner_if_changed,
     emit_runtime_turn_error_notice, ensure_or_reconstruct_native_session,
-    run_turn_with_single_reconstruction, set_active_turn,
+    run_turn_with_single_reconstruction, set_active_turn, turn_response_label,
 };
 use self::persist::{
     TurnOutcomePersistence, capture_and_record_workspace_drift, emit_turn_usage_update,
@@ -291,6 +291,14 @@ async fn execute_reserved_prompt(
     )
     .await;
 
+    let label = turn_response_label(
+        state,
+        &plan.model.runtime_id,
+        &prepared.effective_model_id,
+        &turn_redactor,
+    )
+    .await;
+
     // 5. Execute turn with conservative single reconstruction on NativeSessionLost.
     let prompt_images: Arc<[PromptImage]> = Arc::from(payload.images);
     let prompt_resources: Arc<[PromptResource]> = Arc::from(payload.resources);
@@ -309,6 +317,7 @@ async fn execute_reserved_prompt(
             active_workspace: active_workspace.as_ref(),
             user_prompt_event_id: user_prompt_event.event_id,
             stream_message_id,
+            label,
             prompt_text: payload.text,
             prompt_images,
             prompt_resources,

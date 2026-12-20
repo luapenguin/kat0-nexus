@@ -33,6 +33,7 @@ use crate::errors::core_to_rpc;
 use crate::updates::{build_ephemeral_notice, emit_usage_update};
 
 use super::prompt_content::{canonicalize_cwd, random_id_nonce};
+use super::response_label::{format_response_label, has_visible_text};
 use super::state::{LogicalSessionState, ServerState};
 
 enum InitialConfigVal {
@@ -346,18 +347,37 @@ pub(super) async fn handle_session_new(
 }
 
 async fn replay_persisted_events(
+    state: &ServerState,
+    catalog: &UnifiedCatalog,
     out_tx: &mpsc::Sender<Value>,
     session_id: &SessionId,
     events: Vec<SessionEvent>,
 ) {
+    let label_redactor = state
+        .config
+        .session
+        .announce_active_model
+        .then(|| state.redactor.snapshot());
     for event in events {
         let update = match event.kind {
             EventKind::UserPrompt => Some(SessionUpdate::UserMessageChunk(ContentChunk::new(
                 ContentBlock::Text(TextContent::new(event.content)),
             ))),
-            EventKind::AssistantMessage => Some(SessionUpdate::AgentMessageChunk(
-                ContentChunk::new(ContentBlock::Text(TextContent::new(event.content))),
-            )),
+            EventKind::AssistantMessage => {
+                let mut text = event.content;
+                if let Some(redactor) = &label_redactor
+                    && has_visible_text(&text)
+                {
+                    let model_id = event.model_id.as_deref();
+                    text.insert_str(
+                        0,
+                        &format_response_label(catalog, &event.runtime_id, model_id, redactor),
+                    );
+                }
+                Some(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                    ContentBlock::Text(TextContent::new(text)),
+                )))
+            }
             _ => None,
         };
         if let Some(update) = update {
@@ -428,6 +448,8 @@ pub(super) async fn handle_session_load(
         })?;
     crate::session_lifecycle::verify_session_workspace_root(&summary, &cwd)?;
 
+    // The replayed labels need the model names before the history is sent.
+    let catalog = ensure_catalog(state).await;
     let mut pages = state
         .store
         .event_pages(session_id.clone(), None)
@@ -438,7 +460,7 @@ pub(super) async fn handle_session_load(
         .await
         .map_err(|err| core_to_rpc(&err, &state.redactor))?
     {
-        replay_persisted_events(out_tx, &session_id, events).await;
+        replay_persisted_events(state, &catalog, out_tx, &session_id, events).await;
     }
 
     let persisted_runtime_sessions = state
@@ -450,7 +472,6 @@ pub(super) async fn handle_session_load(
 
     bind_session_services(state, &session_id, &root_set).await;
 
-    let catalog = ensure_catalog(state).await;
     let negotiated_caps = *state.client_capabilities.read().await;
     let (config_options, active_model) = {
         let mut sessions = state.sessions.lock().await;

@@ -559,6 +559,7 @@ fn sanitize_tool_diff(
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::response_label::PendingLabel;
     use super::super::delivery::DeliveryFailure;
     use super::*;
     use tokio::sync::mpsc;
@@ -577,6 +578,7 @@ mod tests {
                 tx.clone(),
                 &sid,
                 "message".to_owned(),
+                PendingLabel::default(),
                 limits,
                 &redactor,
             );
@@ -654,6 +656,7 @@ mod tests {
             tx,
             &sid,
             "message".to_owned(),
+            PendingLabel::default(),
             limits,
             &redactor,
         );
@@ -760,6 +763,7 @@ mod tests {
             tx,
             &sid,
             "message".to_owned(),
+            PendingLabel::default(),
             limits,
             &redactor,
         );
