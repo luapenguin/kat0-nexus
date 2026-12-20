@@ -350,6 +350,8 @@ async fn stage6_subagents_cap_privilege_intersection_and_cascading_cancel_close(
         .set_workspace_trust(canon_a.clone(), TrustScope::Persistent, 1_000)
         .await?;
 
+    let relocated = std::path::Path::new(canon_a.as_str()).join("agent-config");
+    std::fs::create_dir(&relocated)?;
     let server = build_test_server(
         cfg,
         store.clone(),
@@ -357,7 +359,11 @@ async fn stage6_subagents_cap_privilege_intersection_and_cascading_cancel_close(
         SecretRedactor::new(),
         false,
     )
-    .await?;
+    .await?
+    .with_external_agent_paths(
+        kat0_nexus_core::permissions::ProtectedCredentialRoots::new(None, vec![relocated.clone()]),
+        relocated.join("config.toml"),
+    )?;
 
     let perm_prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let perm_cb = Arc::clone(&perm_prompts);
@@ -406,6 +412,22 @@ async fn stage6_subagents_cap_privilege_intersection_and_cascading_cancel_close(
         .read_until_response(escape_spawn_id, DEFAULT_IO_TIMEOUT)
         .await?;
     assert_eq!(escape_resp["error"]["code"], ERR_INVALID_PARAMS);
+
+    let protected_spawn = client
+        .send_request_raw(
+            "_nexus/subagent/spawn",
+            json!({ "parentSessionId": parent_id, "cwd": relocated }),
+        )
+        .await?;
+    let (protected_resp, _) = client
+        .read_until_response(protected_spawn, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert_eq!(protected_resp["error"]["code"], ERR_INVALID_PARAMS);
+    assert!(
+        protected_resp["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("protected credential directory"))
+    );
 
     // Spawn subagent #1 -> emits `subagent_update` + `ToolCallContent::Session`.
     let sub1_req = client

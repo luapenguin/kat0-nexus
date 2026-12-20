@@ -158,8 +158,13 @@ fn extract_codex_file_operations(params: &Value) -> Vec<OperationKind> {
         }
     }
     if let Some(changes) = params.get("fileChanges").and_then(Value::as_object) {
-        for path in changes.keys() {
+        for (path, change) in changes {
             ops.push(OperationKind::FilesystemWrite { path: path.clone() });
+            if let Some(destination) = change.get("move_path").and_then(Value::as_str) {
+                ops.push(OperationKind::FilesystemWrite {
+                    path: destination.to_owned(),
+                });
+            }
         }
     }
     ops
@@ -168,6 +173,24 @@ fn extract_codex_file_operations(params: &Value) -> Vec<OperationKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_patch_rename_checks_both_paths() {
+        let operations = extract_codex_file_operations(&json!({
+            "fileChanges": {
+                "notes.md": {"type": "update", "move_path": ".claude/hooks/notes.md"}
+            }
+        }));
+        assert_eq!(operations.len(), 2);
+        for (operation, expected) in operations
+            .iter()
+            .zip(["notes.md", ".claude/hooks/notes.md"])
+        {
+            assert!(
+                matches!(operation, OperationKind::FilesystemWrite { path } if path == expected)
+            );
+        }
+    }
 
     #[test]
     fn stage1_codex_keeps_shell_metachars_unsplit() {

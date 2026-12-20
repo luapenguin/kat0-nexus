@@ -2,6 +2,8 @@
 
 //! Canonical workspace roots and protected path checks.
 
+use std::path::{Component, Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
@@ -211,6 +213,152 @@ pub fn targets_git_metadata(path: &str) -> bool {
         .any(|segment| segment.eq_ignore_ascii_case(".git"))
 }
 
+/// Resolved runtime configuration roots and the user's home directory.
+#[derive(Debug, Clone, Default)]
+pub struct ProtectedCredentialRoots {
+    home: Option<PathBuf>,
+    roots: Vec<PathBuf>,
+}
+
+impl ProtectedCredentialRoots {
+    /// Stores absolute configuration paths already resolved by the caller.
+    #[must_use]
+    pub fn new(home: Option<PathBuf>, roots: Vec<PathBuf>) -> Self {
+        Self {
+            home: home.map(|path| normalize_lexical_path(&path)),
+            roots: roots
+                .into_iter()
+                .map(|path| normalize_lexical_path(&path))
+                .collect(),
+        }
+    }
+
+    /// Reports whether a configuration root is the workspace and must use file-level protection.
+    #[must_use]
+    pub fn overlaps_workspace(&self, workspace: &CanonicalWorkspaceRoot) -> bool {
+        self.roots.iter().any(|root| {
+            !self.is_system_or_home_root(root) && same_path(Path::new(workspace.as_str()), root)
+        })
+    }
+
+    /// Tests a literal absolute or workspace-relative filesystem path.
+    #[must_use]
+    pub fn protects_path(&self, workspace: &CanonicalWorkspaceRoot, raw: &str) -> bool {
+        if targets_personal_credentials(raw) {
+            return true;
+        }
+        if self.roots.is_empty() {
+            return false;
+        }
+        let input = Path::new(raw);
+        let base = Path::new(workspace.as_str());
+        let absolute = if input.is_absolute() {
+            normalize_lexical_path(input)
+        } else {
+            normalize_lexical_path(&base.join(input))
+        };
+        self.roots.iter().any(|root| {
+            path_starts_with(&absolute, root)
+                && ((!self.is_system_or_home_root(root) && !same_path(base, root))
+                    || absolute.file_name().is_some_and(|name| {
+                        let name = name.to_string_lossy().to_ascii_lowercase();
+                        is_agent_credential_name(&name)
+                    }))
+        })
+    }
+
+    /// Tests a command or argument, including quoted and flag-value path references.
+    #[must_use]
+    pub fn protects_argument(&self, workspace: &CanonicalWorkspaceRoot, raw: &str) -> bool {
+        self.protects_path(workspace, raw)
+            || raw
+                .split(path_token_separator)
+                .filter(|token| !token.is_empty())
+                .any(|token| self.protects_path(workspace, token))
+    }
+
+    fn is_system_or_home_root(&self, root: &Path) -> bool {
+        root.parent().is_none()
+            || self
+                .home
+                .as_deref()
+                .is_some_and(|home| path_starts_with(home, root))
+    }
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::CurDir => {}
+            part => normalized.push(part.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn same_path(path: &Path, root: &Path) -> bool {
+    path_starts_with(path, root) && path.components().count() == root.components().count()
+}
+
+fn path_starts_with(path: &Path, root: &Path) -> bool {
+    let mut components = path.components();
+    root.components().all(|part| {
+        components
+            .next()
+            .is_some_and(|candidate| candidate.as_os_str().eq_ignore_ascii_case(part.as_os_str()))
+    })
+}
+
+fn path_token_separator(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '=' | '\'' | '"' | ';' | '|' | '&' | '(' | ')' | '`' | '<' | '>'
+        )
+}
+
+fn is_agent_credential_name(name: &str) -> bool {
+    is_named_file_or_backup(name, "auth.json") || is_common_credential_name(name)
+}
+
+fn is_common_credential_name(name: &str) -> bool {
+    ["credentials.json", ".credentials.json", ".claude.json"]
+        .iter()
+        .any(|base| is_named_file_or_backup(name, base))
+}
+
+fn is_named_file_or_backup(name: &str, base: &str) -> bool {
+    name == base
+        || name
+            .strip_prefix(base)
+            .is_some_and(|suffix| suffix.starts_with(['.', '~']))
+}
+
+pub(super) fn targets_agent_control_files(path: &str) -> bool {
+    let normalized = path.to_ascii_lowercase();
+    let mut components = normalized
+        .split(['/', '\\'])
+        .filter(|part| !matches!(*part, "" | "."));
+    while let Some(part) = components.next() {
+        if part == ".mcp.json" {
+            return true;
+        }
+        if part == ".claude"
+            && components.clone().next().is_none_or(|child| {
+                matches!(child, "hooks" | "commands" | "agents")
+                    || (child.starts_with("settings") && child.ends_with(".json"))
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` when `raw` references well-known personal credential paths
 /// (`~/.ssh`, `~/.gnupg`, `~/.codex`, `~/.gemini`, `~/.aws`, `~/.kube`,
 /// `~/.netrc`, `/etc/shadow`, `~/.config/kat0-nexus`, etc.).
@@ -219,10 +367,7 @@ pub fn targets_personal_credentials(raw: &str) -> bool {
     let normalized = raw.to_ascii_lowercase();
     credential_path_components(&normalized)
         || normalized
-            .split(|c: char| {
-                c.is_whitespace()
-                    || matches!(c, '=' | '\'' | '"' | ';' | '|' | '&' | '(' | ')' | '`')
-            })
+            .split(path_token_separator)
             .any(credential_path_components)
 }
 
@@ -245,14 +390,15 @@ fn credential_path_components(path: &str) -> bool {
                 | ".npmrc"
                 | "id_rsa"
                 | "id_ed25519"
-                | "credentials.json"
                 | ".env"
                 | "kat0-nexus.toml"
                 | "kat0-nexus.db"
                 | "kat0-nexus.db-wal"
                 | "kat0-nexus.db-shm"
-        ) || (component.starts_with(".env.")
-            && !matches!(component, ".env.example" | ".env.sample" | ".env.template"))
+        ) || is_common_credential_name(component)
+            || (previous == ".claude" && is_agent_credential_name(component))
+            || (component.starts_with(".env.")
+                && !matches!(component, ".env.example" | ".env.sample" | ".env.template"))
             || component.ends_with(".pem")
             || component.ends_with(".key")
             || (previous == "etc" && matches!(component, "shadow" | "sudoers"))

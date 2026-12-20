@@ -15,7 +15,7 @@ use std::time::Duration;
 use cap_std::fs::Dir;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::permissions::{
-    CanonicalWorkspaceRoot, git_read_subcommand, targets_git_metadata, targets_personal_credentials,
+    CanonicalWorkspaceRoot, ProtectedCredentialRoots, git_read_subcommand, targets_git_metadata,
 };
 use kat0_nexus_core::runtime::MediatedCommandOutput;
 use tokio::sync::mpsc;
@@ -34,6 +34,7 @@ pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 pub struct WorkspaceSandbox {
     root: CanonicalWorkspaceRoot,
     dir: Dir,
+    credential_roots: ProtectedCredentialRoots,
 }
 
 impl std::fmt::Debug for WorkspaceSandbox {
@@ -47,6 +48,14 @@ impl std::fmt::Debug for WorkspaceSandbox {
 impl WorkspaceSandbox {
     /// Opens an already-canonicalized workspace directory as a capability root.
     pub fn open(root: CanonicalWorkspaceRoot) -> Result<Self, CoreError> {
+        Self::open_with_credential_roots(root, ProtectedCredentialRoots::default())
+    }
+
+    /// Opens a workspace with the resolved personal credential roots blocked.
+    pub fn open_with_credential_roots(
+        root: CanonicalWorkspaceRoot,
+        credential_roots: ProtectedCredentialRoots,
+    ) -> Result<Self, CoreError> {
         let dir =
             Dir::open_ambient_dir(root.as_str(), cap_std::ambient_authority()).map_err(|err| {
                 CoreError::PermissionDenied(format!(
@@ -54,7 +63,11 @@ impl WorkspaceSandbox {
                     root.as_str()
                 ))
             })?;
-        Ok(Self { root, dir })
+        Ok(Self {
+            root,
+            dir,
+            credential_roots,
+        })
     }
 
     /// Returns the canonical workspace root bound to this sandbox.
@@ -93,48 +106,6 @@ impl WorkspaceSandbox {
         Ok(())
     }
 
-    /// Rejects any symlink component along `rel` (including the final target) and
-    /// re-checks canonicalized paths against protected Git metadata and personal
-    /// credential paths so intra-workspace symlinks cannot bypass write blocks.
-    fn reject_symlink_and_protected_write_target(&self, rel: &Path) -> Result<(), CoreError> {
-        let mut prefix = PathBuf::new();
-        for comp in rel.components() {
-            prefix.push(comp);
-            if let Ok(meta) = self.dir.symlink_metadata(&prefix)
-                && meta.file_type().is_symlink()
-            {
-                return Err(CoreError::PermissionDenied(format!(
-                    "sandbox refused writing through symlink component '{}'",
-                    prefix.display()
-                )));
-            }
-        }
-
-        if let Ok(canon) = self.dir.canonicalize(rel) {
-            let canon_str = canon.to_string_lossy();
-            if targets_git_metadata(&canon_str) || targets_personal_credentials(&canon_str) {
-                return Err(CoreError::PermissionDenied(format!(
-                    "sandbox refused writing protected target '{}'",
-                    rel.display()
-                )));
-            }
-        } else if let Some(parent) = rel.parent()
-            && !parent.as_os_str().is_empty()
-            && let Ok(canon_parent) = self.dir.canonicalize(parent)
-            && let Some(file_name) = rel.file_name()
-        {
-            let resolved = canon_parent.join(file_name);
-            let resolved_str = resolved.to_string_lossy();
-            if targets_git_metadata(&resolved_str) || targets_personal_credentials(&resolved_str) {
-                return Err(CoreError::PermissionDenied(format!(
-                    "sandbox refused writing protected target '{}'",
-                    rel.display()
-                )));
-            }
-        }
-        Ok(())
-    }
-
     /// Resolves `raw_path` (absolute or workspace-relative) into a strictly
     /// relative path inside `self.root`, rejecting traversal (`..`), sibling
     /// prefixes, home expansion (`~`), NUL bytes, and personal credential paths.
@@ -144,7 +115,7 @@ impl WorkspaceSandbox {
                 "filesystem path must be non-empty and contain no NUL bytes".to_owned(),
             ));
         }
-        if targets_personal_credentials(raw_path) {
+        if self.credential_roots.protects_path(&self.root, raw_path) {
             return Err(CoreError::PermissionDenied(format!(
                 "refusing access to protected credential path '{raw_path}'"
             )));
@@ -247,7 +218,10 @@ impl WorkspaceSandbox {
             .map_err(std::io::Error::other)?;
         let resolved = self.dir.canonicalize(rel)?;
         let absolute = Path::new(self.root.as_str()).join(&resolved);
-        if targets_personal_credentials(&absolute.to_string_lossy()) {
+        if self
+            .credential_roots
+            .protects_path(&self.root, &absolute.to_string_lossy())
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "resolved path targets protected credentials",
@@ -313,24 +287,85 @@ impl WorkspaceSandbox {
         }
         let rel = self.normalize_relative_path(raw_path)?;
         self.reject_special_node(&rel)?;
-        self.reject_symlink_and_protected_write_target(&rel)?;
+        self.write_without_following(&rel, content.as_bytes())
+            .map_err(|err| {
+                CoreError::PermissionDenied(format!(
+                    "sandbox refused writing '{}': {err}",
+                    rel.display()
+                ))
+            })
+    }
+
+    #[cfg(unix)]
+    fn write_without_following(&self, rel: &Path, content: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::fd::AsFd;
+
+        use rustix::fs::{Mode, OFlags, mkdirat, openat};
+        use rustix::io::Errno;
+
+        let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let mut components = rel.components().peekable();
+        let mut parent = None;
+        while let Some(Component::Normal(name)) = components.next() {
+            let dir = parent
+                .as_ref()
+                .map_or_else(|| self.dir.as_fd(), AsFd::as_fd);
+            if components.peek().is_none() {
+                let fd = openat(
+                    dir,
+                    name,
+                    flags | OFlags::WRONLY | OFlags::CREATE,
+                    Mode::from_bits_truncate(0o666),
+                )?;
+                let mut file = std::fs::File::from(fd);
+                if !file.metadata()?.is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "expected a regular file",
+                    ));
+                }
+                file.set_len(0)?;
+                return file.write_all(content);
+            }
+
+            // Pin each directory before opening the next component. A concurrent
+            // substitution with a symlink cannot redirect the write.
+            let dir_flags = flags | OFlags::RDONLY | OFlags::DIRECTORY;
+            let child = match openat(dir, name, dir_flags, Mode::empty()) {
+                Err(Errno::NOENT) => {
+                    match mkdirat(dir, name, Mode::from_bits_truncate(0o777)) {
+                        Ok(()) | Err(Errno::EXIST) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                    openat(dir, name, dir_flags, Mode::empty())?
+                }
+                result => result?,
+            };
+            parent = Some(child);
+        }
+        Err(std::io::Error::from(std::io::ErrorKind::InvalidInput))
+    }
+
+    #[cfg(not(unix))]
+    fn write_without_following(&self, rel: &Path, content: &[u8]) -> std::io::Result<()> {
+        let mut prefix = PathBuf::new();
+        for component in rel.components() {
+            prefix.push(component);
+            if self
+                .dir
+                .symlink_metadata(&prefix)
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+        }
         if let Some(parent) = rel.parent()
             && !parent.as_os_str().is_empty()
         {
-            self.dir.create_dir_all(parent).map_err(|err| {
-                CoreError::PermissionDenied(format!(
-                    "sandbox refused creating directory '{}': {err}",
-                    parent.display()
-                ))
-            })?;
+            self.dir.create_dir_all(parent)?;
         }
-        self.dir.write(&rel, content.as_bytes()).map_err(|err| {
-            CoreError::PermissionDenied(format!(
-                "sandbox refused writing '{}': {err}",
-                rel.display()
-            ))
-        })?;
-        Ok(())
+        self.dir.write(rel, content)
     }
 
     /// Executes `command` with separated `args` (never through a shell), pinned
@@ -447,6 +482,43 @@ mod tests {
         let canon = dir.path().canonicalize()?;
         let text = canon.to_str().ok_or("non-utf8 tempdir")?;
         Ok(CanonicalWorkspaceRoot::new(text)?)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relocated_credentials_are_blocked_by_absolute_relative_and_symlink_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let root = canonical_root(&dir)?;
+        let relocated = Path::new(root.as_str()).join("agent-data");
+        std::fs::create_dir(&relocated)?;
+        std::fs::write(relocated.join("state"), "fixture")?;
+        std::os::unix::fs::symlink("agent-data/state", dir.path().join("alias"))?;
+        let sandbox = WorkspaceSandbox::open_with_credential_roots(
+            root,
+            ProtectedCredentialRoots::new(None, vec![relocated.clone()]),
+        )?;
+
+        for path in [
+            relocated
+                .join("state")
+                .to_str()
+                .ok_or("invalid path")?
+                .to_owned(),
+            "agent-data/state".to_owned(),
+            "nested/../agent-data/state".to_owned(),
+            "alias".to_owned(),
+        ] {
+            assert!(sandbox.read_text_file(&path, 64).is_err(), "{path}");
+            assert!(
+                sandbox.write_text_file(&path, "changed", 64).is_err(),
+                "{path}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(relocated.join("state"))?, "fixture");
+        sandbox.write_text_file(".claude/CLAUDE.md", "allowed", 64)?;
+        assert_eq!(sandbox.read_text_file(".claude/CLAUDE.md", 64)?, "allowed");
+        Ok(())
     }
 
     #[test]

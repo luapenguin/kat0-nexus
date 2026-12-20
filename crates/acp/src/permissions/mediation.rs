@@ -64,6 +64,22 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
             let effective_root = self
                 .resolve_operation_root(&session_id, workspace_root, &operation)
                 .await;
+            if let OperationKind::FilesystemWrite { path } = &operation
+                && self
+                    .check_write_preconditions(&effective_root, &runtime_id, path)
+                    .await
+                    .is_err()
+            {
+                return Ok(PermissionDecision::Deny);
+            }
+            if let OperationKind::FilesystemRead { path } = &operation
+                && self.resolves_to_credentials(&effective_root, path).await
+            {
+                let action = format!("{}:personal_credential_access", runtime_id.as_str());
+                self.record_denied_audit(effective_root, action).await;
+                return Ok(PermissionDecision::Deny);
+            }
+
             let ctx = AuthContext {
                 session_id: &session_id,
                 effective_root: &effective_root,
@@ -158,8 +174,10 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
             }
 
             let max_bytes = self.limits.max_tool_output_bytes;
+            let credential_roots = self.credential_roots.clone();
             let raw = tokio::task::spawn_blocking(move || {
-                let sandbox = WorkspaceSandbox::open(effective_root)?;
+                let sandbox =
+                    WorkspaceSandbox::open_with_credential_roots(effective_root, credential_roots)?;
                 sandbox.read_text_file(&path, max_bytes)
             })
             .await
@@ -181,9 +199,6 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
             let effective_root = self
                 .resolve_effective_root(&session_id, &workspace_root, &path)
                 .await;
-            self.check_write_preconditions(&effective_root, &runtime_id, &path)
-                .await?;
-
             let decision = self
                 .authorize_operation(
                     session_id.clone(),
@@ -212,8 +227,10 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
             }
 
             let max_bytes = self.limits.max_message_bytes;
+            let credential_roots = self.credential_roots.clone();
             tokio::task::spawn_blocking(move || {
-                let sandbox = WorkspaceSandbox::open(effective_root)?;
+                let sandbox =
+                    WorkspaceSandbox::open_with_credential_roots(effective_root, credential_roots)?;
                 sandbox.write_text_file(&path, &content, max_bytes)
             })
             .await
@@ -521,6 +538,16 @@ impl WorkspacePermissionManager {
         .await
     }
 
+    async fn resolves_to_credentials(&self, root: &CanonicalWorkspaceRoot, path: &str) -> bool {
+        let candidate = Path::new(root.as_str()).join(path);
+        match crate::server::resolve_resource_path(&candidate).await {
+            Ok(resolved) => resolved
+                .to_str()
+                .is_none_or(|resolved| self.credential_roots.protects_path(root, resolved)),
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
+
     async fn check_write_preconditions(
         &self,
         effective_root: &CanonicalWorkspaceRoot,
@@ -538,13 +565,21 @@ impl WorkspacePermissionManager {
         // Reject intra-workspace symlinks before rule evaluation so an alias
         // (`x -> .git/hooks/post-checkout` or `x -> Cargo.lock`) cannot bypass
         // `.git` write protection or declarative `fs_write` deny globs.
-        if path_contains_symlink_under_root(effective_root, path) {
+        if path_contains_symlink(effective_root, path).await {
             let action = format!("{}:symlink_write_blocked", runtime_id.as_str());
             self.record_denied_audit(effective_root.clone(), action)
                 .await;
             return Err(CoreError::PermissionDenied(format!(
                 "write denied through symlink path '{path}'"
             )));
+        }
+        if self.resolves_to_credentials(effective_root, path).await {
+            let action = format!("{}:personal_credential_access", runtime_id.as_str());
+            self.record_denied_audit(effective_root.clone(), action)
+                .await;
+            return Err(CoreError::PermissionDenied(
+                "write denied for protected credential path".to_owned(),
+            ));
         }
         Ok(())
     }
@@ -640,42 +675,30 @@ fn audit_operation_for_confusables(operation: &OperationKind) -> UnicodeAuditRep
     }
 }
 
-fn path_contains_symlink_under_root(
-    workspace_root: &CanonicalWorkspaceRoot,
-    raw_path: &str,
-) -> bool {
-    let root_path = Path::new(workspace_root.as_str());
-    let Some(rel) = relative_path_under_root(root_path, raw_path) else {
-        return false;
+async fn path_contains_symlink(root: &CanonicalWorkspaceRoot, raw_path: &str) -> bool {
+    let path = Path::new(raw_path);
+    if path
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        return true;
+    }
+    let root = Path::new(root.as_str());
+    let (mut prefix, relative) = if path.is_absolute() {
+        match path.strip_prefix(root) {
+            Ok(relative) => (root.to_path_buf(), relative),
+            Err(_) => (PathBuf::new(), path),
+        }
+    } else {
+        (root.to_path_buf(), path)
     };
-
-    let mut cur = root_path.to_path_buf();
-    for comp in rel.components() {
-        if let Component::Normal(seg) = comp {
-            cur.push(seg);
-            if is_symlink_path(&cur) {
-                return true;
-            }
+    for component in relative.components() {
+        prefix.push(component.as_os_str());
+        match tokio::fs::symlink_metadata(&prefix).await {
+            Ok(metadata) if metadata.is_symlink() => return true,
+            Ok(_) => {}
+            Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
         }
     }
     false
-}
-
-fn relative_path_under_root(root_path: &Path, raw_path: &str) -> Option<PathBuf> {
-    let input = Path::new(raw_path);
-    if input
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return None;
-    }
-    if input.is_absolute() {
-        input.strip_prefix(root_path).ok().map(Path::to_path_buf)
-    } else {
-        Some(input.to_path_buf())
-    }
-}
-
-fn is_symlink_path(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
 }

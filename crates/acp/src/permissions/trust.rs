@@ -29,6 +29,14 @@ impl WorkspacePermissionManager {
         session_id: SessionId,
         roots: WorkspaceRootSet,
     ) {
+        for root in roots.all_roots() {
+            if self.credential_roots.overlaps_workspace(root) {
+                tracing::warn!(
+                    workspace = %self.redactor.redact(root.as_str()),
+                    "agent configuration root contains the workspace; protecting known credential files"
+                );
+            }
+        }
         self.session_roots.write().await.insert(session_id, roots);
     }
 

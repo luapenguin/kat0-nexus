@@ -87,8 +87,13 @@ async fn execute_session_prompt(
     };
 
     let prompt_redactor = state.redactor.snapshot();
-    let (prompt_text, prompt_images, prompt_resources) =
-        extract_prompt_content(&req.prompt, &workspace_roots, &prompt_redactor).await?;
+    let (prompt_text, prompt_images, prompt_resources) = extract_prompt_content(
+        &req.prompt,
+        &workspace_roots,
+        &state.credential_roots,
+        &prompt_redactor,
+    )
+    .await?;
     if prompt_text.trim().is_empty() && prompt_images.is_empty() && prompt_resources.is_empty() {
         return Err(JsonRpcError::new(
             ERR_INVALID_PARAMS,

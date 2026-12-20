@@ -97,6 +97,121 @@ fn credential_paths_use_components_and_preserve_env_templates() {
 }
 
 #[test]
+fn relocated_credentials_use_workspace_relative_paths_and_keep_broad_roots_usable()
+-> Result<(), CoreError> {
+    let project = CanonicalWorkspaceRoot::new("/home/user/project")?;
+    let protected = ProtectedCredentialRoots::new(
+        Some("/home/user".into()),
+        vec!["/home/user/project/private-data".into()],
+    );
+    for path in [
+        "/home/user/project/private-data/data",
+        "private-data/data",
+        "child/../private-data/data",
+        "PRIVATE-DATA/data",
+        ".credentials.json",
+        ".claude.json.backup.123",
+        ".claude/.credentials.json~",
+    ] {
+        assert!(protected.protects_path(&project, path), "{path}");
+    }
+    for path in [
+        "private-data-other/data",
+        ".claude/CLAUDE.md",
+        ".claude/settings.json",
+    ] {
+        assert!(!protected.protects_path(&project, path), "{path}");
+    }
+    assert!(protected.protects_argument(&project, "--file=private-data/data"));
+
+    let nested = CanonicalWorkspaceRoot::new("/home/user/project/private-data/nested")?;
+    assert!(protected.protects_path(&nested, "data"));
+    let unnormalized = ProtectedCredentialRoots::new(
+        Some("/home/user/./nested/..".into()),
+        vec!["/home/user/project/other/../private-data".into()],
+    );
+    assert!(unnormalized.protects_path(&project, "private-data/data"));
+    for broad in ["/", "/home/user", project.as_str()] {
+        let roots = ProtectedCredentialRoots::new(Some("/home/user".into()), vec![broad.into()]);
+        assert!(roots.protects_path(&project, "auth.json"));
+        assert!(!roots.protects_path(&project, "src/lib.rs"));
+    }
+    Ok(())
+}
+
+#[test]
+fn control_files_require_specific_approval_and_respect_rule_precedence() -> Result<(), CoreError> {
+    use crate::rules::PermissionRule;
+
+    let root = CanonicalWorkspaceRoot::new("/workspace")?;
+    let evaluate = |config, operation| {
+        WorkspacePolicyEvaluator::new(config)
+            .evaluate(
+                &root,
+                Some(TrustScope::Session),
+                &operation,
+                PermissionDecision::Allow,
+            )
+            .decision
+    };
+    let write = |path: &str| OperationKind::FilesystemWrite {
+        path: path.to_owned(),
+    };
+    for path in [
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".claude/hooks/run.sh",
+        ".claude/commands/build.md",
+        ".claude/agents/reviewer.md",
+        "/workspace/sub/.mcp.json",
+    ] {
+        assert_eq!(
+            evaluate(PermissionsConfig::default(), write(path)),
+            PermissionDecision::Ask
+        );
+        assert_eq!(
+            evaluate(
+                PermissionsConfig::default(),
+                OperationKind::FilesystemRead {
+                    path: path.to_owned()
+                }
+            ),
+            PermissionDecision::Allow
+        );
+    }
+    assert_eq!(
+        evaluate(PermissionsConfig::default(), write(".claude/CLAUDE.md")),
+        PermissionDecision::Allow
+    );
+    let rule = PermissionRule::FsWrite {
+        id: None,
+        glob: "**".to_owned(),
+    };
+    let mut config = PermissionsConfig::default();
+    config.rules.allow.push(rule.clone());
+    assert_eq!(
+        evaluate(config.clone(), write(".mcp.json")),
+        PermissionDecision::Allow
+    );
+    assert_eq!(
+        evaluate(config.clone(), write(".claude/.credentials.json")),
+        PermissionDecision::Deny
+    );
+    config.rules.deny.push(rule);
+    assert_eq!(
+        evaluate(config.clone(), write(".mcp.json")),
+        PermissionDecision::Deny
+    );
+    config.rules.deny.clear();
+    config.profile = "read-only".to_owned();
+    assert_eq!(
+        evaluate(config, write(".mcp.json")),
+        PermissionDecision::Deny
+    );
+    Ok(())
+}
+
+#[test]
 fn read_only_profile_is_a_hard_limit_even_with_an_allow_rule() -> Result<(), CoreError> {
     use crate::rules::PermissionRule;
 

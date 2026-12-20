@@ -22,8 +22,8 @@ use std::time::Duration;
 use kat0_nexus_core::capabilities::NegotiatedClientCapabilities;
 use kat0_nexus_core::config::{PayloadLimits, PermissionsConfig, WorkspaceConfig};
 use kat0_nexus_core::permissions::{
-    CanonicalWorkspaceRoot, PermissionAuditRecord, TrustScope, WorkspacePolicyEvaluator,
-    WorkspaceRootSet,
+    CanonicalWorkspaceRoot, PermissionAuditRecord, ProtectedCredentialRoots, TrustScope,
+    WorkspacePolicyEvaluator, WorkspaceRootSet,
 };
 use kat0_nexus_core::redaction::SharedRedactor;
 use kat0_nexus_core::session::SessionId;
@@ -40,6 +40,7 @@ const PERMISSION_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Initialization dependencies for [`WorkspacePermissionManager::new`].
 pub(crate) struct PermissionManagerInit {
     pub(crate) permissions_cfg: PermissionsConfig,
+    pub(crate) credential_roots: ProtectedCredentialRoots,
     pub(crate) workspace_cfg: WorkspaceConfig,
     pub(crate) limits: PayloadLimits,
     pub(crate) store: AsyncSqliteStore,
@@ -55,6 +56,7 @@ pub(crate) struct PermissionManagerInit {
 /// approval callbacks, `cap-std` filesystem containment, and sandboxed commands.
 pub(crate) struct WorkspacePermissionManager {
     evaluator: WorkspacePolicyEvaluator,
+    credential_roots: ProtectedCredentialRoots,
     permissions_cfg: PermissionsConfig,
     workspace_cfg: WorkspaceConfig,
     limits: PayloadLimits,
@@ -97,6 +99,7 @@ impl WorkspacePermissionManager {
     pub(crate) fn new(init: PermissionManagerInit) -> Self {
         let PermissionManagerInit {
             permissions_cfg,
+            credential_roots,
             workspace_cfg,
             limits,
             store,
@@ -108,7 +111,9 @@ impl WorkspacePermissionManager {
             elicitation_broker,
         } = init;
         Self {
-            evaluator: WorkspacePolicyEvaluator::new(permissions_cfg.clone()),
+            evaluator: WorkspacePolicyEvaluator::new(permissions_cfg.clone())
+                .with_credential_roots(credential_roots.clone()),
+            credential_roots,
             permissions_cfg,
             workspace_cfg,
             limits,

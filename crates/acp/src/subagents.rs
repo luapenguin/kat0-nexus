@@ -274,6 +274,17 @@ pub(crate) async fn handle_subagent_spawn(
         ));
     }
 
+    for root in child_roots.all_roots() {
+        if let Some(owner) = parent_roots.resolve_owning_root(root.as_str())
+            && state.credential_roots.protects_path(owner, root.as_str())
+        {
+            return Err(JsonRpcError::new(
+                ERR_INVALID_PARAMS,
+                "subagent workspace cannot target a protected credential directory",
+            ));
+        }
+    }
+
     let redactor = state.redactor.snapshot();
     let title = params
         .get("title")

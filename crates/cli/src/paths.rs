@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use directories::BaseDirs;
 use kat0_nexus_core::config::NexusConfig;
 use kat0_nexus_core::error::CoreError;
-use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, ProtectedCredentialRoots};
 use kat0_nexus_core::redaction::{SecretRedactor, SharedRedactor, WireTracer};
 use kat0_nexus_core::traits::CredentialProvider;
 
@@ -16,6 +16,62 @@ pub(crate) struct AppPaths {
     pub(crate) config_path: PathBuf,
     pub(crate) db_path: PathBuf,
     pub(crate) traces_dir: PathBuf,
+}
+
+pub(crate) struct ExternalAgentPaths {
+    pub(crate) credential_roots: ProtectedCredentialRoots,
+    pub(crate) codex_config: PathBuf,
+}
+
+impl ExternalAgentPaths {
+    pub(crate) async fn resolve() -> Result<Self, CoreError> {
+        let base = BaseDirs::new().ok_or_else(|| {
+            CoreError::InvalidPath("could not resolve user base directories".into())
+        })?;
+        let cwd = std::env::current_dir().map_err(|err| CoreError::InvalidPath(err.to_string()))?;
+        let home = tokio::fs::canonicalize(base.home_dir())
+            .await
+            .unwrap_or_else(|_| base.home_dir().to_path_buf());
+        let mut roots = Vec::with_capacity(4);
+        let mut codex_config = home.join(".codex/config.toml");
+        for (variable, default) in [("CODEX_HOME", ".codex"), ("CLAUDE_CONFIG_DIR", ".claude")] {
+            let override_path = std::env::var_os(variable).filter(|path| !path.is_empty());
+            let input = override_path.map_or_else(|| home.join(default), |path| cwd.join(path));
+            let resolved = resolve_agent_root(&input).await;
+            if resolved == Path::new("/") || home.starts_with(&resolved) {
+                tracing::warn!(variable, path = %resolved.display(), "agent configuration root is broad; protecting known credential files");
+            }
+            if variable == "CODEX_HOME" {
+                codex_config = resolved.join("config.toml");
+            }
+            if input != resolved {
+                roots.push(input);
+            }
+            roots.push(resolved);
+        }
+        Ok(Self {
+            credential_roots: ProtectedCredentialRoots::new(Some(home), roots),
+            codex_config,
+        })
+    }
+}
+
+async fn resolve_agent_root(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        match tokio::fs::canonicalize(ancestor).await {
+            Ok(resolved) => {
+                if let Ok(suffix) = path.strip_prefix(ancestor) {
+                    return resolved.join(suffix);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(path = %path.display(), reason = %error, "could not canonicalize agent configuration root");
+                break;
+            }
+        }
+    }
+    path.to_path_buf()
 }
 
 pub(crate) fn resolve_paths(
