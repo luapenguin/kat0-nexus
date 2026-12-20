@@ -299,7 +299,6 @@ impl AcpServer {
             store: self.state.store.clone(),
             redactor: self.state.redactor.clone(),
             rpc: Arc::clone(&outbound_rpc),
-            out_tx: out_tx.clone(),
             client_capabilities: Arc::clone(&self.state.client_capabilities),
             client_fs: Some(fs_bridge),
             elicitation_broker: Arc::clone(&elicitation_broker),

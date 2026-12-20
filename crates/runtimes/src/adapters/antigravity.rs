@@ -14,7 +14,7 @@ mod events;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
@@ -41,7 +41,7 @@ use tokio::sync::Mutex;
 use super::sessions::{SessionSlot, SessionSlots};
 use crate::adapters::common::{
     DEFAULT_TURN_IDLE_TIMEOUT, DEFAULT_TURN_MAX_TIMEOUT, classify_session_error,
-    probe_binary_version,
+    is_clean_rpc_rejection, probe_binary_version, restrict_session_retry,
 };
 use crate::jsonrpc::{
     ChildJsonRpcClient, ChildJsonRpcSpawn, ChildStdinHandle, TurnTimeouts, is_runtime_timeout_error,
@@ -391,6 +391,8 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                 let next_term_seq = Arc::new(AtomicU64::new(1));
 
                 let mut accumulated = String::new();
+                let callback_started = AtomicBool::new(false);
+                let callback_started_ref = &callback_started;
                 let raw_resp_res = active
                     .client
                     .send_request_with_handler(
@@ -403,6 +405,7 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                             }
                         },
                         move |req_method, req_params| {
+                            callback_started_ref.store(true, Ordering::Relaxed);
                             handle_acp_client_callback(
                                 AcpCallbackContext {
                                     session_id: session_id.clone(),
@@ -428,7 +431,12 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                                 stale.client.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
                             }
                         }
-                        return Err(classify_acp_session_error(err));
+                        let may_retry = !callback_started.load(Ordering::Relaxed)
+                            && is_clean_rpc_rejection(&err, "acp-child", "session/prompt");
+                        return Err(restrict_session_retry(
+                            classify_acp_session_error(err),
+                            may_retry,
+                        ));
                     }
                 };
 

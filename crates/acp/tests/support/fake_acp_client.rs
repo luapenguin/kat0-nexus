@@ -758,6 +758,9 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
             turn_started.notify_waiters();
 
             if let Some(err) = forced_err {
+                for event in extra_events {
+                    sink(event);
+                }
                 return Err(err);
             }
 
@@ -841,8 +844,8 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
                 fs_suffix.push_str(&format!(" | elicit={resp}"));
             }
 
-            for ev in extra_events {
-                sink(ev);
+            for event in extra_events {
+                sink(event);
             }
 
             if block_until_released {

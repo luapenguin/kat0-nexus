@@ -4,6 +4,7 @@
 
 use std::io::{self, Write};
 use std::sync::Mutex;
+use tokio::sync::mpsc;
 
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::permissions::{OperationKind, PermissionDecision};
@@ -60,7 +61,6 @@ async fn audit_storage_failure_blocks_mutations_and_redacts_the_warning()
         store,
         redactor,
         rpc,
-        out_tx,
         client_capabilities,
         client_fs: None,
         elicitation_broker,
@@ -173,7 +173,6 @@ async fn workspace_inside_configuration_root_allows_files_and_blocks_credentials
         store: AsyncSqliteStore::open(&temp.path().join("audit.sqlite")).await?,
         redactor,
         rpc,
-        out_tx,
         client_capabilities,
         client_fs: None,
         elicitation_broker,

@@ -151,6 +151,16 @@ pub(crate) async fn probe_runtime_with_timeout(
             version: None,
             detail: Some(format!("I/O error waiting for binary: {err}")),
         },
+        Err(ProcessRunError::Cancelled) => RuntimeProbeReport {
+            name,
+            runtime_type: cfg.runtime_type,
+            command: cfg.command,
+            args: cfg.args,
+            enabled: true,
+            available: false,
+            version: None,
+            detail: Some("runtime probe cancelled".to_owned()),
+        },
         Err(ProcessRunError::TimedOut { shutdown }) => RuntimeProbeReport {
             name,
             runtime_type: cfg.runtime_type,

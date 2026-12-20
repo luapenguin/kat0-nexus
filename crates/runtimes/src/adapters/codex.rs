@@ -12,6 +12,7 @@ mod events;
 mod launch;
 mod turn;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
@@ -32,7 +33,7 @@ use serde_json::{Value, json};
 use super::sessions::{SessionSlot, SessionSlots};
 use crate::adapters::common::{
     DEFAULT_TURN_IDLE_TIMEOUT, DEFAULT_TURN_MAX_TIMEOUT, classify_session_error,
-    extract_string_field, probe_binary_version,
+    extract_string_field, is_clean_rpc_rejection, probe_binary_version, restrict_session_retry,
 };
 use crate::jsonrpc::{
     ChildJsonRpcClient, ChildJsonRpcSpawn, ChildStdinHandle, TurnTimeouts, is_runtime_timeout_error,
@@ -427,6 +428,8 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                     &self.tracer,
                 );
 
+                let callback_started = AtomicBool::new(false);
+                let callback_started_ref = &callback_started;
                 let start_res = client
                     .send_request_with_handler(
                         "turn/start",
@@ -448,6 +451,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                             let runtime_id = runtime_id.clone();
                             let mediator = mediator.clone();
                             move |req_method, req_params| {
+                                callback_started_ref.store(true, Ordering::Relaxed);
                                 handle_codex_server_request(
                                     session_id.clone(),
                                     workspace_root.clone(),
@@ -473,7 +477,12 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                                 client.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
                             }
                         }
-                        return Err(classify_codex_session_error(err));
+                        let may_retry = !callback_started.load(Ordering::Relaxed)
+                            && is_clean_rpc_rejection(&err, "codex", "turn/start");
+                        return Err(restrict_session_retry(
+                            classify_codex_session_error(err),
+                            may_retry,
+                        ));
                     }
                 };
 
@@ -571,9 +580,9 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                                 client.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
                             }
                         }
-                        return Err(notifications
-                            .take_error()
-                            .unwrap_or_else(|| classify_codex_session_error(err)));
+                        return Err(notifications.take_error().unwrap_or_else(|| {
+                            restrict_session_retry(classify_codex_session_error(err), false)
+                        }));
                     }
                 };
 

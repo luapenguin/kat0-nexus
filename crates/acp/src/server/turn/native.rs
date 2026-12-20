@@ -3,7 +3,7 @@
 //! Native runtime session lifecycle, conservative single reconstruction,
 //! active-model banner emission, and turn execution.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use agent_client_protocol::v1::schema::{
     ContentBlock, ContentChunk, SessionId as AcpSessionId, SessionNotification, SessionUpdate,
@@ -18,17 +18,19 @@ use kat0_nexus_core::jsonrpc::{
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
 use kat0_nexus_core::redaction::SecretRedactor;
 use kat0_nexus_core::runtime::{
-    ModelDescriptor, NativeSessionHandle, PromptImage, PromptInput, PromptResource, RuntimeAdapter,
-    RuntimeHostMediator, SessionConfigRequest, TurnOutcome,
+    BoxFuture, ModelDescriptor, NativeSessionHandle, PromptImage, PromptInput, PromptResource,
+    RuntimeAdapter, RuntimeHostMediator, SessionConfigRequest, ToolCallEventStatus, TurnOutcome,
 };
 use kat0_nexus_core::session::{
-    EventId, HandoffPackage, RuntimeId, RuntimeSessionStatus, SessionId, TurnId, WorkspaceSnapshot,
+    EventId, HandoffPackage, RuntimeId, RuntimeSessionStatus, SessionId, TurnId, TurnState,
+    WorkspaceSnapshot,
 };
 use kat0_nexus_core::time::now_epoch_ms;
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::errors::{core_to_rpc, core_to_rpc_with_config, runtime_login_command};
+use crate::terminal_stream::{MEDIATED_TERMINAL_CONTEXT, MediatedTerminalContext};
 use crate::updates::emit_notice_if_supported;
 
 use super::super::state::{ActiveTurn, AnnouncedSessionState, ServerState};
@@ -377,6 +379,7 @@ pub(super) async fn set_active_turn(
             model_id: model.model_id.clone(),
             runtime_id: model.runtime_id.clone(),
             native_session: native_session.clone(),
+            cancelled: watch::Sender::new(session.lifecycle.is_cancelling()),
         });
         return session.lifecycle.is_cancelling();
     }
@@ -494,7 +497,11 @@ async fn run_turn_delivering_updates(
     input: PromptInput,
     redactor: &SecretRedactor,
     tracker: &TurnActivityTracker,
-) -> (Result<TurnOutcome, CoreError>, Result<(), DeliveryFailure>) {
+) -> (
+    Result<TurnOutcome, CoreError>,
+    Result<(), DeliveryFailure>,
+    bool,
+) {
     let limits = req.state.config.limits;
     let delivery = TurnDelivery::new(
         req.out_tx.clone(),
@@ -503,7 +510,7 @@ async fn run_turn_delivering_updates(
         limits,
         redactor,
     );
-    let sink = make_turn_sink(TurnSinkContext {
+    let (sink, forwarder) = make_turn_sink(TurnSinkContext {
         caps,
         session_id: req.session_id,
         cwd: req.cwd,
@@ -511,13 +518,54 @@ async fn run_turn_delivering_updates(
         redactor,
         tracker,
         outbox: delivery.outbox(),
+    })
+    .into_shared();
+    let mediated = Arc::clone(&forwarder);
+    let mediated_sink: kat0_nexus_core::runtime::TurnEventSink = Box::new(move |event| {
+        mediated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .forward(event);
     });
-    let result = delivery.drive(req.adapter.run_turn(input, sink)).await;
-    (result, delivery.finish().await)
+    let cancelled = req
+        .state
+        .sessions
+        .lock()
+        .await
+        .get(req.session_id)
+        .and_then(|session| session.active_turn.as_ref())
+        .map_or_else(|| watch::channel(true).1, |turn| turn.cancelled.subscribe());
+    let scoped: BoxFuture<'_, Result<TurnOutcome, CoreError>> =
+        Box::pin(MEDIATED_TERMINAL_CONTEXT.scope(
+            MediatedTerminalContext {
+                sink: Mutex::new(mediated_sink),
+                cancelled: cancelled.clone(),
+            },
+            req.adapter.run_turn(input, sink),
+        ));
+    let result = delivery.drive(scoped).await;
+    let status = match &result {
+        Ok(outcome)
+            if outcome.state == TurnState::Completed
+                && outcome.error.is_none()
+                && !*cancelled.borrow() =>
+        {
+            ToolCallEventStatus::Completed
+        }
+        _ => ToolCallEventStatus::Failed,
+    };
+    let observed_activity = forwarder
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .finish(status);
+    let delivered = delivery.finish().await;
+    let may_replay = !observed_activity && !*cancelled.borrow() && delivered.is_ok();
+    (result, delivered, may_replay)
 }
 
 /// Runs the turn once, and on `CoreError::NativeSessionLost` performs a single
-/// conservative session reconstruction and retry. Returns `Ok(None)` if the
+/// conservative session reconstruction and retry if the attempt emitted no
+/// events and was not cancelled. Returns `Ok(None)` if the
 /// turn was cancelled before the retry began.
 pub(super) async fn run_turn_with_single_reconstruction(
     req: TurnExecutionRequest<'_>,
@@ -546,7 +594,7 @@ pub(super) async fn run_turn_with_single_reconstruction(
     };
 
     let activity = TurnActivityTracker::default();
-    let (first_res, delivery) =
+    let (first_res, delivery, may_replay) =
         run_turn_delivering_updates(&req, negotiated_caps, input, req.turn_redactor, &activity)
             .await;
 
@@ -556,20 +604,9 @@ pub(super) async fn run_turn_with_single_reconstruction(
             activity,
             delivery,
         })),
-        Err(CoreError::NativeSessionLost(reason)) => {
-            let retried = reconstruct_and_retry_turn(
-                req,
-                negotiated_caps,
-                host_mediator,
-                reason,
-                active_handoff,
-            )
-            .await?;
-            // Both attempts stream into the same client-visible message.
-            Ok(retried.map(|turn| ExecutedTurn {
-                delivery: delivery.and(turn.delivery),
-                ..turn
-            }))
+        Err(CoreError::NativeSessionLost(reason)) if may_replay => {
+            reconstruct_and_retry_turn(req, negotiated_caps, host_mediator, reason, active_handoff)
+                .await
         }
         Err(err) => {
             emit_runtime_turn_error_notice(
@@ -689,7 +726,7 @@ async fn reconstruct_and_retry_turn(
 
     let retry_redactor = req.state.redactor.snapshot();
     let retry_activity = TurnActivityTracker::default();
-    let (retry_res, delivery) = run_turn_delivering_updates(
+    let (retry_res, delivery, _) = run_turn_delivering_updates(
         &req,
         negotiated_caps,
         retry_input,

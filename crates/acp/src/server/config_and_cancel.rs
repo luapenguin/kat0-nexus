@@ -349,6 +349,7 @@ pub(super) async fn handle_session_cancel(state: &Arc<ServerState>, params: Valu
             if let Some(s) = sessions.get_mut(sid) {
                 s.lifecycle.mark_cancelling();
                 if let Some(t) = s.active_turn.as_ref() {
+                    t.cancelled.send_replace(true);
                     handles.push((sid.clone(), t.runtime_id.clone(), t.native_session.clone()));
                 }
             }
@@ -414,6 +415,7 @@ pub(super) async fn revoke_workspace_hot(
             if let Some(session) = sessions.get_mut(sid) {
                 session.lifecycle.mark_cancelling();
                 if let Some(turn) = &session.active_turn {
+                    turn.cancelled.send_replace(true);
                     handles.push((
                         sid.clone(),
                         turn.runtime_id.clone(),

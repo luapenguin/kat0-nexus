@@ -10,7 +10,8 @@
 //! split across chunk boundaries can never leak, and total streamed bytes are
 //! strictly bounded by `PayloadLimits::max_terminal_stream_bytes`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use kat0_nexus_core::capabilities::NegotiatedClientCapabilities;
@@ -18,11 +19,13 @@ use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::jsonrpc::build_notification;
 use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
 use kat0_nexus_core::redaction::{SecretRedactor, StreamingRedactor};
-use kat0_nexus_core::runtime::MediatedCommandOutput;
+use kat0_nexus_core::runtime::{
+    MediatedCommandOutput, ToolCallEventKind, ToolCallEventStatus, TurnEvent, TurnEventSink,
+};
 use kat0_nexus_core::session::SessionId;
 use kat0_nexus_runtimes::WorkspaceSandbox;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use kat0_nexus_core::text::truncate_utf8;
 
@@ -30,12 +33,38 @@ use kat0_nexus_core::text::truncate_utf8;
 const TERMINAL_STREAM_CHANNEL_CAPACITY: usize = 64;
 /// Maximum number of concurrent terminal streams tracked per turn.
 const MAX_ACTIVE_TERMINAL_STREAMS: usize = 64;
+/// Maximum distinct activity identifiers remembered per attempt.
+pub(crate) const MAX_ACTIVITY_IDS: usize = 4096;
+
+/// Bounds the retained size of each activity identifier.
+pub(crate) fn activity_id_is_bounded(id: &str) -> bool {
+    id.len() <= 1024
+}
+
+/// Attempt-local delivery and cancellation for inline mediated commands.
+pub(crate) struct MediatedTerminalContext {
+    pub(crate) sink: Mutex<TurnEventSink>,
+    pub(crate) cancelled: watch::Receiver<bool>,
+}
+
+tokio::task_local! {
+    /// Routes inline runtime callbacks into the same ordered attempt stream.
+    pub(crate) static MEDIATED_TERMINAL_CONTEXT: MediatedTerminalContext;
+}
+
+fn emit_mediated_event(event: TurnEvent) {
+    let _ = MEDIATED_TERMINAL_CONTEXT.try_with(|ctx| {
+        ctx.sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)(event);
+    });
+}
 
 struct TerminalStreamState {
     redactor: StreamingRedactor,
     emitted_bytes: usize,
     truncated: bool,
-    info_emitted: bool,
+    call_id: String,
 }
 
 impl TerminalStreamState {
@@ -64,7 +93,9 @@ pub(crate) struct AgentTerminalStreamer {
     max_stream_bytes: usize,
     base_redactor: SecretRedactor,
     enabled: bool,
-    streams: HashMap<String, TerminalStreamState>,
+    streams: BTreeMap<String, TerminalStreamState>,
+    closed: HashSet<String>,
+    rejected: bool,
 }
 
 impl AgentTerminalStreamer {
@@ -83,56 +114,29 @@ impl AgentTerminalStreamer {
             max_stream_bytes: max_stream_bytes.max(1),
             base_redactor,
             enabled: caps.terminal_output_meta,
-            streams: HashMap::new(),
+            streams: BTreeMap::new(),
+            closed: HashSet::new(),
+            rejected: false,
         }
     }
 
-    /// Marks `_meta.terminal_info` as already emitted for `terminal_id` (used
-    /// when the initial `tool_call` frame already carries `_meta.terminal_info`
-    /// so we never emit a duplicate `terminal_info` frame).
-    pub(crate) fn mark_terminal_info_emitted(&mut self, terminal_id: &str) {
-        if !self.enabled {
-            return;
-        }
-        self.evict_if_full(terminal_id);
-        let entry = self
-            .streams
-            .entry(terminal_id.to_owned())
-            .or_insert_with(|| TerminalStreamState {
-                redactor: StreamingRedactor::new(self.base_redactor.clone()),
-                emitted_bytes: 0,
-                truncated: false,
-                info_emitted: true,
-            });
-        entry.info_emitted = true;
+    /// Indicates that some terminal activity could not be admitted.
+    pub(crate) fn rejected_activity(&self) -> bool {
+        self.rejected
     }
 
-    fn evict_if_full(&mut self, incoming_id: &str) {
-        if self.streams.len() >= MAX_ACTIVE_TERMINAL_STREAMS
-            && !self.streams.contains_key(incoming_id)
-            && let Some(evict_key) = self.streams.keys().next().cloned()
-        {
-            self.streams.remove(&evict_key);
-        }
+    /// Returns whether `terminal_id` currently has an open, announced stream.
+    pub(crate) fn is_open(&self, terminal_id: &str) -> bool {
+        self.streams.contains_key(terminal_id)
     }
 
-    /// Renders `_meta.terminal_info` the first time `terminal_id` is seen.
-    fn terminal_info_frame(&mut self, call_id: &str, terminal_id: &str) -> Option<Value> {
-        self.evict_if_full(terminal_id);
-        let entry = self
-            .streams
-            .entry(terminal_id.to_owned())
-            .or_insert_with(|| TerminalStreamState {
-                redactor: StreamingRedactor::new(self.base_redactor.clone()),
-                emitted_bytes: 0,
-                truncated: false,
-                info_emitted: false,
-            });
-        if entry.info_emitted {
-            return None;
-        }
-        entry.info_emitted = true;
-        Some(build_notification(
+    /// Drops a stream whose initial `_meta.terminal_info` frame was never queued.
+    pub(crate) fn discard_unannounced(&mut self, terminal_id: &str) {
+        self.streams.remove(terminal_id);
+    }
+
+    fn terminal_info_frame(&self, call_id: &str, terminal_id: &str) -> Value {
+        build_notification(
             "session/update",
             json!({
                 "sessionId": self.session_id.as_str(),
@@ -153,7 +157,39 @@ impl AgentTerminalStreamer {
                     }
                 }
             }),
-        ))
+        )
+    }
+
+    fn open(&mut self, call_id: &str, terminal_id: &str, frames: &mut Vec<Value>) -> bool {
+        if !self.enabled || self.closed.contains(terminal_id) {
+            return false;
+        }
+        if let Some(entry) = self.streams.get(terminal_id) {
+            return entry.call_id == call_id;
+        }
+        if self.closed.len() + self.streams.len() >= MAX_ACTIVITY_IDS
+            || !activity_id_is_bounded(call_id)
+            || !activity_id_is_bounded(terminal_id)
+        {
+            self.rejected = true;
+            return false;
+        }
+        if self.streams.len() >= MAX_ACTIVE_TERMINAL_STREAMS
+            && let Some(key) = self.streams.keys().next().cloned()
+        {
+            frames.extend(self.close(&key, None, true));
+        }
+        self.streams.insert(
+            terminal_id.to_owned(),
+            TerminalStreamState {
+                redactor: StreamingRedactor::new(self.base_redactor.clone()),
+                emitted_bytes: 0,
+                truncated: false,
+                call_id: call_id.to_owned(),
+            },
+        );
+        frames.push(self.terminal_info_frame(call_id, terminal_id));
+        true
     }
 
     /// Processes a raw output chunk through [`StreamingRedactor`], enforces
@@ -166,10 +202,9 @@ impl AgentTerminalStreamer {
         raw_chunk: &str,
     ) -> Vec<Value> {
         let mut frames = Vec::new();
-        if !self.enabled || raw_chunk.is_empty() {
+        if !self.open(call_id, terminal_id, &mut frames) || raw_chunk.is_empty() {
             return frames;
         }
-        frames.extend(self.terminal_info_frame(call_id, terminal_id));
 
         let Some(entry) = self.streams.get_mut(terminal_id) else {
             return frames;
@@ -200,31 +235,49 @@ impl AgentTerminalStreamer {
         upstream_truncated: bool,
     ) -> Vec<Value> {
         let mut frames = Vec::new();
-        if !self.enabled {
-            return frames;
+        if self.open(call_id, terminal_id, &mut frames) {
+            frames.extend(self.close(terminal_id, exit_code, upstream_truncated));
         }
-        let mut truncated = upstream_truncated;
-        if let Some(mut entry) = self.streams.remove(terminal_id) {
+        frames
+    }
+
+    /// Closes each still-open stream and drops any incomplete redaction suffix.
+    pub(crate) fn finish(&mut self) -> Vec<Value> {
+        let mut frames = Vec::new();
+        while let Some(id) = self.streams.keys().next().cloned() {
+            frames.extend(self.close(&id, None, true));
+        }
+        frames
+    }
+
+    fn close(&mut self, terminal_id: &str, exit_code: Option<i32>, truncated: bool) -> Vec<Value> {
+        let mut frames = Vec::new();
+        let Some(mut entry) = self.streams.remove(terminal_id) else {
+            return frames;
+        };
+        self.closed.insert(terminal_id.to_owned());
+        // A forced exit has no reliable continuation for a partial secret.
+        if exit_code.is_some() || !truncated {
             let tail = entry.redactor.finish();
             if !entry.truncated
                 && let Some(bounded) = entry.take_within_budget(&tail, self.max_stream_bytes)
             {
                 frames.push(build_terminal_output_frame(
                     &self.session_id,
-                    call_id,
+                    &entry.call_id,
                     terminal_id,
                     bounded,
                 ));
             }
-            truncated |= entry.truncated;
         }
+        let truncated = truncated || entry.truncated;
         frames.push(build_notification(
             "session/update",
             json!({
                 "sessionId": self.session_id.as_str(),
                 "update": {
                     "sessionUpdate": "tool_call_update",
-                    "toolCallId": call_id,
+                    "toolCallId": entry.call_id,
                     "_meta": {
                         "terminal_exit": {
                             "terminal_id": terminal_id,
@@ -266,8 +319,6 @@ fn build_terminal_output_frame(
 /// Parameters for [`run_sandbox_command_with_live_terminal`].
 pub(crate) struct LiveTerminalRunParams<'a> {
     pub(crate) caps: NegotiatedClientCapabilities,
-    pub(crate) out_tx: &'a mpsc::Sender<Value>,
-    pub(crate) session_id: &'a SessionId,
     pub(crate) workspace_root: &'a CanonicalWorkspaceRoot,
     pub(crate) call_id: &'a str,
     pub(crate) terminal_id: &'a str,
@@ -275,8 +326,6 @@ pub(crate) struct LiveTerminalRunParams<'a> {
     pub(crate) args: &'a [String],
     pub(crate) timeout: Duration,
     pub(crate) max_output_bytes: usize,
-    pub(crate) max_stream_bytes: usize,
-    pub(crate) redactor: &'a SecretRedactor,
 }
 
 /// Executes an authorized command strictly inside [`WorkspaceSandbox`] while
@@ -285,10 +334,18 @@ pub(crate) struct LiveTerminalRunParams<'a> {
 pub(crate) async fn run_sandbox_command_with_live_terminal(
     params: LiveTerminalRunParams<'_>,
 ) -> Result<MediatedCommandOutput, CoreError> {
+    let context = MEDIATED_TERMINAL_CONTEXT
+        .try_with(|ctx| ctx.cancelled.clone())
+        .ok();
+    let stream_output = params.caps.terminal_output_meta && context.is_some();
+    let cancelled = async move {
+        if let Some(mut cancelled) = context {
+            let _ = cancelled.wait_for(|cancelled| *cancelled).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
     let LiveTerminalRunParams {
-        caps,
-        out_tx,
-        session_id,
         workspace_root,
         call_id,
         terminal_id,
@@ -296,173 +353,181 @@ pub(crate) async fn run_sandbox_command_with_live_terminal(
         args,
         timeout,
         max_output_bytes,
-        max_stream_bytes,
-        redactor,
+        ..
     } = params;
-    if !caps.terminal_output_meta {
-        return WorkspaceSandbox::run_command(
+    if !stream_output {
+        return WorkspaceSandbox::run_command_until(
             workspace_root,
             command,
             args,
             timeout,
             max_output_bytes,
+            None,
+            cancelled,
         )
         .await;
     }
 
-    let safe_title = redactor.redact(&format!("Execute: {command}"));
-    let started_frame = build_notification(
-        "session/update",
-        json!({
-            "sessionId": session_id.as_str(),
-            "update": {
-                "sessionUpdate": "tool_call",
-                "toolCallId": call_id,
-                "title": safe_title,
-                "kind": "execute",
-                "status": "in_progress",
-                "content": [
-                    {
-                        "type": "terminal",
-                        "terminalId": terminal_id,
-                    }
-                ],
-                "_meta": {
-                    "terminal_info": {
-                        "terminal_id": terminal_id,
-                        "cwd": workspace_root.as_str(),
-                    }
-                }
-            }
-        }),
-    );
-    let _ = out_tx.send(started_frame).await;
-
+    emit_mediated_event(TurnEvent::ToolCallStarted {
+        call_id: call_id.to_owned(),
+        title: format!("Execute: {command}"),
+        kind: ToolCallEventKind::Execute,
+        status: ToolCallEventStatus::InProgress,
+        locations: Vec::new(),
+        diff: None,
+    });
+    emit_mediated_event(TurnEvent::TerminalOutputDelta {
+        call_id: call_id.to_owned(),
+        terminal_id: terminal_id.to_owned(),
+        chunk: String::new(),
+    });
     let (chunk_tx, mut chunk_rx) = mpsc::channel::<String>(TERMINAL_STREAM_CHANNEL_CAPACITY);
-    let mut streamer = AgentTerminalStreamer::new(
-        caps,
-        session_id.clone(),
-        workspace_root.clone(),
-        max_stream_bytes,
-        redactor.clone(),
-    );
-    streamer.mark_terminal_info_emitted(terminal_id);
-
-    // Awaiting each frame propagates backpressure to the command instead of
-    // silently dropping output. Once the client is gone the receiver is dropped
-    // and the command still runs to completion.
     let forward_chunks = async {
         while let Some(chunk) = chunk_rx.recv().await {
-            let frames = streamer.on_chunk(call_id, terminal_id, &chunk);
-            if !send_all(out_tx, frames).await {
-                break;
-            }
+            emit_mediated_event(TurnEvent::TerminalOutputDelta {
+                call_id: call_id.to_owned(),
+                terminal_id: terminal_id.to_owned(),
+                chunk,
+            });
         }
-        drop(chunk_rx);
     };
     let (run_result, ()) = tokio::join!(
-        WorkspaceSandbox::run_command_streaming(
+        WorkspaceSandbox::run_command_until(
             workspace_root,
             command,
             args,
             timeout,
             max_output_bytes,
             Some(chunk_tx),
+            cancelled,
         ),
         forward_chunks,
     );
 
-    let (exit_code, truncated, status) = match &run_result {
-        Ok(out) if out.exit_code.unwrap_or(0) == 0 => (out.exit_code, out.truncated, "completed"),
-        Ok(out) => (out.exit_code, out.truncated, "failed"),
-        Err(_) => (None, false, "failed"),
+    let (exit_code, truncated) = match &run_result {
+        Ok(out) => (out.exit_code, out.truncated),
+        Err(_) => (None, true),
     };
-    let mut closing_frames = streamer.on_exit(call_id, terminal_id, exit_code, truncated);
-    closing_frames.push(build_notification(
-        "session/update",
-        json!({
-            "sessionId": session_id.as_str(),
-            "update": {
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": call_id,
-                "status": status,
-            }
+    emit_mediated_event(TurnEvent::TerminalExited {
+        call_id: call_id.to_owned(),
+        terminal_id: terminal_id.to_owned(),
+        exit_code,
+        truncated,
+    });
+    emit_mediated_event(TurnEvent::ToolCallUpdated {
+        call_id: call_id.to_owned(),
+        title: None,
+        kind: None,
+        status: Some(if exit_code == Some(0) {
+            ToolCallEventStatus::Completed
+        } else {
+            ToolCallEventStatus::Failed
         }),
-    ));
-    if !send_all(out_tx, closing_frames).await {
-        tracing::warn!("client disconnected before live terminal output was fully delivered");
-    }
-
+        output: None,
+        locations: Vec::new(),
+        diff: None,
+    });
     run_result
 }
 
-/// Sends `frames` in order, awaiting queue room. Returns `false` once the
-/// outbound channel is closed.
-async fn send_all(out_tx: &mpsc::Sender<Value>, frames: Vec<Value>) -> bool {
-    for frame in frames {
-        if out_tx.send(frame).await.is_err() {
-            return false;
-        }
-    }
-    true
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn live_terminal_run_emits_terminal_info_and_exit_exactly_once()
+    #[test]
+    fn eviction_closes_the_stream_and_late_events_cannot_reopen_it()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::TempDir::new()?;
-        let canonical = std::fs::canonicalize(dir.path())?;
-        let root = CanonicalWorkspaceRoot::new(canonical.to_string_lossy().into_owned())?;
-        let sid = SessionId::new("sess-term-once")?;
-        let (out_tx, mut out_rx) = mpsc::channel::<Value>(64);
-        let caps = NegotiatedClientCapabilities {
-            terminal_output_meta: true,
-            ..NegotiatedClientCapabilities::default()
-        };
-
-        let result = run_sandbox_command_with_live_terminal(LiveTerminalRunParams {
-            caps,
-            out_tx: &out_tx,
-            session_id: &sid,
-            workspace_root: &root,
-            call_id: "call-term-1",
-            terminal_id: "term-1",
-            command: "/bin/sh",
-            args: &[
-                "-c".to_owned(),
-                "printf 'hello-live-terminal\\n'".to_owned(),
-            ],
-            timeout: Duration::from_secs(5),
-            max_output_bytes: 64 * 1024,
-            max_stream_bytes: 64 * 1024,
-            redactor: &SecretRedactor::new(),
-        })
-        .await?;
-        assert_eq!(result.exit_code, Some(0));
-
-        let mut info_count = 0usize;
-        let mut exit_count = 0usize;
-        let mut output_text = String::new();
-        while let Ok(frame) = out_rx.try_recv() {
-            let meta = &frame["params"]["update"]["_meta"];
-            if meta.get("terminal_info").is_some() {
-                info_count += 1;
-            }
-            if let Some(data) = meta["terminal_output"]["data"].as_str() {
-                output_text.push_str(data);
-            }
-            if meta.get("terminal_exit").is_some() {
-                exit_count += 1;
-                assert_eq!(meta["terminal_exit"]["exit_code"], 0);
-            }
+        let mut streamer = AgentTerminalStreamer::new(
+            NegotiatedClientCapabilities {
+                terminal_output_meta: true,
+                ..NegotiatedClientCapabilities::default()
+            },
+            SessionId::new("capacity-test")?,
+            CanonicalWorkspaceRoot::new("/workspace".to_owned())?,
+            1024,
+            SecretRedactor::new(),
+        );
+        for i in 0..MAX_ACTIVE_TERMINAL_STREAMS {
+            let id = format!("{i:02}");
+            assert!(!streamer.on_chunk(&id, &id, "data").is_empty());
         }
-        assert_eq!(info_count, 1, "expected exact 1 _meta.terminal_info frame");
-        assert_eq!(exit_count, 1, "expected exact 1 _meta.terminal_exit frame");
-        assert!(output_text.contains("hello-live-terminal"));
+        let frames = streamer.on_chunk("new", "new", "data");
+        let first = frames.first().ok_or("missing eviction frame")?;
+        let exit = &first["params"]["update"]["_meta"]["terminal_exit"];
+        assert_eq!(first["params"]["update"]["toolCallId"], "00");
+        assert_eq!(exit["terminal_id"], "00");
+        assert_eq!(exit["truncated"], true);
+        assert!(exit["exit_code"].is_null());
+        assert!(streamer.on_chunk("00", "00", "late").is_empty());
+        assert!(streamer.on_exit("00", "00", Some(0), false).is_empty());
+        assert_eq!(streamer.finish().len(), MAX_ACTIVE_TERMINAL_STREAMS);
+        assert!(streamer.finish().is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_a_running_mediated_command_terminates_the_process()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = tempfile::tempdir()?;
+        let cwd = workspace.path().canonicalize()?;
+        let root = CanonicalWorkspaceRoot::new(cwd.to_string_lossy().into_owned())?;
+        let (cancel, cancelled) = watch::channel(false);
+        let (pid_tx, pid_rx) = tokio::sync::oneshot::channel();
+        let mut pid_tx = Some(pid_tx);
+        let sink: TurnEventSink = Box::new(move |event| {
+            if let TurnEvent::TerminalOutputDelta { chunk, .. } = event
+                && let Ok(pid) = chunk.trim().parse::<u32>()
+                && let Some(tx) = pid_tx.take()
+            {
+                let _ = tx.send(pid);
+            }
+        });
+        let args = [
+            "-c".to_owned(),
+            r#"printf '%s\n' "$$"; exec /bin/sleep 30"#.to_owned(),
+        ];
+        let command = MEDIATED_TERMINAL_CONTEXT.scope(
+            MediatedTerminalContext {
+                sink: Mutex::new(sink),
+                cancelled,
+            },
+            run_sandbox_command_with_live_terminal(LiveTerminalRunParams {
+                caps: NegotiatedClientCapabilities {
+                    terminal_output_meta: true,
+                    ..NegotiatedClientCapabilities::default()
+                },
+                workspace_root: &root,
+                call_id: "cancelled-command",
+                terminal_id: "cancelled-terminal",
+                command: "/bin/sh",
+                args: &args,
+                timeout: Duration::from_secs(30),
+                max_output_bytes: 1024,
+            }),
+        );
+        let (result, pid) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(command, async {
+                let pid = pid_rx.await;
+                cancel.send_replace(true);
+                pid
+            })
+        })
+        .await
+        .map_err(|_| "mediated command did not start and stop within the test deadline")?;
+        assert!(
+            matches!(result, Err(CoreError::Runtime(message)) if message == "mediated command cancelled")
+        );
+        let pid = pid?.to_string();
+        let status = tokio::process::Command::new("/bin/kill")
+            .args(["-0", &pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await?;
+        assert!(
+            !status.success(),
+            "mediated process {pid} was still present"
+        );
         Ok(())
     }
 }
