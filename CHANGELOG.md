@@ -4,6 +4,9 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+### Fixed
+- Fixed intermittent SQLite lock errors when multiple instances enable WAL on a new database at startup.
+
 ### Changed
 - Updated local verification and GitHub Actions to `kat0-pipeline` 0.24.1.
 
