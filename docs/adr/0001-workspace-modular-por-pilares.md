@@ -24,6 +24,8 @@ Estructurar el repositorio como un **Cargo Workspace** (`Edition 2024`, `resolve
 
 Las dependencias internas apuntan hacia capas inferiores o, dentro de la Capa 2, desde ACP hacia los adaptadores de persistencia, MCP y runtimes. El grafo es acíclico. Todos los crates heredan `[workspace.lints]` con `#![forbid(unsafe_code)]`, `missing_docs = "deny"`, `dead_code = "deny"` y denegación de `unwrap`/`expect`/`panic!`.
 
+El transporte JSON-RPC compartido de `kat0-nexus-runtimes` separa la lectura acotada de las salidas del proceso, la escritura serializada en su entrada y la correlación de mensajes. Una sola solicitud saliente espera respuesta por conexión a la vez. El lector sigue atendiendo notificaciones y solicitudes del runtime durante esa espera. El supervisor conserva la gestión del entorno y del grupo de procesos.
+
 ## Consecuencias
 
 - **Positivas:** pruebas unitarias instantáneas del dominio puro; aislamiento futuro de dependencias pesadas de ML tras *feature flags* o crate dedicado; verificación mecánica de fronteras con `cargo metadata` y `rust-code-mcp-forbidden_dependency_check`.
