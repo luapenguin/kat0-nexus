@@ -3,6 +3,7 @@
 //! Bounded, secret-redacting NDJSON JSON-RPC 2.0 framing and child-process
 //! client shared across ACP and App Server adapters.
 
+use std::fmt;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +15,7 @@ use kat0_nexus_core::jsonrpc::{
     build_response_err, build_response_ok, parse_frame,
 };
 use kat0_nexus_core::redaction::{WireDirection, WireTracer};
+use kat0_nexus_core::runtime::BoxFuture;
 use serde_json::{Value, json};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
@@ -200,6 +202,21 @@ impl TurnTimeouts {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReceiveMode<'a> {
+    Request(&'a str),
+    Stream,
+}
+
+impl fmt::Display for ReceiveMode<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Request(method) => write!(f, "waiting for '{method}'"),
+            Self::Stream => f.write_str("while streaming turn"),
+        }
+    }
+}
+
 /// Supervised child-process JSON-RPC 2.0 client over STDIO pipes.
 #[derive(Debug)]
 pub(crate) struct ChildJsonRpcClient {
@@ -365,14 +382,10 @@ impl ChildJsonRpcClient {
         params: Value,
         timeouts: TurnTimeouts,
         mut on_notification: impl FnMut(&str, &Value),
-        mut on_request: F,
+        on_request: F,
     ) -> Result<Value, CoreError>
     where
-        F: FnMut(
-            String,
-            Value,
-        )
-            -> kat0_nexus_core::runtime::BoxFuture<'static, Result<Value, JsonRpcError>>,
+        F: FnMut(String, Value) -> BoxFuture<'static, Result<Value, JsonRpcError>>,
     {
         let request_id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
@@ -381,125 +394,26 @@ impl ChildJsonRpcClient {
         let frame = build_request(request_id, method, params);
         self.stdin.write_frame(&frame).await?;
 
-        let hard_deadline = tokio::time::Instant::now() + timeouts.max_total;
-
-        loop {
-            let now = tokio::time::Instant::now();
-            if now >= hard_deadline {
-                return Err(CoreError::RuntimeTimedOut(format!(
-                    "{} exceeded max turn timeout ({}ms) waiting for '{method}'",
-                    self.channel,
-                    timeouts.max_total.as_millis()
-                )));
-            }
-            let remaining = hard_deadline.saturating_duration_since(now);
-            let step_budget = timeouts.idle.min(remaining);
-
-            let maybe_line = match tokio::time::timeout(
-                step_budget,
-                read_bounded_line(&mut self.stdout, self.limits),
-            )
-            .await
-            {
-                Ok(read_res) => read_res?,
-                Err(_) => {
-                    if tokio::time::Instant::now() >= hard_deadline {
-                        return Err(CoreError::RuntimeTimedOut(format!(
-                            "{} exceeded max turn timeout ({}ms) waiting for '{method}'",
-                            self.channel,
-                            timeouts.max_total.as_millis()
-                        )));
-                    }
-                    return Err(CoreError::RuntimeTimedOut(format!(
-                        "{} idle timeout after {}ms without activity waiting for '{method}'",
-                        self.channel,
-                        timeouts.idle.as_millis()
-                    )));
-                }
-            };
-
-            let Some(line) = maybe_line else {
-                let detail = self.redacted_stderr_summary().await;
-                return Err(CoreError::Runtime(match detail {
-                    Some(stderr_msg) => format!(
-                        "{} runtime closed stdout before responding to '{method}': {stderr_msg}",
-                        self.channel
-                    ),
-                    None => format!(
-                        "{} runtime closed stdout before responding to '{method}'",
-                        self.channel
-                    ),
-                }));
-            };
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Some(trace_line) =
-                self.tracer
-                    .format_frame(self.channel, WireDirection::Inbound, &line)
-            {
-                eprintln!("{trace_line}");
-            }
-            let parsed = match parse_frame(&line) {
-                Ok(frame) => frame,
-                Err(err) => {
-                    tracing::warn!(
-                        channel = self.channel,
-                        code = err.code,
-                        "ignoring non-JSON-RPC line from runtime"
-                    );
-                    continue;
-                }
-            };
-            match parsed {
-                InboundFrame::Notification {
-                    method: notif_method,
-                    params: notif_params,
-                } => {
-                    on_notification(&notif_method, &notif_params);
-                }
-                InboundFrame::Request {
-                    id,
-                    method: req_m,
-                    params: req_p,
-                } => {
-                    let cb_remaining =
-                        hard_deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if cb_remaining.is_zero() {
-                        return Err(CoreError::RuntimeTimedOut(format!(
-                            "{} exceeded max turn timeout ({}ms) while handling '{req_m}'",
-                            self.channel,
-                            timeouts.max_total.as_millis()
-                        )));
-                    }
-                    let resp =
-                        match tokio::time::timeout(cb_remaining, on_request(req_m, req_p)).await {
-                            Ok(Ok(val)) => build_response_ok(id, val),
-                            Ok(Err(err)) => build_response_err(id, &err),
-                            Err(_) => {
-                                return Err(CoreError::RuntimeTimedOut(format!(
-                                    "{} exceeded max turn timeout ({}ms) waiting on host callback",
-                                    self.channel,
-                                    timeouts.max_total.as_millis()
-                                )));
-                            }
-                        };
-                    self.stdin.write_frame(&resp).await?;
-                }
-                InboundFrame::Response { id, result, error } => {
-                    if id != expected_id {
-                        continue;
-                    }
-                    if let Some(err) = error {
-                        return Err(CoreError::Runtime(format!(
-                            "{} RPC error {} on '{method}': {}",
-                            self.channel, err.code, err.message
-                        )));
-                    }
-                    return Ok(result.unwrap_or(Value::Null));
-                }
-            }
-        }
+        let channel = self.channel;
+        self.receive_until(
+            timeouts,
+            ReceiveMode::Request(method),
+            |notif_method, notif_params| {
+                on_notification(notif_method, notif_params);
+                None
+            },
+            |id, result, error| {
+                (id == expected_id).then(|| match error {
+                    Some(err) => Err(CoreError::Runtime(format!(
+                        "{channel} RPC error {} on '{method}': {}",
+                        err.code, err.message
+                    ))),
+                    None => Ok(result.unwrap_or(Value::Null)),
+                })
+            },
+            on_request,
+        )
+        .await
     }
 
     /// Reads notifications until `on_notification` returns `Some(T)` using an
@@ -508,74 +422,101 @@ impl ChildJsonRpcClient {
     pub(crate) async fn read_notifications_until_with_handler<T, F>(
         &mut self,
         timeouts: TurnTimeouts,
-        mut on_notification: impl FnMut(&str, &Value) -> Option<T>,
-        mut on_request: F,
+        on_notification: impl FnMut(&str, &Value) -> Option<T>,
+        on_request: F,
     ) -> Result<T, CoreError>
     where
-        F: FnMut(
-            String,
-            Value,
-        )
-            -> kat0_nexus_core::runtime::BoxFuture<'static, Result<Value, JsonRpcError>>,
+        F: FnMut(String, Value) -> BoxFuture<'static, Result<Value, JsonRpcError>>,
     {
+        self.receive_until(
+            timeouts,
+            ReceiveMode::Stream,
+            on_notification,
+            |_, _, _| None,
+            on_request,
+        )
+        .await
+    }
+
+    async fn receive_until<T>(
+        &mut self,
+        timeouts: TurnTimeouts,
+        mode: ReceiveMode<'_>,
+        mut on_notification: impl FnMut(&str, &Value) -> Option<T>,
+        mut on_response: impl FnMut(
+            Value,
+            Option<Value>,
+            Option<JsonRpcError>,
+        ) -> Option<Result<T, CoreError>>,
+        mut on_request: impl FnMut(String, Value) -> BoxFuture<'static, Result<Value, JsonRpcError>>,
+    ) -> Result<T, CoreError> {
         let hard_deadline = tokio::time::Instant::now() + timeouts.max_total;
+        let channel = self.channel;
+        let max_total_ms = timeouts.max_total.as_millis();
+        let max_timeout = || {
+            CoreError::RuntimeTimedOut(format!(
+                "{channel} exceeded max turn timeout ({max_total_ms}ms) {mode}"
+            ))
+        };
 
         loop {
             let now = tokio::time::Instant::now();
             if now >= hard_deadline {
-                return Err(CoreError::RuntimeTimedOut(format!(
-                    "{} exceeded max turn timeout ({}ms) while streaming turn",
-                    self.channel,
-                    timeouts.max_total.as_millis()
-                )));
+                return Err(max_timeout());
             }
-            let remaining = hard_deadline.saturating_duration_since(now);
-            let step_budget = timeouts.idle.min(remaining);
-
+            let step_budget = timeouts
+                .idle
+                .min(hard_deadline.saturating_duration_since(now));
             let maybe_line = match tokio::time::timeout(
                 step_budget,
                 read_bounded_line(&mut self.stdout, self.limits),
             )
             .await
             {
-                Ok(read_res) => read_res?,
+                Ok(result) => result?,
+                Err(_) if tokio::time::Instant::now() >= hard_deadline => return Err(max_timeout()),
                 Err(_) => {
-                    if tokio::time::Instant::now() >= hard_deadline {
-                        return Err(CoreError::RuntimeTimedOut(format!(
-                            "{} exceeded max turn timeout ({}ms) while streaming turn",
-                            self.channel,
-                            timeouts.max_total.as_millis()
-                        )));
-                    }
                     return Err(CoreError::RuntimeTimedOut(format!(
-                        "{} idle timeout after {}ms without activity while streaming turn",
-                        self.channel,
+                        "{channel} idle timeout after {}ms without activity {mode}",
                         timeouts.idle.as_millis()
                     )));
                 }
             };
 
             let Some(line) = maybe_line else {
-                let detail = self.redacted_stderr_summary().await;
-                return Err(CoreError::Runtime(match detail {
-                    Some(stderr_msg) => format!(
-                        "{} runtime exited while streaming turn: {stderr_msg}",
-                        self.channel
-                    ),
-                    None => format!("{} runtime exited while streaming turn", self.channel),
-                }));
+                let mut message = match mode {
+                    ReceiveMode::Request(method) => {
+                        format!("{channel} runtime closed stdout before responding to '{method}'")
+                    }
+                    ReceiveMode::Stream => format!("{channel} runtime exited while streaming turn"),
+                };
+                if let Some(detail) = self.redacted_stderr_summary().await {
+                    message.push_str(": ");
+                    message.push_str(&detail);
+                }
+                return Err(CoreError::Runtime(message));
             };
             if line.trim().is_empty() {
                 continue;
             }
             if let Some(trace_line) =
                 self.tracer
-                    .format_frame(self.channel, WireDirection::Inbound, &line)
+                    .format_frame(channel, WireDirection::Inbound, &line)
             {
                 eprintln!("{trace_line}");
             }
-            let Ok(parsed) = parse_frame(&line) else {
-                continue;
+            let parsed = match parse_frame(&line) {
+                Ok(frame) => frame,
+                Err(err) => {
+                    if let ReceiveMode::Request(_) = mode {
+                        tracing::warn!(
+                            channel,
+                            code = err.code,
+                            "ignoring non-JSON-RPC line from runtime"
+                        );
+                    }
+                    continue;
+                }
             };
             match parsed {
                 InboundFrame::Notification { method, params } => {
@@ -588,34 +529,41 @@ impl ChildJsonRpcClient {
                         hard_deadline.saturating_duration_since(tokio::time::Instant::now());
                     if cb_remaining.is_zero() {
                         return Err(CoreError::RuntimeTimedOut(format!(
-                            "{} exceeded max turn timeout ({}ms) while handling '{method}'",
-                            self.channel,
-                            timeouts.max_total.as_millis()
+                            "{channel} exceeded max turn timeout ({max_total_ms}ms) while handling '{method}'"
                         )));
                     }
-                    let resp = match tokio::time::timeout(cb_remaining, on_request(method, params))
-                        .await
+                    let response = match tokio::time::timeout(
+                        cb_remaining,
+                        on_request(method, params),
+                    )
+                    .await
                     {
-                        Ok(Ok(val)) => build_response_ok(id, val),
+                        Ok(Ok(value)) => build_response_ok(id, value),
                         Ok(Err(err)) => build_response_err(id, &err),
                         Err(_) => {
                             return Err(CoreError::RuntimeTimedOut(format!(
-                                "{} exceeded max turn timeout ({}ms) waiting on host callback",
-                                self.channel,
-                                timeouts.max_total.as_millis()
+                                "{channel} exceeded max turn timeout ({max_total_ms}ms) waiting on host callback"
                             )));
                         }
                     };
-                    self.stdin.write_frame(&resp).await?;
+                    self.stdin.write_frame(&response).await?;
                 }
-                InboundFrame::Response { .. } => {}
+                InboundFrame::Response { id, result, error } => {
+                    if let Some(done) = on_response(id, result, error) {
+                        return done;
+                    }
+                }
             }
         }
     }
 
     async fn redacted_stderr_summary(&mut self) -> Option<String> {
-        if let Some(handle) = self.stderr_task.take() {
-            let _ = tokio::time::timeout(Duration::from_millis(50), handle).await;
+        if let Some(handle) = self.stderr_task.as_mut()
+            && tokio::time::timeout(Duration::from_millis(50), handle)
+                .await
+                .is_ok()
+        {
+            self.stderr_task = None;
         }
         let guard = self.stderr_tail.lock().await;
         if guard.is_empty() {
@@ -633,17 +581,19 @@ impl ChildJsonRpcClient {
     /// Terminates the supervised child process group cleanly (`SIGTERM -> grace -> SIGKILL`).
     pub(crate) async fn shutdown(&mut self, grace: Duration) -> ShutdownStage {
         let stage = self.process.shutdown_gracefully(grace).await;
+        self.abort_stderr_capture();
+        stage
+    }
+
+    fn abort_stderr_capture(&mut self) {
         if let Some(handle) = self.stderr_task.take() {
             handle.abort();
         }
-        stage
     }
 }
 
 impl Drop for ChildJsonRpcClient {
     fn drop(&mut self) {
-        if let Some(handle) = self.stderr_task.take() {
-            handle.abort();
-        }
+        self.abort_stderr_capture();
     }
 }
