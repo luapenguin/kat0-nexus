@@ -36,6 +36,7 @@ use crate::BrokerBindTarget;
 
 use super::{BrokerSessionBinding, McpBrokerService};
 const MAX_BROKER_INFLIGHT_REQUESTS: usize = 64;
+const BROKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const BROKER_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_ACTIVE_SESSION_TOKENS: usize = 256;
 
@@ -362,9 +363,15 @@ impl LocalHttpBroker {
     pub async fn shutdown(&mut self) {
         self.revoke();
         self.cancellation.cancel();
-        if let Some(handle) = self.server_task.take() {
+        if let Some(handle) = self.server_task.as_mut()
+            && tokio::time::timeout(BROKER_SHUTDOWN_TIMEOUT, &mut *handle)
+                .await
+                .is_err()
+        {
+            handle.abort();
             let _ = handle.await;
         }
+        self.server_task.take();
     }
 }
 
@@ -372,6 +379,9 @@ impl Drop for LocalHttpBroker {
     fn drop(&mut self) {
         self.revoke();
         self.cancellation.cancel();
+        if let Some(handle) = &self.server_task {
+            handle.abort();
+        }
     }
 }
 

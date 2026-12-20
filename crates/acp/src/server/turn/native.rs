@@ -159,9 +159,11 @@ async fn start_and_register_native_session(
     {
         let mut sessions = state.sessions.lock().await;
         if let Some(session) = sessions.get_mut(session_id) {
-            session
-                .native_sessions
-                .insert(started.runtime_id.clone(), started.clone());
+            if !session.lifecycle.is_cancelling() {
+                session
+                    .native_sessions
+                    .insert(started.runtime_id.clone(), started.clone());
+            }
             return Ok(started);
         }
     }

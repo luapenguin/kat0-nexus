@@ -1150,7 +1150,13 @@ async fn native_mode_selector_syncs_switches_across_runtimes_supports_set_mode_a
         "permissive native `auto` mode must never weaken WorkspacePermissionManager"
     );
 
-    // 3. Legacy ACP `session/set_mode` updates mode immediately, syncs open native session, and notifies client.
+    // Pipelined session creation and mode change must finish before the next prompt.
+    send_json(
+        &mut client_to_srv,
+        &json!({"jsonrpc": "2.0", "id": 40, "method": "session/new",
+            "params": { "cwd": dir.path(), "mcpServers": [] }}),
+    )
+    .await?;
     send_json(
         &mut client_to_srv,
         &json!({
@@ -1161,6 +1167,16 @@ async fn native_mode_selector_syncs_switches_across_runtimes_supports_set_mode_a
         }),
     )
     .await?;
+    send_json(
+        &mut client_to_srv,
+        &json!({"jsonrpc": "2.0", "id": 41, "method": "session/prompt",
+            "params": { "sessionId": sid_str,
+                "prompt": [{"type": "text", "text": "Run turn under plan mode"}] }}),
+    )
+    .await?;
+    let (new_session, before_new) = read_until_response_id(&mut client_reader, 40).await?;
+    assert!(new_session["result"]["sessionId"].is_string());
+    assert!(before_new.iter().all(|frame| frame.get("id").is_none()));
     let (set_mode_resp, set_mode_notifs) = read_until_response_id(&mut client_reader, 4).await?;
     assert!(set_mode_resp.get("error").is_none());
     assert!(set_mode_notifs.iter().any(|n| {
@@ -1178,6 +1194,14 @@ async fn native_mode_selector_syncs_switches_across_runtimes_supports_set_mode_a
             .map(|g| g.last().and_then(Option::as_deref) == Some("plan"))
             .unwrap_or(false)
     );
+
+    let (plan_reply, plan_updates) = read_until_response_id(&mut client_reader, 41).await?;
+    assert_eq!(plan_reply["result"]["stopReason"], "end_turn");
+    assert!(plan_updates.iter().any(|update| {
+        update["params"]["update"]["content"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("mode: plan"))
+    }));
 
     // 4. Switching to Codex preserves shared `plan` mode and updates selector to Codex's 2 modes.
     send_json(

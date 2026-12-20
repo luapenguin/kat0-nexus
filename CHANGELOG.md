@@ -4,6 +4,10 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+### Fixed
+- Process ACP cancellations, workspace trust revocations, and client replies while an earlier request is still running. Keep ordinary requests in arrival order and reject excess requests when the queue is full.
+- Cancel prompts waiting in the ACP dispatch queue and bound connection shutdown when work or output is stalled.
+
 ## [0.1.5] - 2026-12-20
 
 ### Added

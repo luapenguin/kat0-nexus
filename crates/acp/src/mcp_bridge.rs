@@ -34,24 +34,28 @@ const PERMISSION_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 use crate::server::{ServerState, TurnLifecycle, spill_large_output};
 
+type PendingRequests = HashMap<u64, oneshot::Sender<Result<Value, JsonRpcError>>>;
+
 /// Shared outbound-request registry for server -> client ACP RPCs such as
 /// `session/request_permission`.
 #[derive(Debug)]
 pub(crate) struct OutboundClientRpc {
     out_tx: mpsc::Sender<Value>,
     next_id: AtomicU64,
-    pending: StdMutex<HashMap<u64, oneshot::Sender<Result<Value, JsonRpcError>>>>,
+    pending: StdMutex<Option<PendingRequests>>,
 }
 
 struct PendingRequestGuard<'a> {
-    pending: &'a StdMutex<HashMap<u64, oneshot::Sender<Result<Value, JsonRpcError>>>>,
+    pending: &'a StdMutex<Option<PendingRequests>>,
     id: u64,
 }
 
 impl Drop for PendingRequestGuard<'_> {
     fn drop(&mut self) {
         let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.remove(&self.id);
+        if let Some(pending) = guard.as_mut() {
+            pending.remove(&self.id);
+        }
     }
 }
 
@@ -60,7 +64,7 @@ impl OutboundClientRpc {
         Self {
             out_tx,
             next_id: AtomicU64::new(1),
-            pending: StdMutex::new(HashMap::new()),
+            pending: StdMutex::new(Some(HashMap::new())),
         }
     }
 
@@ -74,7 +78,10 @@ impl OutboundClientRpc {
         let (tx, rx) = oneshot::channel();
         {
             let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.insert(id, tx);
+            let pending = guard
+                .as_mut()
+                .ok_or_else(|| CoreError::PermissionDenied("ACP client disconnected".to_owned()))?;
+            pending.insert(id, tx);
         }
         // RAII guard ensures `id` is evicted even if this future is cancelled via `tokio::select!`.
         let _cleanup = PendingRequestGuard {
@@ -124,10 +131,19 @@ impl OutboundClientRpc {
         self.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .len()
+            .as_ref()
+            .map_or(0, HashMap::len)
     }
 
-    pub(crate) async fn resolve_response(
+    /// Closes correlation and wakes permission, filesystem and elicitation waiters at EOF.
+    pub(crate) fn disconnect(&self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+
+    pub(crate) fn resolve_response(
         &self,
         id: Value,
         result: Option<Value>,
@@ -138,7 +154,7 @@ impl OutboundClientRpc {
         };
         let waiter = {
             let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.remove(&num_id)
+            guard.as_mut().and_then(|pending| pending.remove(&num_id))
         };
         if let Some(tx) = waiter {
             let outcome = match error {

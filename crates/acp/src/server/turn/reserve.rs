@@ -4,6 +4,7 @@
 //! cancel-drain waiting and optional FIFO prompt queuing.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use kat0_nexus_core::capabilities::TraceParent;
@@ -123,15 +124,22 @@ pub(super) async fn reserve_turn_slot(
     session_id: &SessionId,
     turn_id: &TurnId,
     registered: oneshot::Sender<()>,
-) -> Result<ReservedTurnPlan, JsonRpcError> {
+    cancelled: Arc<AtomicBool>,
+) -> Result<Option<ReservedTurnPlan>, JsonRpcError> {
     let (wait, deadline) = {
         let mut sessions = state.sessions.lock().await;
+        // Transfer cancellation from the dispatch queue to the session lifecycle
+        // while holding the same lock as the reader's session cancellation.
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        drop(cancelled);
         let session = sessions
             .get_mut(session_id)
             .ok_or_else(|| unknown_session(session_id))?;
         if is_idle(session) && session.queued_prompts.is_empty() {
             let _ = registered.send(());
-            return claim_slot(session, turn_id);
+            return claim_slot(session, turn_id).map(Some);
         }
         let queued = enqueue_prompt(
             session,
@@ -156,7 +164,7 @@ pub(super) async fn reserve_turn_slot(
                 .is_some_and(|head| &head.turn_id == turn_id) =>
         {
             session.queued_prompts.pop_front();
-            claim_slot(session, turn_id)
+            claim_slot(session, turn_id).map(Some)
         }
         Ok(_) => Err(unknown_session(session_id)),
         Err(_) => {
@@ -251,9 +259,15 @@ mod tests {
                 (Arc::clone(state), session_id.clone(), claimed.clone());
             let task = tokio::spawn(async move {
                 assert!(
-                    reserve_turn_slot(&state, &session_id, &turn_id, registered)
-                        .await
-                        .is_ok()
+                    reserve_turn_slot(
+                        &state,
+                        &session_id,
+                        &turn_id,
+                        registered,
+                        Arc::new(AtomicBool::new(false))
+                    )
+                    .await
+                    .is_ok()
                 );
                 assert!(claimed.send(position).await.is_ok());
                 assert!(released.await.is_ok());

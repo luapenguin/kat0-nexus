@@ -12,6 +12,7 @@ mod reserve;
 mod sink;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent_client_protocol::v1::schema::{PromptRequest, PromptResponse, StopReason};
 use kat0_nexus_core::capabilities::TraceParent;
@@ -52,8 +53,9 @@ pub(super) async fn handle_session_prompt(
     id: Value,
     params: Value,
     registered: oneshot::Sender<()>,
+    cancelled: Arc<AtomicBool>,
 ) {
-    let result = execute_session_prompt(&state, &out_tx, params, registered).await;
+    let result = execute_session_prompt(&state, &out_tx, params, registered, cancelled).await;
     let frame = match result {
         Ok(val) => build_response_ok(id, val),
         Err(err) => build_response_err(id, &err),
@@ -66,7 +68,11 @@ async fn execute_session_prompt(
     out_tx: &mpsc::Sender<Value>,
     params: Value,
     registered: oneshot::Sender<()>,
+    cancelled: Arc<AtomicBool>,
 ) -> Result<Value, JsonRpcError> {
+    if cancelled.load(Ordering::Acquire) {
+        return cancelled_response();
+    }
     let traceparent = TraceParent::from_meta_params(&params);
     let req: PromptRequest = serde_json::from_value(params).map_err(|err| {
         JsonRpcError::new(ERR_INVALID_PARAMS, format!("invalid session/prompt: {err}"))
@@ -123,13 +129,22 @@ async fn execute_session_prompt(
         && prompt_resources.is_empty()
         && let Some(local_cmd) = parse_local_command(&prompt_text)
     {
+        if cancelled.load(Ordering::Acquire) {
+            return cancelled_response();
+        }
+        drop(cancelled);
+        let result = execute_local_command(state, out_tx, &session_id, local_cmd).await;
         let _ = registered.send(());
-        return execute_local_command(state, out_tx, &session_id, local_cmd).await;
+        return result;
     }
 
     let turn_id = new_turn_id().map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
-    let reserved = reserve_turn_slot(state, &session_id, &turn_id, registered).await?;
+    let Some(reserved) =
+        reserve_turn_slot(state, &session_id, &turn_id, registered, cancelled).await?
+    else {
+        return cancelled_response();
+    };
     let negotiated_caps = *state.client_capabilities.read().await;
     emit_state_update(negotiated_caps, out_tx, &session_id, "running").await;
 
@@ -151,6 +166,11 @@ async fn execute_session_prompt(
     release_turn_slot(state, &session_id).await;
     emit_state_update(negotiated_caps, out_tx, &session_id, "idle").await;
     result
+}
+
+fn cancelled_response() -> Result<Value, JsonRpcError> {
+    serde_json::to_value(PromptResponse::new(StopReason::Cancelled))
+        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))
 }
 
 /// Creates a turn identifier that stays unique across restarts and processes
@@ -275,8 +295,7 @@ async fn execute_reserved_prompt(
         let _ = adapter
             .cancel_turn(&session_id, &prepared.native_session)
             .await;
-        return serde_json::to_value(PromptResponse::new(StopReason::Cancelled))
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")));
+        return cancelled_response();
     }
 
     let turn_redactor = state.redactor.snapshot();
@@ -335,8 +354,7 @@ async fn execute_reserved_prompt(
         delivery,
     }) = exec_result
     else {
-        return serde_json::to_value(PromptResponse::new(StopReason::Cancelled))
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")));
+        return cancelled_response();
     };
 
     let effective_model_id = outcome
