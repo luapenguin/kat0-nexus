@@ -222,9 +222,9 @@ async fn render_status(
         .list_checkpoints(session_id.clone())
         .await
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
-    let metrics = state
+    let latest_metric = state
         .store
-        .list_token_metrics(session_id.clone())
+        .latest_token_metric(session_id.clone())
         .await
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
@@ -252,7 +252,7 @@ async fn render_status(
         out.push_str(&format!("- checkpoints: {}\n", cp_list.join(", ")));
     }
 
-    if let Some(last) = metrics.last() {
+    if let Some(last) = latest_metric {
         let real_in = last
             .real_input_tokens
             .map(|v| v.to_string())

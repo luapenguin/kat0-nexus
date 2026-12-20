@@ -20,7 +20,6 @@ use kat0_nexus_core::jsonrpc::{
 };
 use kat0_nexus_core::mcp::summarize_client_mcp_server_names;
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, WorkspaceRootSet};
-use kat0_nexus_core::runtime::ModelDescriptor;
 use kat0_nexus_core::session::{EventKind, RuntimeSessionStatus, SessionEvent, SessionId};
 use kat0_nexus_core::time::now_epoch_ms;
 use kat0_nexus_runtimes::{
@@ -32,7 +31,8 @@ use tokio::sync::mpsc;
 use crate::commands::build_available_commands_notification;
 use crate::config_options::{SessionSelection, build_config_options_json};
 use crate::errors::core_to_rpc;
-use crate::updates::{build_ephemeral_notice, emit_usage_update};
+use crate::session_lifecycle::emit_latest_real_usage_if_known;
+use crate::updates::build_ephemeral_notice;
 
 use super::prompt_content::{canonicalize_cwd, random_id_nonce};
 use super::response_label::{format_response_label, has_visible_text};
@@ -379,25 +379,6 @@ async fn replay_persisted_events(
                     .await;
             }
         }
-    }
-}
-
-async fn emit_latest_real_usage_if_known(
-    state: &ServerState,
-    out_tx: &mpsc::Sender<Value>,
-    session_id: &SessionId,
-    active_model: Option<&ModelDescriptor>,
-) {
-    if let Some(model) = active_model
-        && let Some(window_size) = model.context_window_tokens.filter(|s| *s > 0)
-        && let Ok(metrics) = state.store.list_token_metrics(session_id.clone()).await
-        && let Some(real_used) = metrics
-            .iter()
-            .rev()
-            .find(|m| m.runtime_id == model.runtime_id && m.real_input_tokens.is_some())
-            .and_then(|m| m.real_input_tokens)
-    {
-        emit_usage_update(out_tx, session_id, real_used, window_size).await;
     }
 }
 

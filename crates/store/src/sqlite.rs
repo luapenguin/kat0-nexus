@@ -140,6 +140,29 @@ impl SqliteStore {
             .map_err(|_| CoreError::Storage("sqlite mutex poisoned".to_owned()))
     }
 
+    /// Refreshes planner statistics for a newly opened long-lived connection.
+    pub(crate) fn optimize_on_open(&self) -> Result<(), CoreError> {
+        self.lock_conn()?
+            .execute_batch("PRAGMA optimize=0x10002")
+            .map_err(|err| CoreError::storage("SQLite startup optimization failed", err))
+    }
+
+    /// Lets SQLite refresh the statistics used by the connection before closing.
+    pub(crate) fn optimize_on_close(&self) -> Result<(), CoreError> {
+        self.lock_conn()?
+            .execute_batch("PRAGMA optimize")
+            .map_err(|err| CoreError::storage("SQLite shutdown optimization failed", err))
+    }
+
+    /// Closes the connection and reports any error from SQLite.
+    pub(crate) fn close(self) -> Result<(), CoreError> {
+        self.conn
+            .into_inner()
+            .map_err(|_| CoreError::Storage("sqlite mutex poisoned".to_owned()))?
+            .close()
+            .map_err(|(_, err)| CoreError::storage("failed to close SQLite connection", err))
+    }
+
     /// Verifies WAL mode, schema version, FTS5 readiness, and restrictive permissions.
     pub fn health_check(&self) -> Result<StoreHealth, CoreError> {
         let conn = self.lock_conn()?;

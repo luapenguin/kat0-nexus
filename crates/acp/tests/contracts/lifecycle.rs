@@ -1565,7 +1565,8 @@ async fn stage3_session_list_isolation_pagination_titles_and_resume_without_repl
     const TITLE_SECRET: &str = "sk_title_secret_do_not_persist_99";
 
     let (codex, agy) = build_multi_runtime_adapters()?;
-    let store = AsyncSqliteStore::open_in_memory().await?;
+    let data_dir = TempDir::new()?;
+    let db_path = data_dir.path().join("sessions.db");
     let mut redactor = SecretRedactor::new();
     redactor.register(SecretString::from(TITLE_SECRET.to_owned()));
 
@@ -1582,7 +1583,7 @@ async fn stage3_session_list_isolation_pagination_titles_and_resume_without_repl
     {
         let server = build_test_server(
             NexusConfig::default(),
-            store.clone(),
+            AsyncSqliteStore::open(&db_path).await?,
             vec![
                 Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,
                 Arc::clone(&agy) as Arc<dyn RuntimeAdapter>,
@@ -1753,11 +1754,11 @@ async fn stage3_session_list_isolation_pagination_titles_and_resume_without_repl
         client.close_and_join().await?;
     }
 
-    // 2. Fresh client reconnects over the same SQLite store and invokes `session/resume`.
+    // 2. Reopen the database on a fresh connection and invoke `session/resume`.
     {
         let server = build_test_server(
             NexusConfig::default(),
-            store.clone(),
+            AsyncSqliteStore::open(&db_path).await?,
             vec![
                 Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,
                 Arc::clone(&agy) as Arc<dyn RuntimeAdapter>,

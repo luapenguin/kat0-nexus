@@ -12,6 +12,7 @@ use kat0_nexus_core::jsonrpc::{ERR_INVALID_PARAMS, JsonRpcError, build_notificat
 use kat0_nexus_core::mcp::summarize_client_mcp_server_names;
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, WorkspaceRootSet};
 use kat0_nexus_core::redaction::SecretRedactor;
+use kat0_nexus_core::runtime::ModelDescriptor;
 use kat0_nexus_core::session::{
     EventId, MAX_LIST_PAGE_SIZE, OpaqueListCursor, RuntimeSessionStatus, SessionId, SessionSummary,
     SessionTitle, format_epoch_ms_iso8601,
@@ -29,6 +30,24 @@ use crate::server::{
     random_id_nonce,
 };
 use crate::updates::emit_usage_update;
+
+/// Restores real usage for the active runtime when reopening a session.
+pub(crate) async fn emit_latest_real_usage_if_known(
+    state: &ServerState,
+    out_tx: &mpsc::Sender<Value>,
+    session_id: &SessionId,
+    active_model: Option<&ModelDescriptor>,
+) {
+    if let Some(model) = active_model
+        && let Some(window_size) = model.context_window_tokens.filter(|s| *s > 0)
+        && let Ok(Some(real_used)) = state
+            .store
+            .latest_reported_input_tokens(session_id.clone(), model.runtime_id.clone())
+            .await
+    {
+        emit_usage_update(out_tx, session_id, real_used, window_size).await;
+    }
+}
 
 /// Requires a persisted workspace identity matching the requested canonical root.
 pub(crate) fn verify_session_workspace_root(
@@ -364,17 +383,7 @@ pub(crate) async fn handle_session_resume(
         )
     };
 
-    if let Some(model) = active_model
-        && let Some(window_size) = model.context_window_tokens.filter(|s| *s > 0)
-        && let Ok(metrics) = state.store.list_token_metrics(session_id.clone()).await
-        && let Some(real_used) = metrics
-            .iter()
-            .rev()
-            .find(|m| m.runtime_id == model.runtime_id && m.real_input_tokens.is_some())
-            .and_then(|m| m.real_input_tokens)
-    {
-        emit_usage_update(out_tx, &session_id, real_used, window_size).await;
-    }
+    emit_latest_real_usage_if_known(state, out_tx, &session_id, active_model.as_ref()).await;
 
     let mut post_notifications = vec![build_available_commands_notification(&session_id)];
     if let Some(mcp_notice) =

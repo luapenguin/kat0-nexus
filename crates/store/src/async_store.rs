@@ -5,6 +5,8 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::mcp::McpToolGrant;
@@ -20,7 +22,7 @@ use kat0_nexus_core::session::{
 use kat0_nexus_core::traits::{
     CatalogCache, McpGrantStore, NewSessionEvent, SessionRecallStore, SessionStore,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::sqlite::{SqliteStore, StoreHealth};
 
@@ -29,13 +31,25 @@ const WORKER_QUEUE_CAPACITY: usize = 256;
 
 type StoreJob = Box<dyn FnOnce(&SqliteStore) + Send + 'static>;
 
+enum WorkerMessage {
+    Run(StoreJob),
+    Shutdown,
+}
+
+struct WorkerShutdown {
+    // Keep one slot free for shutdown, even when the operation queue is full.
+    permit: Mutex<Option<mpsc::OwnedPermit<WorkerMessage>>>,
+    completed: watch::Receiver<Option<Result<(), String>>>,
+}
+
 /// Cloneable async handle to a dedicated SQLite worker thread.
 ///
 /// Dropping all clones closes the bounded channel and shuts down the worker
 /// thread cleanly without blocking the Tokio reactor.
 #[derive(Clone)]
 pub struct AsyncSqliteStore {
-    tx: mpsc::Sender<StoreJob>,
+    tx: mpsc::Sender<WorkerMessage>,
+    shutdown: Arc<WorkerShutdown>,
 }
 
 impl fmt::Debug for AsyncSqliteStore {
@@ -58,8 +72,12 @@ impl AsyncSqliteStore {
     }
 
     async fn spawn_worker(path: Option<PathBuf>) -> Result<Self, CoreError> {
-        let (tx, mut rx) = mpsc::channel::<StoreJob>(WORKER_QUEUE_CAPACITY);
+        let (tx, mut rx) = mpsc::channel(WORKER_QUEUE_CAPACITY + 1);
+        let shutdown_permit = tx.clone().try_reserve_owned().map_err(|_| {
+            CoreError::Storage("failed to reserve SQLite worker shutdown slot".to_owned())
+        })?;
         let (init_tx, init_rx) = oneshot::channel::<Result<(), CoreError>>();
+        let (completed_tx, completed) = watch::channel(None);
 
         std::thread::Builder::new()
             .name("nexus-sqlite-worker".to_owned())
@@ -79,8 +97,19 @@ impl AsyncSqliteStore {
                     }
                 };
 
-                while let Some(job) = rx.blocking_recv() {
-                    job(&store);
+                while let Some(message) = rx.blocking_recv() {
+                    match message {
+                        WorkerMessage::Run(job) => job(&store),
+                        WorkerMessage::Shutdown => {
+                            rx.close();
+                            let optimized = store.optimize_on_close();
+                            let closed = store.close();
+                            completed_tx.send_replace(Some(
+                                closed.and(optimized).map_err(|err| err.to_string()),
+                            ));
+                            return;
+                        }
+                    }
                 }
             })
             .map_err(|err| CoreError::storage("failed to spawn sqlite worker thread", err))?;
@@ -89,21 +118,78 @@ impl AsyncSqliteStore {
             CoreError::Storage("sqlite worker exited during initialization".into())
         })??;
 
-        Ok(Self { tx })
+        Ok(Self {
+            tx,
+            shutdown: Arc::new(WorkerShutdown {
+                permit: Mutex::new(Some(shutdown_permit)),
+                completed,
+            }),
+        })
+    }
+
+    /// Drains accepted operations and waits up to `timeout` for SQLite to close.
+    ///
+    /// The first call rejects new work on all clones. If the deadline expires,
+    /// draining continues on the worker and a later call can await the same
+    /// outcome. A maintenance error is reported after closing the connection.
+    pub async fn shutdown(&self, timeout: Duration) -> Result<(), CoreError> {
+        if let Some(permit) = self
+            .shutdown
+            .permit
+            .lock()
+            .map_err(|_| CoreError::Storage("SQLite worker admission lock poisoned".to_owned()))?
+            .take()
+        {
+            permit.send(WorkerMessage::Shutdown);
+        }
+
+        let mut completed = self.shutdown.completed.clone();
+        let result = tokio::time::timeout(timeout, completed.wait_for(Option::is_some))
+            .await
+            .map_err(|_| CoreError::Storage("SQLite worker shutdown exceeded its deadline".into()))?
+            .map_err(|_| {
+                CoreError::Storage("SQLite worker exited before confirming shutdown".into())
+            })?;
+        match result.as_ref() {
+            Some(Ok(())) => Ok(()),
+            Some(Err(error)) => Err(CoreError::Storage(error.clone())),
+            None => Err(CoreError::Storage("SQLite shutdown result missing".into())),
+        }
+    }
+
+    /// Refreshes SQLite planner statistics at startup of a long-lived connection.
+    pub async fn optimize_on_open(&self) -> Result<(), CoreError> {
+        self.run(SqliteStore::optimize_on_open).await
     }
 
     async fn run<T: Send + 'static>(
         &self,
         op: impl FnOnce(&SqliteStore) -> Result<T, CoreError> + Send + 'static,
     ) -> Result<T, CoreError> {
+        let closed = || CoreError::Storage("SQLite worker is closed to new operations".to_owned());
+        let admission = || {
+            self.shutdown
+                .permit
+                .lock()
+                .map_err(|_| CoreError::Storage("SQLite worker admission lock poisoned".to_owned()))
+        };
+        if admission()?.is_none() {
+            return Err(closed());
+        }
+        let permit = self.tx.reserve().await.map_err(|_| closed())?;
         let (reply_tx, reply_rx) = oneshot::channel();
         let job: StoreJob = Box::new(move |store| {
             let _ = reply_tx.send(op(store));
         });
-        self.tx
-            .send(job)
-            .await
-            .map_err(|_| CoreError::Storage("sqlite worker channel closed".to_owned()))?;
+        {
+            // Serialize enqueueing with the shutdown marker. Reserving space
+            // above does not count as accepting the operation.
+            let admission = admission()?;
+            if admission.is_none() {
+                return Err(closed());
+            }
+            permit.send(WorkerMessage::Run(job));
+        }
         reply_rx
             .await
             .map_err(|_| CoreError::Storage("sqlite worker dropped response".to_owned()))?
@@ -489,6 +575,24 @@ impl AsyncSqliteStore {
         self.run(move |s| s.list_token_metrics(&session_id)).await
     }
 
+    /// Returns the latest token metric in the session, including estimates.
+    pub async fn latest_token_metric(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<TokenMetricRecord>, CoreError> {
+        self.run(move |s| s.latest_token_metric(&session_id)).await
+    }
+
+    /// Returns the latest input token count reported by the requested runtime.
+    pub async fn latest_reported_input_tokens(
+        &self,
+        session_id: SessionId,
+        runtime_id: RuntimeId,
+    ) -> Result<Option<u64>, CoreError> {
+        self.run(move |s| s.latest_reported_input_tokens(&session_id, &runtime_id))
+            .await
+    }
+
     /// Lists paginated logical session summaries filtered strictly by
     /// `workspace_filter` when provided.
     pub async fn list_session_summaries(
@@ -680,5 +784,86 @@ impl SessionRecallStore for AsyncSqliteStore {
         Box::pin(async move {
             AsyncSqliteStore::session_references_blob(self, session_id, blob_hash).await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_drains_a_full_queue_and_can_be_awaited_again()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("shutdown.db");
+        let store = AsyncSqliteStore::open(&db_path).await?;
+        let reader = AsyncSqliteStore::open(&db_path).await?;
+        store.optimize_on_open().await?;
+        let clone = store.clone();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let stalled = tokio::spawn(async move {
+            clone
+                .run(move |_| {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.blocking_recv();
+                    Ok(())
+                })
+                .await
+        });
+        started_rx.await?;
+
+        let session_id = SessionId::new("accepted-before-shutdown")?;
+        for _ in 1..WORKER_QUEUE_CAPACITY {
+            assert!(
+                store
+                    .tx
+                    .try_send(WorkerMessage::Run(Box::new(|_| {})))
+                    .is_ok()
+            );
+        }
+        let accepted = store.ensure_session(session_id.clone(), None, 1000);
+        tokio::pin!(accepted);
+        assert!(
+            accepted
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(store.tx.capacity(), 0);
+        let waiting = store.list_sessions();
+        tokio::pin!(waiting);
+        assert!(
+            waiting
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+
+        let error = store.shutdown(Duration::ZERO).await;
+        assert!(matches!(error, Err(CoreError::Storage(message)) if message.contains("deadline")));
+        assert!(matches!(
+            store.clone().list_sessions().await,
+            Err(CoreError::Storage(_))
+        ));
+        drop(release_tx);
+        store.shutdown(Duration::from_secs(3)).await?;
+        store.shutdown(Duration::ZERO).await?;
+        stalled.await??;
+        accepted.await?;
+        assert!(waiting.await.is_err());
+        assert_eq!(reader.list_sessions().await?, vec![session_id]);
+        reader
+            .ensure_session(
+                SessionId::new("other-connection-still-writable")?,
+                None,
+                2000,
+            )
+            .await?;
+        reader.shutdown(Duration::from_secs(3)).await?;
+        Ok(())
     }
 }

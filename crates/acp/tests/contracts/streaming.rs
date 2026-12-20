@@ -343,7 +343,9 @@ async fn stage3_trimmed_history_is_recovered_by_search_without_a_checkpoint() ->
 #[tokio::test]
 async fn stage3_oversized_critical_output_degrades_to_a_resolvable_ref_with_notice()
 -> TestResult<()> {
-    let store = AsyncSqliteStore::open_in_memory().await?;
+    let data_dir = TempDir::new()?;
+    let db_path = data_dir.path().join("sessions.db");
+    let store = AsyncSqliteStore::open(&db_path).await?;
     let failure = format!("[failed] cargo test\n{}", "assertion mismatch ".repeat(600));
     let events = vec![
         (
@@ -361,7 +363,8 @@ async fn stage3_oversized_critical_output_degrades_to_a_resolvable_ref_with_noti
         .and_then(|(_, rest)| rest.split_once(']'))
         .map(|(hash, _)| hash.to_owned())
         .ok_or("missing payload_ref")?;
-    let blob = store
+    let reader = AsyncSqliteStore::open(&db_path).await?;
+    let blob = reader
         .get_payload_blob(ContentHash::from_hex(hash)?)
         .await?
         .ok_or("degraded payload was not persisted")?;

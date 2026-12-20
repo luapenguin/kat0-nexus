@@ -115,11 +115,23 @@ async fn token_metrics_roundtrip_separates_estimated_and_real_tokens()
     let codex = RuntimeId::new("codex")?;
     let agy = RuntimeId::new("antigravity")?;
     store.ensure_session(session_id.clone(), None, 1000).await?;
+    assert!(
+        store
+            .latest_token_metric(session_id.clone())
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .latest_reported_input_tokens(session_id.clone(), codex.clone())
+            .await?,
+        None
+    );
 
     let rec1 = TokenMetricRecord {
         metric_id: None,
         session_id: session_id.clone(),
-        runtime_id: codex,
+        runtime_id: codex.clone(),
         model_id: None,
         turn_id: TurnId::new("turn-1")?,
         estimated_original_bytes: 4_800,
@@ -145,7 +157,7 @@ async fn token_metrics_roundtrip_separates_estimated_and_real_tokens()
     let rec2 = TokenMetricRecord {
         metric_id: None,
         session_id: session_id.clone(),
-        runtime_id: agy,
+        runtime_id: agy.clone(),
         model_id: None,
         turn_id: TurnId::new("turn-2")?,
         estimated_original_bytes: 2_400,
@@ -172,7 +184,7 @@ async fn token_metrics_roundtrip_separates_estimated_and_real_tokens()
     store.record_token_metric(rec1.clone()).await?;
     store.record_token_metric(rec2.clone()).await?;
 
-    let metrics = store.list_token_metrics(session_id).await?;
+    let metrics = store.list_token_metrics(session_id.clone()).await?;
     assert_eq!(metrics.len(), 2);
     assert_eq!(metrics[0].metric_id, Some(1));
     assert_eq!(metrics[0].estimated_final_tokens, 300);
@@ -187,5 +199,36 @@ async fn token_metrics_roundtrip_separates_estimated_and_real_tokens()
     assert_eq!(metrics[1].real_output_tokens, None);
     assert!(metrics[1].used_fallback);
     assert_eq!(metrics[1].compressor_backend, "llmlingua-reference");
+    assert_eq!(
+        store
+            .latest_token_metric(session_id.clone())
+            .await?
+            .as_ref(),
+        metrics.last()
+    );
+    assert_eq!(
+        store
+            .latest_reported_input_tokens(session_id.clone(), agy.clone())
+            .await?,
+        None
+    );
+
+    let mut estimate_only = rec2;
+    estimate_only.runtime_id = codex.clone();
+    estimate_only.turn_id = TurnId::new("turn-3")?;
+    estimate_only.recorded_at_ms = 1500;
+    store.record_token_metric(estimate_only).await?;
+    let mut other_runtime = rec1;
+    other_runtime.runtime_id = agy;
+    other_runtime.turn_id = TurnId::new("turn-4")?;
+    other_runtime.real_input_tokens = Some(999);
+    store.record_token_metric(other_runtime).await?;
+
+    assert_eq!(
+        store
+            .latest_reported_input_tokens(session_id, codex)
+            .await?,
+        Some(412)
+    );
     Ok(())
 }
