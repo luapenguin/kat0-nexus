@@ -1,7 +1,7 @@
 {
   "id": "kat0-nexus",
   "name": "kat0-nexus",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Session-centric multi-agent ACP orchestrator in Rust sharing sessions, local MCPs, and context optimization across Codex, Antigravity, and compatible native runtimes.",
   "repository": "https://github.com/luapenguin/kat0-nexus",
   "authors": [
@@ -13,28 +13,28 @@
   "distribution": {
     "binary": {
       "darwin-aarch64": {
-        "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.1.3/kat0-nexus-v0.1.3-aarch64-apple-darwin.tar.gz",
+        "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.1.4/kat0-nexus-v0.1.4-aarch64-apple-darwin.tar.gz",
         "cmd": "./kat0-nexus",
         "args": [
           "acp"
         ]
       },
       "darwin-x86_64": {
-        "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.1.3/kat0-nexus-v0.1.3-x86_64-apple-darwin.tar.gz",
+        "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.1.4/kat0-nexus-v0.1.4-x86_64-apple-darwin.tar.gz",
         "cmd": "./kat0-nexus",
         "args": [
           "acp"
         ]
       },
       "linux-aarch64": {
-        "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.1.3/kat0-nexus-v0.1.3-aarch64-unknown-linux-gnu.tar.gz",
+        "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.1.4/kat0-nexus-v0.1.4-aarch64-unknown-linux-gnu.tar.gz",
         "cmd": "./kat0-nexus",
         "args": [
           "acp"
         ]
       },
       "linux-x86_64": {
-        "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.1.3/kat0-nexus-v0.1.3-x86_64-unknown-linux-gnu.tar.gz",
+        "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.1.4/kat0-nexus-v0.1.4-x86_64-unknown-linux-gnu.tar.gz",
         "cmd": "./kat0-nexus",
         "args": [
           "acp"

@@ -4,11 +4,10 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-20
+
 ### Fixed
 - Fixed intermittent SQLite lock errors when multiple instances enable WAL on a new database at startup.
-
-### Changed
-- Updated local verification and GitHub Actions to `kat0-pipeline` 0.24.1.
 
 ### Security
 - Block access to Claude credential files and protect relocated runtime configuration roots from mediated operations and prompt attachments.
@@ -18,6 +17,7 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 ## [0.1.3] - 2026-12-19
 
 ### Changed
+- Updated local verification and GitHub Actions to `kat0-pipeline` 0.24.1.
 - Use realistic MCP tool schemas in the context benchmark, add a BM25-only retrieval baseline, and clarify the reported metrics.
 - Reorganize workspace permissions and approval prompts, SQLite persistence, and the MCP broker into focused modules. Share UTF-8-safe truncation across crates.
 
