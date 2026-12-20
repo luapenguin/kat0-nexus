@@ -4,7 +4,7 @@
 
 A session-centric, multi-provider agent orchestrator written in **Rust** (Edition 2024) for **Zed Editor** and any **ACP (Agent Client Protocol)**-compatible client.
 
-> **Status:** `v0.1.4` MVP ready — all four pillars are implemented, verified with `kat0-pipeline` and security/resilience contract tests, and packaged as a single native Rust binary with no Node.js, Python, or Go runtime dependencies in the core.
+> **Status:** `v0.1.5` MVP ready — all four pillars are implemented, verified with `kat0-pipeline` and security/resilience contract tests, and packaged as a single native Rust binary with no Node.js, Python, or Go runtime dependencies in the core.
 
 ## What problem does it solve?
 
@@ -133,7 +133,7 @@ kat0-pipeline export-release --github --force
 kat0-pipeline export-release --github --check
 ```
 
-The [release workflow](.github/workflows/release.yml) (exported from `release.toml` and `workflows/`) publishes when a pushed tag matches the workspace version in `Cargo.toml` (for example, `v0.1.4`). Before pushing the tag, run the workflow manually on the intended release ref. It verifies and packages that ref without publishing and uploads `release-bundle`, containing all four archives, `SHA256SUMS.txt`, and `release-notes.md`. Once that run passes, push the matching tag from the same commit. Keep `Cargo.toml`, `CHANGELOG.md` (under a version heading such as `## [0.1.4] - YYYY-MM-DD`), `registry/kat0-nexus/agent.json`, `registry/registry.json`, and the tag in sync. The workflow runs verification before building locked binaries for Linux and macOS (x86-64 and ARM64). Every archive includes the binary, `LICENSE`, and `README.md`. Download the archives and `SHA256SUMS.txt` from the same release and run `sha256sum -c SHA256SUMS.txt --ignore-missing` to verify the archives you downloaded.
+The [release workflow](.github/workflows/release.yml) (exported from `release.toml` and `workflows/`) publishes when a pushed tag matches the workspace version in `Cargo.toml` (for example, `v0.1.5`). Before pushing the tag, run the workflow manually on the intended release ref. It verifies and packages that ref without publishing and uploads `release-bundle`, containing all four archives, `SHA256SUMS.txt`, and `release-notes.md`. Once that run passes, push the matching tag from the same commit. Keep `Cargo.toml`, `CHANGELOG.md` (under a version heading such as `## [0.1.5] - YYYY-MM-DD`), `registry/kat0-nexus/agent.json`, `registry/registry.json`, and the tag in sync. The workflow runs verification before building locked binaries for Linux and macOS (x86-64 and ARM64). Every archive includes the binary, `LICENSE`, and `README.md`. Download the archives and `SHA256SUMS.txt` from the same release and run `sha256sum -c SHA256SUMS.txt --ignore-missing` to verify the archives you downloaded.
 
 Real-runtime end-to-end discovery tests (requiring installed and authenticated `codex` / `agy` binaries) are marked `#[ignore]`:
 
