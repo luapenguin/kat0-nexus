@@ -124,8 +124,6 @@ fn relocated_credentials_use_workspace_relative_paths_and_keep_broad_roots_usabl
     }
     assert!(protected.protects_argument(&project, "--file=private-data/data"));
 
-    let nested = CanonicalWorkspaceRoot::new("/home/user/project/private-data/nested")?;
-    assert!(protected.protects_path(&nested, "data"));
     let unnormalized = ProtectedCredentialRoots::new(
         Some("/home/user/./nested/..".into()),
         vec!["/home/user/project/other/../private-data".into()],
@@ -137,6 +135,87 @@ fn relocated_credentials_use_workspace_relative_paths_and_keep_broad_roots_usabl
         assert!(!roots.protects_path(&project, "src/lib.rs"));
     }
     Ok(())
+}
+
+#[test]
+fn workspace_nested_in_configuration_root_keeps_project_files_usable() -> Result<(), CoreError> {
+    for config_root in ["/home/user/.codex", "/home/user/codex-alt"] {
+        let project = CanonicalWorkspaceRoot::new(format!("{config_root}/worktrees/ab/app"))?;
+        let protected =
+            ProtectedCredentialRoots::new(Some("/home/user".into()), vec![config_root.into()]);
+        assert!(protected.overlaps_workspace(&project));
+        let absolute = format!("{}/src/lib.rs", project.as_str());
+        for path in ["src/lib.rs", "src/../Cargo.toml", absolute.as_str()] {
+            assert!(!protected.protects_path(&project, path), "{path}");
+        }
+        for argument in [
+            "test".to_owned(),
+            project.as_str().to_owned(),
+            format!("--manifest-path={}/Cargo.toml", project.as_str()),
+            format!("cat '{absolute}' {absolute}"),
+        ] {
+            assert!(
+                !protected.protects_argument(&project, &argument),
+                "{argument}"
+            );
+        }
+        for path in [
+            "auth.json".to_owned(),
+            ".codex/config.toml".to_owned(),
+            "../../../history.jsonl".to_owned(),
+            format!("{config_root}/auth.json"),
+            format!("{config_root}/history.jsonl"),
+            format!("{config_root}/worktrees/ab/app2/src/lib.rs"),
+            format!("{}/auth.json", project.as_str()),
+            format!("{}/.env", project.as_str()),
+            format!("{}/../../../auth.json", project.as_str()),
+        ] {
+            assert!(protected.protects_path(&project, &path), "{path}");
+            assert!(
+                protected.protects_argument(&project, &format!("cat {absolute} {path}")),
+                "{path}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn home_relative_paths_reach_relocated_configuration_roots() -> Result<(), CoreError> {
+    let project = CanonicalWorkspaceRoot::new("/home/user/project")?;
+    let protected = ProtectedCredentialRoots::new(
+        Some("/home/user".into()),
+        vec!["/home/user/codex-alt".into()],
+    );
+    for path in [
+        "~/codex-alt/auth.json",
+        "~/codex-alt",
+        "~/x/../codex-alt/data",
+    ] {
+        assert!(protected.protects_path(&project, path), "{path}");
+        assert!(
+            protected.protects_argument(&project, &format!("--file={path}")),
+            "{path}"
+        );
+    }
+    for path in ["~/codex-alternative/data", "~other/codex-alt/data", "~"] {
+        assert!(!protected.protects_path(&project, path), "{path}");
+    }
+    Ok(())
+}
+
+#[test]
+fn credential_templates_are_not_treated_as_backups() {
+    for path in [
+        "credentials.json.example",
+        ".credentials.json.sample",
+        "credentials.json.template",
+    ] {
+        assert!(!targets_personal_credentials(path), "{path}");
+    }
+    for path in ["credentials.json.bak", "credentials.json.example.bak"] {
+        assert!(targets_personal_credentials(path), "{path}");
+    }
 }
 
 #[test]

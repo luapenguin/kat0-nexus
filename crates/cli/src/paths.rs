@@ -3,6 +3,7 @@
 //! Path resolution, configuration loading with permission checks, secret
 //! redactor/tracer setup, and workspace canonicalization for the CLI.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use directories::BaseDirs;
@@ -36,7 +37,10 @@ impl ExternalAgentPaths {
         let mut codex_config = home.join(".codex/config.toml");
         for (variable, default) in [("CODEX_HOME", ".codex"), ("CLAUDE_CONFIG_DIR", ".claude")] {
             let override_path = std::env::var_os(variable).filter(|path| !path.is_empty());
-            let input = override_path.map_or_else(|| home.join(default), |path| cwd.join(path));
+            let input = override_path.map_or_else(
+                || home.join(default),
+                |path| resolve_agent_override(&path, &home, &cwd),
+            );
             let resolved = resolve_agent_root(&input).await;
             if resolved == Path::new("/") || home.starts_with(&resolved) {
                 tracing::warn!(variable, path = %resolved.display(), "agent configuration root is broad; protecting known credential files");
@@ -54,6 +58,16 @@ impl ExternalAgentPaths {
             codex_config,
         })
     }
+}
+
+fn resolve_agent_override(override_path: &OsStr, home: &Path, cwd: &Path) -> PathBuf {
+    if let Some(raw) = override_path.to_str()
+        && let Some(rest) = raw.strip_prefix('~')
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return home.join(rest.trim_start_matches('/'));
+    }
+    cwd.join(override_path)
 }
 
 async fn resolve_agent_root(path: &Path) -> PathBuf {
@@ -293,5 +307,36 @@ token_command = ["pass", "show", "hub/token"]
         assert!(existed);
         assert!(cfg.has_any_token_command());
         Ok(())
+    }
+
+    #[test]
+    fn resolve_agent_override_expands_home_prefix_without_touching_other_users() {
+        let home = Path::new("/home/user");
+        let cwd = Path::new("/work/project");
+
+        assert_eq!(
+            resolve_agent_override(OsStr::new("~/codex-alt"), home, cwd),
+            PathBuf::from("/home/user/codex-alt")
+        );
+        assert_eq!(
+            resolve_agent_override(OsStr::new("~"), home, cwd),
+            PathBuf::from("/home/user")
+        );
+        assert_eq!(
+            resolve_agent_override(OsStr::new("~/"), home, cwd),
+            PathBuf::from("/home/user")
+        );
+        assert_eq!(
+            resolve_agent_override(OsStr::new("~other/codex-alt"), home, cwd),
+            PathBuf::from("/work/project/~other/codex-alt")
+        );
+        assert_eq!(
+            resolve_agent_override(OsStr::new("/opt/codex"), home, cwd),
+            PathBuf::from("/opt/codex")
+        );
+        assert_eq!(
+            resolve_agent_override(OsStr::new("relative/codex"), home, cwd),
+            PathBuf::from("/work/project/relative/codex")
+        );
     }
 }
