@@ -14,21 +14,25 @@ pub mod jsonrpc;
 mod registry;
 mod sandbox;
 mod supervisor;
+mod tasks;
 mod workspace;
 
-pub use registry::{AgentRegistry, DiscoveryFailure, RuntimeCatalogEntry, UnifiedCatalog};
+pub use registry::{
+    AgentRegistry, DiscoveryFailure, DiscoveryFailureKind, RuntimeCatalogEntry, UnifiedCatalog,
+};
 pub use sandbox::{DEFAULT_COMMAND_TIMEOUT, WorkspaceSandbox};
 pub use workspace::{capture_workspace_snapshot, resolve_linked_git_worktree};
 
+use std::io::ErrorKind;
 use std::process::Stdio;
 use std::time::Duration;
 
 use kat0_nexus_core::config::{AgentConfig, NexusConfig, RuntimeType};
-use tokio::task::JoinSet;
 
 use crate::supervisor::{
     ChildEnvPolicy, DEFAULT_SHUTDOWN_GRACE, ManagedProcess, ProcessRunError, ProcessSpawnSpec,
 };
+use crate::tasks::{describe_join_error, join_keyed};
 
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_MAX_OUTPUT_BYTES: usize = 16 * 1024;
@@ -52,6 +56,30 @@ pub struct RuntimeProbeReport {
     pub version: Option<String>,
     /// Diagnostic detail when unavailable.
     pub detail: Option<String>,
+    /// Typed cause when an enabled runtime is unavailable.
+    pub failure: Option<DiscoveryFailureKind>,
+}
+
+impl RuntimeProbeReport {
+    fn new(name: String, cfg: AgentConfig) -> Self {
+        Self {
+            name,
+            runtime_type: cfg.runtime_type,
+            command: cfg.command,
+            args: cfg.args,
+            enabled: cfg.enabled,
+            available: false,
+            version: None,
+            detail: None,
+            failure: None,
+        }
+    }
+
+    fn unavailable(mut self, kind: DiscoveryFailureKind, detail: String) -> Self {
+        self.failure = Some(kind);
+        self.detail = Some(detail);
+        self
+    }
 }
 
 /// Probes a single configured runtime binary using `--version` without a shell.
@@ -62,22 +90,15 @@ pub(crate) async fn probe_runtime_with_timeout(
     timeout: Duration,
     grace: Duration,
 ) -> RuntimeProbeReport {
-    if !cfg.enabled {
-        return RuntimeProbeReport {
-            name,
-            runtime_type: cfg.runtime_type,
-            command: cfg.command,
-            args: cfg.args,
-            enabled: false,
-            available: false,
-            version: None,
-            detail: Some("disabled in configuration".to_owned()),
-        };
+    let mut report = RuntimeProbeReport::new(name, cfg);
+    if !report.enabled {
+        report.detail = Some("disabled in configuration".to_owned());
+        return report;
     }
 
     let version_arg = vec!["--version".to_owned()];
     let process = match ManagedProcess::spawn_with_policy(ProcessSpawnSpec {
-        program: &cfg.command,
+        program: &report.command,
         args: &version_arg,
         current_dir: None,
         env_policy: ChildEnvPolicy::InheritExcluding(&blocked_env_vars),
@@ -90,16 +111,12 @@ pub(crate) async fn probe_runtime_with_timeout(
     {
         Ok(proc_handle) => proc_handle,
         Err(err) => {
-            return RuntimeProbeReport {
-                name,
-                runtime_type: cfg.runtime_type,
-                command: cfg.command,
-                args: cfg.args,
-                enabled: true,
-                available: false,
-                version: None,
-                detail: Some(format!("failed to spawn '{}': {err}", err.kind())),
+            let kind = if err.kind() == ErrorKind::NotFound {
+                DiscoveryFailureKind::NotInstalled
+            } else {
+                DiscoveryFailureKind::Other
             };
+            return report.unavailable(kind, format!("failed to spawn '{}': {err}", err.kind()));
         }
     };
 
@@ -110,93 +127,66 @@ pub(crate) async fn probe_runtime_with_timeout(
         Ok(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let first_line = stdout
+            report.version = stdout
                 .lines()
                 .chain(stderr.lines())
                 .map(str::trim)
                 .find(|line| !line.is_empty())
                 .map(str::to_owned);
-
             if output.status.success() {
-                RuntimeProbeReport {
-                    name,
-                    runtime_type: cfg.runtime_type,
-                    command: cfg.command,
-                    args: cfg.args,
-                    enabled: true,
-                    available: true,
-                    version: first_line,
-                    detail: None,
-                }
+                report.available = true;
+                report
             } else {
-                RuntimeProbeReport {
-                    name,
-                    runtime_type: cfg.runtime_type,
-                    command: cfg.command,
-                    args: cfg.args,
-                    enabled: true,
-                    available: false,
-                    version: first_line,
-                    detail: Some(format!("exited with status {}", output.status)),
-                }
+                report.unavailable(
+                    DiscoveryFailureKind::Other,
+                    format!("exited with status {}", output.status),
+                )
             }
         }
-        Err(ProcessRunError::Io(err)) => RuntimeProbeReport {
-            name,
-            runtime_type: cfg.runtime_type,
-            command: cfg.command,
-            args: cfg.args,
-            enabled: true,
-            available: false,
-            version: None,
-            detail: Some(format!("I/O error waiting for binary: {err}")),
-        },
-        Err(ProcessRunError::Cancelled) => RuntimeProbeReport {
-            name,
-            runtime_type: cfg.runtime_type,
-            command: cfg.command,
-            args: cfg.args,
-            enabled: true,
-            available: false,
-            version: None,
-            detail: Some("runtime probe cancelled".to_owned()),
-        },
-        Err(ProcessRunError::TimedOut { shutdown }) => RuntimeProbeReport {
-            name,
-            runtime_type: cfg.runtime_type,
-            command: cfg.command,
-            args: cfg.args,
-            enabled: true,
-            available: false,
-            version: None,
-            detail: Some(format!(
+        Err(ProcessRunError::Io(err)) => report.unavailable(
+            DiscoveryFailureKind::Other,
+            format!("I/O error waiting for binary: {err}"),
+        ),
+        Err(ProcessRunError::Cancelled) => report.unavailable(
+            DiscoveryFailureKind::Other,
+            "runtime probe cancelled".to_owned(),
+        ),
+        Err(ProcessRunError::TimedOut { shutdown }) => report.unavailable(
+            DiscoveryFailureKind::TimedOut,
+            format!(
                 "timed out after {}ms (cleanup: {shutdown:?})",
                 timeout.as_millis()
-            )),
-        },
+            ),
+        ),
     }
 }
 
 /// Probes all configured runtimes in parallel and returns reports sorted by name.
 pub async fn probe_configured_runtimes(config: &NexusConfig) -> Vec<RuntimeProbeReport> {
     let blocked_env_vars = config.configured_secret_env_vars();
-    let mut set = JoinSet::new();
-    for (name, cfg) in &config.agents {
-        set.spawn(probe_runtime_with_timeout(
+    let outcomes = join_keyed(config.agents.iter().map(|agent| {
+        let (name, cfg) = agent;
+        let probe = probe_runtime_with_timeout(
             name.clone(),
             cfg.clone(),
             blocked_env_vars.clone(),
             PROBE_TIMEOUT,
             DEFAULT_SHUTDOWN_GRACE,
-        ));
-    }
-
-    let mut reports = Vec::with_capacity(config.agents.len());
-    while let Some(joined) = set.join_next().await {
-        if let Ok(report) = joined {
-            reports.push(report);
-        }
-    }
+        );
+        (agent, probe)
+    }))
+    .await;
+    let mut reports: Vec<_> = outcomes
+        .into_iter()
+        .map(|((name, cfg), outcome)| {
+            outcome.unwrap_or_else(|err| {
+                RuntimeProbeReport::new(name.clone(), cfg.clone()).unavailable(
+                    DiscoveryFailureKind::Other,
+                    format!("runtime probe {}", describe_join_error(&err)),
+                )
+            })
+        })
+        .collect();
     reports.sort_by(|a, b| a.name.cmp(&b.name));
     reports
 }

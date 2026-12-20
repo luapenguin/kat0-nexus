@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use kat0_nexus_core::config::{NexusConfig, RuntimeType};
 use kat0_nexus_core::error::CoreError;
-use kat0_nexus_core::redaction::WireTracer;
+use kat0_nexus_core::redaction::{SharedRedactor, WireTracer};
 use kat0_nexus_core::runtime::{
     CachedCatalogRecord, ModelDescriptor, RuntimeAdapter, RuntimeCatalog,
 };
@@ -20,6 +20,7 @@ use tokio::task::JoinSet;
 use crate::adapters::antigravity::AntigravityAcpAdapter;
 use crate::adapters::codex::CodexAppServerAdapter;
 use crate::jsonrpc::TurnTimeouts;
+use crate::tasks::{describe_join_error, join_keyed};
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -32,12 +33,38 @@ pub struct RuntimeCatalogEntry {
     pub from_cache: bool,
 }
 
+/// Cause of a failed discovery or probe that callers must tell apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoveryFailureKind {
+    /// The configured executable does not exist.
+    NotInstalled,
+    /// The runtime is installed but has no valid login.
+    AuthRequired,
+    /// The runtime did not answer within its time budget.
+    TimedOut,
+    /// Any other failure, described only by its diagnostic text.
+    Other,
+}
+
+impl From<&CoreError> for DiscoveryFailureKind {
+    fn from(err: &CoreError) -> Self {
+        match err {
+            CoreError::RuntimeNotInstalled(_) => Self::NotInstalled,
+            CoreError::RuntimeAuthRequired { .. } => Self::AuthRequired,
+            CoreError::RuntimeTimedOut(_) => Self::TimedOut,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// Non-fatal discovery diagnostic recorded when an individual runtime is unavailable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryFailure {
     /// Runtime that failed discovery.
     pub runtime_id: RuntimeId,
-    /// Redacted diagnostic reason.
+    /// Typed cause of the failure.
+    pub kind: DiscoveryFailureKind,
+    /// Diagnostic reason. It may quote the runtime, so redact it before showing it.
     pub reason: String,
 }
 
@@ -78,6 +105,7 @@ pub struct AgentRegistry {
     skip_discovery: BTreeSet<RuntimeId>,
     cache_ttl_secs: u64,
     cache: Option<Arc<dyn CatalogCache>>,
+    redactor: SharedRedactor,
 }
 
 impl std::fmt::Debug for AgentRegistry {
@@ -143,6 +171,7 @@ impl AgentRegistry {
             skip_discovery,
             cache_ttl_secs: config.orchestrator.model_cache_ttl_secs,
             cache,
+            redactor: tracer.shared_redactor(),
         })
     }
 
@@ -163,6 +192,7 @@ impl AgentRegistry {
             skip_discovery: BTreeSet::new(),
             cache_ttl_secs,
             cache,
+            redactor: SharedRedactor::default(),
         }
     }
 
@@ -175,42 +205,59 @@ impl AgentRegistry {
     /// Discovers models across runtimes with discovery enabled in parallel, using SQLite
     /// `model_cache` (validated by binary version and TTL) unless `force_refresh` is set.
     pub async fn discover_all(&self, force_refresh: bool) -> UnifiedCatalog {
-        let mut set = JoinSet::new();
-        let ttl_secs = self.cache_ttl_secs;
+        self.discover(self.adapters.keys(), force_refresh).await
+    }
 
-        for (runtime_id, adapter) in &self.adapters {
-            if self.skip_discovery.contains(runtime_id) {
-                continue;
-            }
-            let runtime_id = runtime_id.clone();
-            let adapter = Arc::clone(adapter);
-            let cache = self.cache.clone();
+    /// Discovers only `runtime_ids` in parallel, always asking the runtime instead
+    /// of the cache. Unknown runtimes and those with discovery disabled are skipped.
+    pub async fn rediscover(&self, runtime_ids: &[RuntimeId]) -> UnifiedCatalog {
+        self.discover(runtime_ids, true).await
+    }
 
-            set.spawn(async move {
-                discover_single_runtime(runtime_id, adapter, cache, ttl_secs, force_refresh).await
+    async fn discover(
+        &self,
+        runtime_ids: impl IntoIterator<Item = &RuntimeId>,
+        force_refresh: bool,
+    ) -> UnifiedCatalog {
+        let tasks = runtime_ids
+            .into_iter()
+            .filter(|id| !self.skip_discovery.contains(*id))
+            .filter_map(|id| self.adapters.get_key_value(id))
+            .map(|(id, adapter)| {
+                let task = discover_single_runtime(
+                    id.clone(),
+                    Arc::clone(adapter),
+                    self.cache.clone(),
+                    self.cache_ttl_secs,
+                    force_refresh,
+                    self.redactor.clone(),
+                );
+                (id.clone(), task)
             });
-        }
 
         let mut catalog = UnifiedCatalog::default();
-        while let Some(joined) = set.join_next().await {
-            match joined {
+        for (runtime_id, outcome) in join_keyed(tasks).await {
+            match outcome {
                 Ok(Ok(entry)) => catalog.runtimes.push(entry),
                 Ok(Err(failure)) => catalog.failures.push(failure),
                 Err(err) => {
-                    tracing::warn!("model discovery task panicked or was cancelled: {err}");
+                    let reason = format!("model discovery {}", describe_join_error(&err));
+                    tracing::warn!(runtime_id = %runtime_id, "{reason}");
+                    catalog.failures.push(DiscoveryFailure {
+                        runtime_id,
+                        kind: DiscoveryFailureKind::Other,
+                        reason,
+                    });
                 }
             }
         }
 
-        catalog.runtimes.sort_by(|a, b| {
-            a.catalog
-                .runtime_id
-                .as_str()
-                .cmp(b.catalog.runtime_id.as_str())
-        });
+        catalog
+            .runtimes
+            .sort_by(|a, b| a.catalog.runtime_id.cmp(&b.catalog.runtime_id));
         catalog
             .failures
-            .sort_by(|a, b| a.runtime_id.as_str().cmp(b.runtime_id.as_str()));
+            .sort_by(|a, b| a.runtime_id.cmp(&b.runtime_id));
         catalog
     }
 
@@ -240,6 +287,7 @@ async fn discover_single_runtime(
     cache: Option<Arc<dyn CatalogCache>>,
     ttl_secs: u64,
     force_refresh: bool,
+    redactor: SharedRedactor,
 ) -> Result<RuntimeCatalogEntry, DiscoveryFailure> {
     let now_ms = now_epoch_ms();
 
@@ -256,25 +304,19 @@ async fn discover_single_runtime(
         });
     }
 
-    let discovered = match tokio::time::timeout(DISCOVERY_TIMEOUT, adapter.discover_models()).await
-    {
-        Ok(Ok(catalog)) => catalog,
-        Ok(Err(err)) => {
-            return Err(DiscoveryFailure {
-                runtime_id,
-                reason: err.to_string(),
-            });
-        }
-        Err(_) => {
-            return Err(DiscoveryFailure {
-                runtime_id,
-                reason: format!(
-                    "model discovery timed out after {}s",
-                    DISCOVERY_TIMEOUT.as_secs()
-                ),
-            });
-        }
-    };
+    let discovered = tokio::time::timeout(DISCOVERY_TIMEOUT, adapter.discover_models())
+        .await
+        .unwrap_or_else(|_| {
+            Err(CoreError::RuntimeTimedOut(format!(
+                "model discovery timed out after {}s",
+                DISCOVERY_TIMEOUT.as_secs()
+            )))
+        })
+        .map_err(|err| DiscoveryFailure {
+            runtime_id: runtime_id.clone(),
+            kind: DiscoveryFailureKind::from(&err),
+            reason: err.to_string(),
+        })?;
 
     if let Some(cache_handle) = &cache
         && let Ok(models_json) = serde_json::to_string(&discovered)
@@ -286,7 +328,9 @@ async fn discover_single_runtime(
             cached_at_ms: now_ms,
             ttl_secs,
         };
-        let _ = cache_handle.put_cached_catalog(record).await;
+        if let Err(err) = cache_handle.put_cached_catalog(record).await {
+            tracing::warn!("{}", cache_write_warning(&runtime_id, &err, &redactor));
+        }
     }
 
     Ok(RuntimeCatalogEntry {
@@ -295,9 +339,58 @@ async fn discover_single_runtime(
     })
 }
 
+/// Text logged when a discovered catalog could not be cached for later runs.
+fn cache_write_warning(
+    runtime_id: &RuntimeId,
+    err: &CoreError,
+    redactor: &SharedRedactor,
+) -> String {
+    redactor.redact(&format!(
+        "could not cache the models of runtime '{runtime_id}'; they stay available for now: {err}"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_kind_follows_the_error_type_and_ignores_its_text() {
+        let text = || "authentication timed out: not installed".to_owned();
+        let auth = CoreError::RuntimeAuthRequired {
+            runtime: "codex".to_owned(),
+            detail: text(),
+        };
+        for (err, kind) in [
+            (
+                CoreError::RuntimeNotInstalled(text()),
+                DiscoveryFailureKind::NotInstalled,
+            ),
+            (auth, DiscoveryFailureKind::AuthRequired),
+            (
+                CoreError::RuntimeTimedOut(text()),
+                DiscoveryFailureKind::TimedOut,
+            ),
+            (CoreError::Runtime(text()), DiscoveryFailureKind::Other),
+        ] {
+            assert_eq!(DiscoveryFailureKind::from(&err), kind);
+        }
+    }
+
+    #[test]
+    fn cache_write_warning_names_the_runtime_and_redacts_secrets() -> Result<(), CoreError> {
+        let redactor = SharedRedactor::default();
+        redactor.register("sk-cache-secret-123456".into());
+        let warning = cache_write_warning(
+            &RuntimeId::new("codex")?,
+            &CoreError::Storage("disk full near sk-cache-secret-123456".to_owned()),
+            &redactor,
+        );
+        assert!(warning.contains("'codex'"));
+        assert!(warning.contains("disk full"));
+        assert!(!warning.contains("sk-cache-secret-123456"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn discovery_skips_opted_out_runtime_even_on_refresh() -> Result<(), CoreError> {

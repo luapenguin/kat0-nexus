@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use kat0_nexus_core::config::{SUPPORTED_SCHEMA_VERSION, ToolDiscoveryMode};
+use kat0_nexus_core::config::{RuntimeType, SUPPORTED_SCHEMA_VERSION, ToolDiscoveryMode};
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::permissions::NativeSandboxPolicy;
 use kat0_nexus_core::permissions::PermissionDecision;
@@ -110,19 +110,29 @@ async fn run_doctor(paths: &AppPaths, trace_wire: bool) -> Result<bool, CoreErro
 
     let reports = probe_configured_runtimes(&config).await;
     let any_enabled_available = print_runtime_reports(&reports);
+    let official = [RuntimeType::CodexAppServer, RuntimeType::Acp];
+    let commands = quoted_list(official.map(|runtime| runtime.official_command().to_owned()));
+    let logins =
+        quoted_list(official.map(|runtime| runtime.login_command(runtime.official_command())));
     println!(
-        "[info] prerequisites: ACP Registry installs 'kat0-nexus' only — external runtimes ('codex', 'agy') must be installed and authenticated separately via their official CLIs ('codex login', 'agy login')."
+        "[info] prerequisites: ACP Registry installs 'kat0-nexus' only — external runtimes ({commands}) must be installed and authenticated separately via their official CLIs ({logins})."
     );
     for report in &reports {
         if report.enabled && !report.available {
             println!(
-                "       [hint] install '{}' on PATH and run '{} login' to enable the '{}' runtime",
-                report.command, report.command, report.name
+                "       [hint] install '{}' on PATH and run '{}' to enable the '{}' runtime",
+                report.command,
+                report.runtime_type.login_command(&report.command),
+                report.name
             );
         }
     }
 
     Ok(health.fts5_ready && health.permissions_restricted && any_enabled_available)
+}
+
+fn quoted_list<const N: usize>(items: [String; N]) -> String {
+    items.map(|item| format!("'{item}'")).join(", ")
 }
 
 fn print_mcp_doctor_summary(config: &kat0_nexus_core::config::NexusConfig) {

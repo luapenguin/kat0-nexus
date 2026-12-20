@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 
 use kat0_nexus_core::config::{AgentConfig, NexusConfig, PayloadLimits, RuntimeType};
 use kat0_nexus_core::error::CoreError;
-use kat0_nexus_runtimes::{jsonrpc::read_bounded_line, probe_configured_runtimes};
+use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
+use kat0_nexus_runtimes::{
+    AgentRegistry, DiscoveryFailureKind, jsonrpc::read_bounded_line, probe_configured_runtimes,
+};
 use tokio::io::BufReader;
 
 #[tokio::test]
@@ -28,6 +31,14 @@ async fn missing_binary_reports_unavailable_cleanly() -> Result<(), Box<dyn std:
     assert_eq!(reports.len(), 1);
     assert!(!reports[0].available);
     assert!(reports[0].detail.is_some());
+    assert_eq!(reports[0].failure, Some(DiscoveryFailureKind::NotInstalled));
+
+    let tracer = WireTracer::new(false, 512, SecretRedactor::default())?;
+    let catalog = AgentRegistry::from_config(&cfg, tracer, None)?
+        .discover_all(false)
+        .await;
+    assert_eq!(catalog.failures.len(), 1);
+    assert_eq!(catalog.failures[0].kind, DiscoveryFailureKind::NotInstalled);
     Ok(())
 }
 

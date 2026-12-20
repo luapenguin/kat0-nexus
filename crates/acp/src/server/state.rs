@@ -19,7 +19,7 @@ use kat0_nexus_core::session::EventId;
 use kat0_nexus_core::session::{RuntimeId, SessionId, TurnId};
 use kat0_nexus_core::traits::PromptCompressor;
 use kat0_nexus_mcp::LocalMcpManager;
-use kat0_nexus_runtimes::{AgentRegistry, UnifiedCatalog};
+use kat0_nexus_runtimes::AgentRegistry;
 use kat0_nexus_store::AsyncSqliteStore;
 use tokio::sync::{Mutex, RwLock, oneshot};
 
@@ -27,6 +27,8 @@ use crate::config_options::SessionSelection;
 use crate::elicitation::ElicitationBroker;
 use crate::permissions::WorkspacePermissionManager;
 use crate::subagents::SubagentManager;
+
+use super::catalog::CatalogCoordinator;
 
 /// Connection-scoped services initialized once when [`crate::AcpServer::serve_io`]
 /// starts and torn down cleanly on EOF.
@@ -148,7 +150,7 @@ pub(crate) struct ServerState {
     pub(crate) registry: AgentRegistry,
     pub(crate) compressor: Arc<dyn PromptCompressor>,
     pub(crate) redactor: SharedRedactor,
-    pub(crate) catalog: Mutex<Option<UnifiedCatalog>>,
+    pub(crate) catalog: CatalogCoordinator,
     pub(crate) sessions: Mutex<HashMap<SessionId, LogicalSessionState>>,
     services: StdRwLock<Option<Arc<Services>>>,
     pub(crate) subagents: SubagentManager,
@@ -189,7 +191,7 @@ impl ServerState {
             registry,
             compressor,
             redactor,
-            catalog: Mutex::new(None),
+            catalog: CatalogCoordinator::default(),
             sessions: Mutex::new(HashMap::new()),
             services: StdRwLock::new(None),
             subagents: SubagentManager::new(max_parallel_agents),

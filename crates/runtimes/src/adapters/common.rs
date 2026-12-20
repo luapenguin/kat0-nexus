@@ -10,6 +10,7 @@ use kat0_nexus_core::runtime::classify_runtime_error;
 use kat0_nexus_core::session::RuntimeId;
 use serde_json::{Map, Value};
 
+use crate::registry::DiscoveryFailureKind;
 use crate::supervisor::DEFAULT_SHUTDOWN_GRACE;
 use crate::{PROBE_TIMEOUT, probe_runtime_with_timeout};
 
@@ -40,13 +41,26 @@ pub(crate) async fn probe_binary_version(
     )
     .await;
     if !report.available {
-        return Err(CoreError::Runtime(format!(
-            "runtime '{}' unavailable: {}",
-            runtime_id,
-            report.detail.unwrap_or_else(|| "unknown error".to_owned())
-        )));
+        let detail = format!(
+            "runtime '{runtime_id}' unavailable: {}",
+            report.detail.as_deref().unwrap_or("unknown error")
+        );
+        return Err(match report.failure {
+            Some(DiscoveryFailureKind::NotInstalled) => CoreError::RuntimeNotInstalled(detail),
+            Some(DiscoveryFailureKind::TimedOut) => CoreError::RuntimeTimedOut(detail),
+            _ => CoreError::Runtime(detail),
+        });
     }
     Ok(report.version.unwrap_or_else(|| "unknown".to_owned()))
+}
+
+/// Types a discovery error reported by the runtime as text. Errors that already
+/// have a type, such as a timeout, are never reinterpreted.
+pub(crate) fn classify_discovery_error(runtime_id: &RuntimeId, err: CoreError) -> CoreError {
+    match err {
+        CoreError::Runtime(detail) => classify_runtime_error(runtime_id.as_str(), detail),
+        typed => typed,
+    }
 }
 
 /// Classifies a runtime transport error into a typed [`CoreError`], upgrading
@@ -167,7 +181,7 @@ mod tests {
         );
         assert!(!is_clean_rpc_rejection(&crash, "codex", "turn/start"));
 
-        let timeout = CoreError::Runtime(
+        let timeout = CoreError::RuntimeTimedOut(
             "acp-child idle timeout after 120000ms without activity waiting for 'session/prompt'"
                 .to_owned(),
         );
@@ -176,6 +190,30 @@ mod tests {
             "acp-child",
             "session/prompt"
         ));
+    }
+
+    #[test]
+    fn discovery_errors_are_typed_without_reinterpreting_known_causes() -> Result<(), CoreError> {
+        let id = RuntimeId::new("codex")?;
+        assert!(matches!(
+            classify_discovery_error(
+                &id,
+                CoreError::Runtime("RPC error -32000: Authentication required".to_owned()),
+            ),
+            CoreError::RuntimeAuthRequired { ref runtime, .. } if runtime == "codex"
+        ));
+        assert!(matches!(
+            classify_discovery_error(
+                &id,
+                CoreError::RuntimeTimedOut("timed out: unauthorized".to_owned()),
+            ),
+            CoreError::RuntimeTimedOut(_)
+        ));
+        assert!(matches!(
+            classify_discovery_error(&id, CoreError::Runtime("author list is empty".to_owned())),
+            CoreError::Runtime(_)
+        ));
+        Ok(())
     }
 
     #[test]

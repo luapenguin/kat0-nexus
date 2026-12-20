@@ -28,6 +28,8 @@ pub(crate) fn core_to_rpc(err: &CoreError, redactor: &SharedRedactor) -> JsonRpc
         | CoreError::Compression(_)
         | CoreError::Credential(_)
         | CoreError::Runtime(_)
+        | CoreError::RuntimeNotInstalled(_)
+        | CoreError::RuntimeTimedOut(_)
         | CoreError::RuntimeAuthRequired { .. }
         | CoreError::RuntimeQuotaExhausted { .. }
         | CoreError::NativeSessionLost(_) => JsonRpcError::new(ERR_INTERNAL, safe_message),
@@ -70,7 +72,7 @@ pub(crate) fn runtime_login_command(config: &NexusConfig, runtime: &str) -> Stri
     config
         .agents
         .get(runtime)
-        .map(|cfg| format!("{} login", cfg.command))
+        .map(|cfg| cfg.runtime_type.login_command(&cfg.command))
         .unwrap_or_else(|| format!("{runtime} login"))
 }
 

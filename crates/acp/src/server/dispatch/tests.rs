@@ -65,7 +65,7 @@ async fn cancel_is_processed_while_catalog_request_is_blocked() -> TestResult<()
         .await
         .insert(session_id.clone(), session);
 
-    let catalog = server.state.catalog.lock().await;
+    let catalog = server.state.catalog.update.acquire().await?;
     let (client, connection) = tokio::io::duplex(32 * 1024);
     let (server_rx, server_tx) = tokio::io::split(connection);
     let serve = Arc::clone(&server);
@@ -152,7 +152,7 @@ async fn workspace_revocation_invalidates_policy_before_queued_requests_run() ->
         .set_workspace_trust(cwd.clone(), TrustScope::Persistent, 1)
         .await?;
 
-    let catalog = server.state.catalog.lock().await;
+    let catalog = server.state.catalog.update.acquire().await?;
     let (client, connection) = tokio::io::duplex(8192);
     let (server_rx, server_tx) = tokio::io::split(connection);
     let serve = Arc::clone(&server);
@@ -201,7 +201,7 @@ async fn workspace_revocation_invalidates_policy_before_queued_requests_run() ->
 async fn eof_bounds_dispatch_and_writer_drain() -> TestResult<()> {
     let server = make_server().await?;
     let temp = tempfile::tempdir()?;
-    let catalog = server.state.catalog.lock().await;
+    let catalog = server.state.catalog.update.acquire().await?;
     let (mut client, reader) = tokio::io::duplex(8192);
     let (writer, _unread) = tokio::io::duplex(1);
     let serve = Arc::clone(&server);
@@ -223,7 +223,7 @@ async fn eof_bounds_dispatch_and_writer_drain() -> TestResult<()> {
 async fn client_replies_bypass_blocked_dispatch_and_eof_releases_waiters() -> TestResult<()> {
     let server = make_server().await?;
     let temp = tempfile::tempdir()?;
-    let _catalog = server.state.catalog.lock().await;
+    let _catalog = server.state.catalog.update.acquire().await?;
     let (mut client, reader) = tokio::io::duplex(8192);
     let (out_tx, mut out_rx) = mpsc::channel(8);
     let rpc = Arc::new(OutboundClientRpc::new(out_tx.clone()));

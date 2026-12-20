@@ -40,12 +40,10 @@ use tokio::sync::Mutex;
 
 use super::sessions::{SessionSlot, SessionSlots};
 use crate::adapters::common::{
-    DEFAULT_TURN_IDLE_TIMEOUT, DEFAULT_TURN_MAX_TIMEOUT, classify_session_error,
-    is_clean_rpc_rejection, probe_binary_version, restrict_session_retry,
+    DEFAULT_TURN_IDLE_TIMEOUT, DEFAULT_TURN_MAX_TIMEOUT, classify_discovery_error,
+    classify_session_error, is_clean_rpc_rejection, probe_binary_version, restrict_session_retry,
 };
-use crate::jsonrpc::{
-    ChildJsonRpcClient, ChildJsonRpcSpawn, ChildStdinHandle, TurnTimeouts, is_runtime_timeout_error,
-};
+use crate::jsonrpc::{ChildJsonRpcClient, ChildJsonRpcSpawn, ChildStdinHandle, TurnTimeouts};
 use crate::supervisor::DEFAULT_SHUTDOWN_GRACE;
 
 use self::callbacks::{AcpCallbackContext, handle_acp_client_callback};
@@ -131,6 +129,46 @@ impl AntigravityAcpAdapter {
         self
     }
 
+    async fn discover_catalog(&self) -> Result<RuntimeCatalog, CoreError> {
+        let version = self.binary_version().await?;
+        let mut active = self.spawn_and_initialize(self.tracer.clone()).await?;
+
+        let probe_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/tmp"));
+        let new_req = NewSessionRequest::new(probe_cwd);
+        let params = serde_json::to_value(&new_req).map_err(|err| {
+            CoreError::Runtime(format!(
+                "failed to serialize ACP session/new request: {err}"
+            ))
+        })?;
+
+        let raw_session = active
+            .client
+            .send_request("session/new", params, ACP_RPC_TIMEOUT, |_, _| {})
+            .await;
+
+        // Always tear down the ephemeral discovery subprocess cleanly.
+        let _ = active.client.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
+        let raw_session = raw_session?;
+
+        let (models, reasoning_config_id) =
+            parse_acp_session_models(&self.runtime_id, &raw_session);
+        let snapshot = parse_acp_config_snapshot(&raw_session);
+        let default_mode = resolve_default_mode(&snapshot.modes, snapshot.current_mode);
+        let mut caps = active.capabilities;
+        caps.reasoning_options =
+            reasoning_config_id.is_some() || models.iter().any(|m| !m.reasoning_options.is_empty());
+
+        Ok(RuntimeCatalog {
+            runtime_id: self.runtime_id.clone(),
+            binary_version: version,
+            capabilities: caps,
+            models,
+            modes: snapshot.modes,
+            default_mode,
+            discovered_at_ms: now_epoch_ms(),
+        })
+    }
+
     async fn spawn_and_initialize(&self, tracer: WireTracer) -> Result<ActiveAcpState, CoreError> {
         let mut client = ChildJsonRpcClient::spawn_with_env(ChildJsonRpcSpawn {
             channel: "acp-child",
@@ -187,43 +225,9 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
 
     fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
         Box::pin(async move {
-            let version = self.binary_version().await?;
-            let mut active = self.spawn_and_initialize(self.tracer.clone()).await?;
-
-            let probe_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/tmp"));
-            let new_req = NewSessionRequest::new(probe_cwd);
-            let params = serde_json::to_value(&new_req).map_err(|err| {
-                CoreError::Runtime(format!(
-                    "failed to serialize ACP session/new request: {err}"
-                ))
-            })?;
-
-            let raw_session = active
-                .client
-                .send_request("session/new", params, ACP_RPC_TIMEOUT, |_, _| {})
-                .await;
-
-            // Always tear down the ephemeral discovery subprocess cleanly.
-            let _ = active.client.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
-            let raw_session = raw_session?;
-
-            let (models, reasoning_config_id) =
-                parse_acp_session_models(&self.runtime_id, &raw_session);
-            let snapshot = parse_acp_config_snapshot(&raw_session);
-            let default_mode = resolve_default_mode(&snapshot.modes, snapshot.current_mode);
-            let mut caps = active.capabilities;
-            caps.reasoning_options = reasoning_config_id.is_some()
-                || models.iter().any(|m| !m.reasoning_options.is_empty());
-
-            Ok(RuntimeCatalog {
-                runtime_id: self.runtime_id.clone(),
-                binary_version: version,
-                capabilities: caps,
-                models,
-                modes: snapshot.modes,
-                default_mode,
-                discovered_at_ms: now_epoch_ms(),
-            })
+            self.discover_catalog()
+                .await
+                .map_err(|err| classify_discovery_error(&self.runtime_id, err))
         })
     }
 
@@ -425,7 +429,7 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                 let raw_resp = match raw_resp_res {
                     Ok(resp) => resp,
                     Err(err) => {
-                        if is_runtime_timeout_error(&err) {
+                        if matches!(err, CoreError::RuntimeTimedOut(_)) {
                             *slot.control.lock().unwrap_or_else(PoisonError::into_inner) = None;
                             if let Some(mut stale) = guard.take() {
                                 stale.client.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
@@ -495,7 +499,9 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                 )
                 .await
                 .map_err(|_| {
-                    CoreError::Runtime("timed out writing ACP session cancellation".to_owned())
+                    CoreError::RuntimeTimedOut(
+                        "timed out writing ACP session cancellation".to_owned(),
+                    )
                 })??;
             }
             Ok(())

@@ -100,6 +100,21 @@ async fn stage2_terminal_auth_methods_auth_status_and_actionable_auth_quota_erro
             && u["params"]["update"]["severity"] == "error"
     }));
 
+    // The failed login is reported without restarting and without the secret.
+    let status_id = client.send_request_raw("auth/status", json!({})).await?;
+    let (status, _) = client
+        .read_until_response(status_id, DEFAULT_IO_TIMEOUT)
+        .await?;
+    let codex_status = status["result"]["runtimes"]
+        .as_array()
+        .and_then(|runtimes| runtimes.iter().find(|r| r["runtimeId"] == "codex"))
+        .ok_or("missing codex status")?;
+    assert_eq!(codex_status["authenticated"], false);
+    assert_eq!(codex_status["loginCommand"], "codex login");
+    let detail = codex_status["detail"].as_str().ok_or("missing detail")?;
+    assert!(detail.contains("requires authentication"));
+    assert!(!detail.contains(LEAK_SENTINEL));
+
     // 2. Quota exhausted error -> actionable guidance + warning notice.
     codex.set_forced_error(Some(CoreError::RuntimeQuotaExhausted {
         runtime: "codex".to_owned(),

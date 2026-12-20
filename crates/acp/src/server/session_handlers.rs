@@ -14,7 +14,7 @@ use agent_client_protocol::v1::schema::{
     SessionNotification, SessionUpdate, TextContent,
 };
 use kat0_nexus_core::capabilities::{ClientIdentity, NegotiatedClientCapabilities, TraceParent};
-use kat0_nexus_core::config::ClientForwardedMcpPolicy;
+use kat0_nexus_core::config::{ClientForwardedMcpPolicy, RuntimeType};
 use kat0_nexus_core::jsonrpc::{
     ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_notification,
 };
@@ -23,7 +23,9 @@ use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, WorkspaceRootSet};
 use kat0_nexus_core::runtime::ModelDescriptor;
 use kat0_nexus_core::session::{EventKind, RuntimeSessionStatus, SessionEvent, SessionId};
 use kat0_nexus_core::time::now_epoch_ms;
-use kat0_nexus_runtimes::{UnifiedCatalog, probe_configured_runtimes, resolve_linked_git_worktree};
+use kat0_nexus_runtimes::{
+    DiscoveryFailureKind, UnifiedCatalog, probe_configured_runtimes, resolve_linked_git_worktree,
+};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -39,17 +41,6 @@ use super::state::{LogicalSessionState, ServerState};
 enum InitialConfigVal {
     Str(String),
     Bool(bool),
-}
-
-pub(super) async fn ensure_catalog(state: &Arc<ServerState>) -> UnifiedCatalog {
-    let cached = state.catalog.lock().await.clone();
-    if let Some(catalog) = cached {
-        return catalog;
-    }
-    let discovered = state.registry.discover_all(false).await;
-    let mut guard = state.catalog.lock().await;
-    *guard = Some(discovered.clone());
-    discovered
 }
 
 pub(super) async fn handle_initialize(
@@ -141,21 +132,21 @@ fn build_terminal_auth_methods(state: &ServerState) -> Vec<Value> {
         if !cfg.enabled {
             continue;
         }
-        let method_id = format!("{name}-login");
-        let label = format!("Log in to {name} ({} login)", cfg.command);
+        let login_command = cfg.runtime_type.login_command(&cfg.command);
+        let login_args = cfg.runtime_type.login_args();
+        let label = format!("Log in to {name} ({login_command})");
         methods.push(json!({
-            "id": method_id,
+            "id": RuntimeType::login_method_id(name),
             "name": label,
             "description": format!(
-                "Run official '{} login' directly in the editor terminal (kat0-nexus never reads OAuth tokens)",
-                cfg.command
+                "Run official '{login_command}' directly in the editor terminal (kat0-nexus never reads OAuth tokens)"
             ),
             "type": "terminal",
-            "args": ["login"],
+            "args": login_args,
             "_meta": {
                 "terminal-auth": {
                     "command": cfg.command,
-                    "args": ["login"],
+                    "args": login_args,
                     "label": label,
                 }
             }
@@ -166,7 +157,7 @@ fn build_terminal_auth_methods(state: &ServerState) -> Vec<Value> {
 
 pub(super) async fn handle_auth_status(state: &Arc<ServerState>) -> Result<Value, JsonRpcError> {
     let probes = probe_configured_runtimes(&state.config).await;
-    let cached_catalog = state.catalog.lock().await.clone();
+    let catalog = state.catalog.retry_failed(&state.registry).await;
     let redactor = state.redactor.snapshot();
 
     let mut runtimes = Vec::with_capacity(probes.len());
@@ -175,26 +166,26 @@ pub(super) async fn handle_auth_status(state: &Arc<ServerState>) -> Result<Value
         if !probe.enabled {
             continue;
         }
-        let discovery_failure = cached_catalog.as_ref().and_then(|cat| {
+        let discovery_failure = catalog.as_ref().and_then(|cat| {
             cat.failures
                 .iter()
                 .find(|f| f.runtime_id.as_str() == probe.name)
-                .map(|f| redactor.redact(&f.reason))
         });
-        let auth_failed = discovery_failure.as_deref().is_some_and(|reason| {
-            let lower = reason.to_ascii_lowercase();
-            lower.contains("auth") || lower.contains("login") || lower.contains("unauthorized")
-        });
+        let auth_failed =
+            discovery_failure.is_some_and(|f| f.kind == DiscoveryFailureKind::AuthRequired);
         let authenticated = probe.available && !auth_failed;
         any_ready |= authenticated;
-        let detail = discovery_failure.or_else(|| probe.detail.map(|d| redactor.redact(&d)));
+        let detail = discovery_failure
+            .map(|f| f.reason.as_str())
+            .or(probe.detail.as_deref())
+            .map(|reason| redactor.redact(reason));
         runtimes.push(json!({
             "runtimeId": probe.name,
             "available": probe.available,
             "authenticated": authenticated,
             "version": probe.version,
-            "loginMethodId": format!("{}-login", probe.name),
-            "loginCommand": format!("{} login", probe.command),
+            "loginMethodId": RuntimeType::login_method_id(&probe.name),
+            "loginCommand": probe.runtime_type.login_command(&probe.command),
             "detail": detail,
         }));
     }
@@ -302,7 +293,7 @@ pub(super) async fn handle_session_new(
     .await?;
     log_linked_git_worktree(&cwd).await;
 
-    let catalog = ensure_catalog(state).await;
+    let catalog = state.catalog.latest(&state.registry).await;
     let mut selection = SessionSelection::initial(
         &catalog,
         &state.config.orchestrator.default_agent,
@@ -449,7 +440,7 @@ pub(super) async fn handle_session_load(
     crate::session_lifecycle::verify_session_workspace_root(&summary, &cwd)?;
 
     // The replayed labels need the model names before the history is sent.
-    let catalog = ensure_catalog(state).await;
+    let catalog = state.catalog.latest(&state.registry).await;
     let mut pages = state
         .store
         .event_pages(session_id.clone(), None)

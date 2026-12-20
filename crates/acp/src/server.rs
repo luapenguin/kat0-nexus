@@ -3,6 +3,7 @@
 //! Frontend ACP v1 server over STDIO (and generic `AsyncBufRead`/`AsyncWrite`
 //! transports for deterministic contract tests).
 
+mod catalog;
 mod config_and_cancel;
 mod dispatch;
 mod prompt_content;
@@ -50,7 +51,7 @@ pub(crate) use state::{LogicalSessionState, ServerState, TurnLifecycle};
 
 use self::config_and_cancel::{handle_set_config_option, handle_set_mode, revoke_workspace_hot};
 use self::session_handlers::{
-    ensure_catalog, handle_auth_status, handle_initialize, handle_session_load, handle_session_new,
+    handle_auth_status, handle_initialize, handle_session_load, handle_session_new,
 };
 use self::state::{Services, build_configured_compressor};
 
@@ -321,7 +322,7 @@ impl AcpServer {
             },
             "session/list" => handle_session_list(&self.state, params).await,
             "session/resume" => {
-                let catalog = ensure_catalog(&self.state).await;
+                let catalog = self.state.catalog.latest(&self.state.registry).await;
                 match handle_session_resume(&self.state, out_tx, params, catalog).await {
                     Ok((val, post)) => {
                         post_notifications = post;
@@ -332,7 +333,7 @@ impl AcpServer {
             }
             "session/close" => handle_session_close(&self.state, params).await,
             "session/fork" => {
-                let catalog = ensure_catalog(&self.state).await;
+                let catalog = self.state.catalog.latest(&self.state.registry).await;
                 match handle_session_fork(&self.state, params, catalog).await {
                     Ok((val, post)) => {
                         post_notifications = post;
@@ -347,7 +348,7 @@ impl AcpServer {
             }
             "session/set_mode" => handle_set_mode(&self.state, out_tx, params).await,
             "_nexus/subagent/spawn" => {
-                let catalog = ensure_catalog(&self.state).await;
+                let catalog = self.state.catalog.latest(&self.state.registry).await;
                 match handle_subagent_spawn(&self.state, out_tx, params, catalog).await {
                     Ok((val, post)) => {
                         post_notifications = post;
