@@ -673,6 +673,66 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn stage_0_h1_truncation_before_redaction_leaves_secret_fragment()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let root = canonical_root(&dir)?;
+        let secret = "synthetic-h1-edge-secret-0123456789";
+        let payload = format!("{}{secret}", "x".repeat(48));
+        let mut redactor = kat0_nexus_core::redaction::SecretRedactor::new();
+        redactor.register(secret.to_owned().into());
+
+        let truncated = WorkspaceSandbox::run_command(
+            &root,
+            "echo",
+            std::slice::from_ref(&payload),
+            Duration::from_secs(5),
+            64,
+        )
+        .await?;
+        assert!(truncated.truncated);
+        let redacted_truncated = redactor.redact(&truncated.output);
+        // Stage 1 changes this baseline by redacting before final truncation so no fragment survives.
+        assert!(redacted_truncated.contains("synthetic-h1-edg"));
+
+        let untruncated =
+            WorkspaceSandbox::run_command(&root, "echo", &[payload], Duration::from_secs(5), 256)
+                .await?;
+        assert!(!untruncated.truncated);
+        let redacted_full = redactor.redact(&untruncated.output);
+        assert!(redacted_full.contains("[REDACTED]"));
+        assert!(!redacted_full.contains("synthetic-h1-edg"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage_0_h2_full_stdout_displaces_stderr() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let root = canonical_root(&dir)?;
+        let mut args = vec!["-1".to_owned(), "missing-fixture".to_owned()];
+        for index in 0..16 {
+            let name = format!("stdout-fixture-{index:02}");
+            std::fs::write(dir.path().join(&name), "")?;
+            args.push(name);
+        }
+        let result =
+            WorkspaceSandbox::run_command(&root, "ls", &args, Duration::from_secs(5), 80).await?;
+        assert!(result.exit_code.is_some_and(|code| code != 0));
+        assert!(result.truncated);
+        assert!(result.output.contains("stdout-fixture-00"));
+        // Stage 1 changes this baseline to preserve the short diagnostic.
+        assert!(!result.output.contains("missing-fixture"));
+
+        let untruncated =
+            WorkspaceSandbox::run_command(&root, "ls", &args, Duration::from_secs(5), 1024).await?;
+        assert!(!untruncated.truncated);
+        assert!(untruncated.output.contains("missing-fixture"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[test]
     fn sandbox_checks_credential_names_and_resolved_read_targets()
     -> Result<(), Box<dyn std::error::Error>> {

@@ -298,4 +298,45 @@ mod tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn stage_0_h5_canonicalize_cwd_is_fail_open_and_skips_ancestor_resolution()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct RestoreMode<'a>(&'a Path);
+        impl Drop for RestoreMode<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let real_dir = tempfile::tempdir()?;
+        let real = real_dir.path().canonicalize()?;
+        let alias_parent = tempfile::tempdir()?;
+        let alias = alias_parent.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias)?;
+        let missing_via_alias = alias.join("missing-workspace");
+        let resolved_missing = canonicalize_cwd(&missing_via_alias)
+            .await
+            .map_err(|err| err.message)?;
+        // Stage 1 changes this baseline to canonicalize the existing ancestor.
+        assert_eq!(Path::new(resolved_missing.as_str()), missing_via_alias);
+
+        let locked_parent = tempfile::tempdir()?;
+        let locked = locked_parent.path().join("locked");
+        std::fs::create_dir(&locked)?;
+        let unreachable_child = locked.join("workspace");
+        std::fs::create_dir(&unreachable_child)?;
+        let _restore = RestoreMode(&locked);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
+        if tokio::fs::try_exists(&unreachable_child).await.is_err() {
+            let resolved_locked = canonicalize_cwd(&unreachable_child)
+                .await
+                .map_err(|err| err.message)?;
+            // Stage 1 changes this baseline to fail closed on try_exists EACCES.
+            assert_eq!(Path::new(resolved_locked.as_str()), unreachable_child);
+        }
+        Ok(())
+    }
 }

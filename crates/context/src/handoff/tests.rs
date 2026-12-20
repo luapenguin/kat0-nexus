@@ -511,3 +511,55 @@ fn trimmed_events_become_eligible_for_full_text_recovery() -> Result<(), Box<dyn
     assert!(recovered.estimated_final_tokens <= 400);
     Ok(())
 }
+
+#[test]
+fn fixed_nonce_preserves_handoff_bytes_and_payload_refs() -> Result<(), Box<dyn std::error::Error>>
+{
+    let session = SessionId::new("stable-handoff")?;
+    let runtime = RuntimeId::new("antigravity")?;
+    let events = [
+        make_event(1, EventKind::UserPrompt, "Preserve deterministic handoff")?,
+        make_event(2, EventKind::AssistantMessage, "Verified current state")?,
+    ];
+    let tasks = [TaskItem {
+        task_id: "t-1".to_owned(),
+        session_id: session.clone(),
+        title: "Keep handoff output stable".to_owned(),
+        status: TaskStatus::InProgress,
+        updated_at_ms: 1_700_000_000_000,
+    }];
+    let refs = ["first output", "second output"].map(|output| ToolOutputRef {
+        blob_hash: ContentHash::from_bytes(output.as_bytes()),
+        byte_len: output.len(),
+        preview: output.to_owned(),
+    });
+    let builder = HandoffBuilder::new(TokenBudget::new(2048)?, true);
+    let build = || {
+        builder.build_with_nonce(
+            HandoffInput {
+                session_id: session.clone(),
+                target_runtime: runtime.clone(),
+                checkpoint: None,
+                events: &events,
+                tasks: &tasks,
+                latest_workspace: None,
+                retrieved_events: &[],
+                tool_output_refs: &refs,
+                confirmed_history_tokens: 0,
+                spilled_payload_saved_tokens: 0,
+                mcp_progressive_saved_tokens: 0,
+            },
+            &NoopCompressor,
+            "fixed-benchmark-nonce",
+        )
+    };
+    let first = build();
+    assert_eq!(first.rendered.as_bytes(), build().rendered.as_bytes());
+    assert!(first.rendered.contains("fixed-benchmark-nonce"));
+    assert!(first.rendered.contains("Preserve deterministic handoff"));
+    assert!(first.rendered.contains("Keep handoff output stable"));
+    for reference in &refs {
+        assert!(first.rendered.contains(reference.blob_hash.as_str()));
+    }
+    Ok(())
+}

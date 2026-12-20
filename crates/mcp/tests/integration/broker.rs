@@ -920,3 +920,145 @@ async fn stage2_broker_per_session_isolation_origin_body_limit_qualified_grants_
     broker.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn tool_catalog_serialization_is_independent_of_registration_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    let upstream = |name: &str, tools: &[&str]| -> Arc<dyn McpUpstreamClient> {
+        Arc::new(FakeUpstream {
+            name: name.to_owned(),
+            tools: tools
+                .iter()
+                .map(|tool| McpToolDescriptor {
+                    server_name: name.to_owned(),
+                    name: (*tool).to_owned(),
+                    upstream_name: (*tool).to_owned(),
+                    description: Some(format!("Fixture tool {tool}")),
+                    input_schema: json!({"type": "object"}),
+                    sensitive: false,
+                    external_resource: false,
+                })
+                .collect(),
+            secret_echo: None,
+        })
+    };
+    let mut catalogs = Vec::new();
+    for upstreams in [
+        vec![
+            upstream("alpha", &["zulu", "shared"]),
+            upstream("beta", &["shared"]),
+        ],
+        vec![
+            upstream("beta", &["shared"]),
+            upstream("alpha", &["shared", "zulu"]),
+        ],
+    ] {
+        let registry = ToolRegistry::new(upstreams);
+        assert!(registry.refresh().await.is_empty());
+        let descriptors = registry.list_all().await;
+        let names: Vec<_> = descriptors.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(names, ["alpha/shared", "beta/shared", "zulu"]);
+        let registry_bytes = serde_json::to_vec(&descriptors)?;
+        let service = McpBrokerService::new(
+            registry,
+            McpBrokerServiceConfig {
+                discovery_mode: ToolDiscoveryMode::Direct,
+                permissions: McpPermissions::default(),
+                read_only: true,
+                limits: PayloadLimits::default(),
+            },
+            SharedRedactor::default(),
+            None,
+            None,
+            Arc::new(DenyOnAskPrompter),
+            Arc::new(NoopToolEventRecorder),
+        );
+        let (server_io, client_io) = tokio::io::duplex(16 * 1024);
+        let client_info = ClientConfig::new(
+            Default::default(),
+            Implementation::new("test-catalog-client", "0.1.0"),
+        );
+        let (server, client) = tokio::join!(service.serve(server_io), client_info.serve(client_io));
+        let server = server?;
+        let client = client?;
+        let tools = client.peer().list_all_tools().await?;
+        assert_eq!(tools.len(), 3);
+        catalogs.push((registry_bytes, serde_json::to_vec(&tools)?));
+        client.cancel().await?;
+        server.cancel().await?;
+    }
+    assert_eq!(catalogs[0], catalogs[1]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stage_0_h6_large_tool_result_is_bounded_and_inline()
+-> Result<(), Box<dyn std::error::Error>> {
+    let upstream = Arc::new(FakeUpstream {
+        name: "fixture".to_owned(),
+        tools: vec![McpToolDescriptor {
+            server_name: "fixture".to_owned(),
+            name: "report".to_owned(),
+            upstream_name: "report".to_owned(),
+            description: None,
+            input_schema: json!({"type": "object"}),
+            sensitive: false,
+            external_resource: false,
+        }],
+        secret_echo: Some("fixture-output\n".repeat(3000)),
+    });
+    let registry = ToolRegistry::new(vec![upstream]);
+    assert!(registry.refresh().await.is_empty());
+    let recorder = Arc::new(RecordingSink::default());
+    let limit = 32 * 1024;
+    let service = McpBrokerService::new(
+        registry,
+        McpBrokerServiceConfig {
+            discovery_mode: ToolDiscoveryMode::Direct,
+            permissions: McpPermissions::default(),
+            read_only: false,
+            limits: PayloadLimits {
+                max_tool_output_bytes: limit,
+                ..PayloadLimits::default()
+            },
+        },
+        SharedRedactor::default(),
+        None,
+        Some(CanonicalWorkspaceRoot::new("/workspace")?),
+        Arc::new(CountingPrompter {
+            outcome: McpApprovalOutcome::AllowOnce,
+            calls: AtomicUsize::new(0),
+        }),
+        recorder.clone(),
+    );
+    let (server_io, client_io) = tokio::io::duplex(16 * 1024);
+    let client_info = ClientConfig::new(
+        Default::default(),
+        Implementation::new("test-output-client", "0.1.0"),
+    );
+    let (server, client) = tokio::join!(service.serve(server_io), client_info.serve(client_io));
+    let server = server?;
+    let client = client?;
+    let result = client
+        .peer()
+        .call_tool(CallToolRequestParams::new("report"))
+        .await?;
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    let text = &result
+        .content
+        .first()
+        .and_then(|block| block.as_text())
+        .ok_or("expected inline tool result")?
+        .text;
+    // Stage 2 replaces this inline baseline with a preview and a confirmed reference.
+    assert!(text.len() > limit);
+    assert!(text.contains("[truncated to 32768 bytes"));
+    assert!(!text.contains("payload_ref:"));
+    assert_eq!(
+        recorder.entries.lock().await.as_slice(),
+        [("fixture".to_owned(), "report".to_owned(), text.clone())]
+    );
+    client.cancel().await?;
+    server.cancel().await?;
+    Ok(())
+}
