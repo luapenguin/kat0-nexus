@@ -819,3 +819,39 @@ fn looks_destructive_shell_snippet(snippet: &str) -> bool {
         .iter()
         .any(|pattern| lower.contains(pattern))
 }
+
+#[cfg(test)]
+mod generated_tests {
+    use crate::config::PermissionsConfig;
+    use crate::error::CoreError;
+
+    use super::*;
+
+    #[test]
+    fn protected_fixture_paths_are_denied_in_generated_command_forms() -> Result<(), CoreError> {
+        const SEED: u32 = 0x3482_fd13;
+        let workspace = CanonicalWorkspaceRoot::new("/workspace")?;
+        let evaluator = WorkspacePolicyEvaluator::new(PermissionsConfig::default());
+        let mut sample = SEED;
+        for case in 0..32 {
+            sample = sample.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let path = format!("/home/example/.ssh/fixture-{sample:08x}.txt");
+            for (command, args) in [
+                ("rg".to_owned(), vec!["fixture".to_owned(), path.clone()]),
+                (format!("rg 'fixture|example' \"{path}\""), Vec::new()),
+            ] {
+                let (category, decision, _) =
+                    evaluator.classify_command(&workspace, &command, &args, None);
+                assert_eq!(
+                    (category, decision),
+                    (
+                        OperationCategory::PersonalCredentialAccess,
+                        PermissionDecision::Deny
+                    ),
+                    "seed={SEED:#x} case={case} command={command:?} args={args:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+}

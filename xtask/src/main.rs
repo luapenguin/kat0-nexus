@@ -2,6 +2,7 @@
 
 //! Release automation helpers invoked by `kat0-pipeline` sub-workflows.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -315,9 +316,7 @@ fn read_expected_targets(release_toml_path: &Path) -> Result<Vec<(String, String
     Ok(out)
 }
 
-fn gate_release() -> Result<(), String> {
-    let version = read_workspace_version(Path::new("Cargo.toml"))?;
-    let tag = format!("v{version}");
+fn release_archive_names(tag: &str) -> Result<Vec<String>, String> {
     let targets = read_expected_targets(Path::new("release.toml"))?;
 
     let mut archive_names: Vec<String> = targets
@@ -325,6 +324,12 @@ fn gate_release() -> Result<(), String> {
         .map(|(triple, archive)| format!("kat0-nexus-{tag}-{triple}.{archive}"))
         .collect();
     archive_names.sort();
+    Ok(archive_names)
+}
+
+fn gate_release() -> Result<(), String> {
+    let version = read_workspace_version(Path::new("Cargo.toml"))?;
+    let archive_names = release_archive_names(&format!("v{version}"))?;
 
     let mut manifest = String::new();
     for name in &archive_names {
@@ -362,7 +367,7 @@ fn gate_release() -> Result<(), String> {
     fs::write(&sums_path, manifest)
         .map_err(|err| format!("failed writing {}: {err}", sums_path.display()))?;
 
-    verify_sha256sums(&sums_path)?;
+    verify_sha256sums(&sums_path, &archive_names)?;
     println!(
         "Verified {} archives and wrote {}",
         archive_names.len(),
@@ -371,38 +376,75 @@ fn gate_release() -> Result<(), String> {
     Ok(())
 }
 
-fn verify_sha256sums(sums_path: &Path) -> Result<Vec<String>, String> {
+fn verify_sha256sums(sums_path: &Path, expected: &[String]) -> Result<(), String> {
     let raw = fs::read_to_string(sums_path)
         .map_err(|err| format!("failed reading {}: {err}", sums_path.display()))?;
     let base_dir = sums_path
         .parent()
         .ok_or_else(|| "SHA256SUMS.txt has no parent directory".to_owned())?;
 
-    let mut assets = Vec::new();
-    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
-        let (expected_hex, filename) = line
-            .split_once("  ")
-            .ok_or_else(|| format!("malformed SHA256SUMS.txt line: '{line}'"))?;
+    for (expected_hex, filename) in parse_checksum_manifest(&raw, expected)? {
         let actual_hex = sha256_file(&base_dir.join(filename))?;
         if actual_hex != expected_hex {
             return Err(format!(
                 "checksum mismatch for {filename}: expected {expected_hex}, got {actual_hex}"
             ));
         }
-        assets.push(filename.to_owned());
     }
+    Ok(())
+}
 
-    if assets.is_empty() {
-        return Err("SHA256SUMS.txt contains no assets".to_owned());
+fn parse_checksum_manifest<'a>(
+    raw: &'a str,
+    expected: &[String],
+) -> Result<Vec<(&'a str, &'a str)>, String> {
+    let mut missing: BTreeSet<&str> = expected.iter().map(String::as_str).collect();
+    if missing.is_empty() || missing.len() != expected.len() {
+        return Err("expected release archive names must be nonempty and unique".to_owned());
     }
-    Ok(assets)
+    let mut entries = Vec::with_capacity(expected.len());
+    for (index, line) in raw
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+    {
+        let (digest, name) = line
+            .split_once("  ")
+            .ok_or_else(|| format!("malformed SHA256SUMS.txt line {}", index + 1))?;
+        if name.is_empty()
+            || name == "."
+            || name.contains("..")
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+        {
+            return Err(format!(
+                "invalid archive filename on SHA256SUMS.txt line {}",
+                index + 1
+            ));
+        }
+        if !missing.remove(name) {
+            let reason = if entries.iter().any(|&(_, seen)| seen == name) {
+                "duplicate"
+            } else {
+                "unexpected"
+            };
+            return Err(format!("{reason} archive '{name}' in SHA256SUMS.txt"));
+        }
+        entries.push((digest, name));
+    }
+    if let Some(name) = missing.first() {
+        return Err(format!("missing archive '{name}' in SHA256SUMS.txt"));
+    }
+    Ok(entries)
 }
 
 fn publish_draft() -> Result<(), String> {
     let version = read_workspace_version(Path::new("Cargo.toml"))?;
     let tag = format!("v{version}");
     let sums_path = Path::new(DIST_DIR).join(SHA256SUMS_NAME);
-    let assets = verify_sha256sums(&sums_path)?;
+    let assets = release_archive_names(&tag)?;
+    verify_sha256sums(&sums_path, &assets)?;
 
     let mut upload_paths: Vec<PathBuf> = assets
         .iter()
@@ -473,6 +515,42 @@ fn promote_release() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checksum_manifest_accepts_exact_set_in_any_order() -> Result<(), String> {
+        let expected = ["a.tar.gz".to_owned(), "b.tar.gz".to_owned()];
+        let entries = parse_checksum_manifest("bb  b.tar.gz\n\naa  a.tar.gz\n", &expected)?;
+        assert_eq!(entries, [("bb", "b.tar.gz"), ("aa", "a.tar.gz")]);
+        Ok(())
+    }
+
+    #[test]
+    fn checksum_manifest_rejects_unsafe_or_incomplete_asset_sets() {
+        let expected = ["a.tar.gz".to_owned(), "b.tar.gz".to_owned()];
+        for (raw, reason) in [
+            ("aa  /a.tar.gz", "invalid archive filename"),
+            ("aa  ../a.tar.gz", "invalid archive filename"),
+            (r"aa  dir\a.tar.gz", "invalid archive filename"),
+            ("aa  dir/a.tar.gz", "invalid archive filename"),
+            ("aa  a..tar.gz", "invalid archive filename"),
+            (
+                "aa  a.tar.gz\naa  a.tar.gz\nbb  b.tar.gz",
+                "duplicate archive",
+            ),
+            ("aa  a.tar.gz", "missing archive"),
+            (
+                "aa  a.tar.gz\nbb  b.tar.gz\ncc  c.tar.gz",
+                "unexpected archive",
+            ),
+            ("aa a.tar.gz", "malformed"),
+        ] {
+            let outcome = parse_checksum_manifest(raw, &expected);
+            assert!(
+                matches!(outcome, Err(ref error) if error.contains(reason)),
+                "{outcome:?}"
+            );
+        }
+    }
 
     #[test]
     fn extracts_exact_and_dated_changelog_sections() {

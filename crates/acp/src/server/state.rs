@@ -150,7 +150,7 @@ pub(crate) struct ServerState {
     pub(crate) registry: AgentRegistry,
     pub(crate) compressor: Arc<dyn PromptCompressor>,
     pub(crate) redactor: SharedRedactor,
-    pub(crate) catalog: CatalogCoordinator,
+    pub(super) catalog: CatalogCoordinator,
     pub(crate) sessions: Mutex<HashMap<SessionId, LogicalSessionState>>,
     services: StdRwLock<Option<Arc<Services>>>,
     pub(crate) subagents: SubagentManager,

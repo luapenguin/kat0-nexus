@@ -45,6 +45,8 @@
    - Unstable ACP v2 protocol features are isolated behind the opt-in `--features acp-unstable-v2` Cargo feature (disabled by default), enabling only `unstable_protocol_v2`, `unstable_session_cursors`, and `unstable_session_fork` — never `unstable_llm_providers` or `unstable_quota`.
    - Subprocesses are launched with `tokio::process::Command` (or `std::process::Command` in the optional `llmlingua-reference` feature) using separated arguments (no shell interpolation). On Unix, child runtimes run in isolated process groups (`process_group(0)`) and shut down cleanly via `rustix::process` (`SIGTERM` → grace period → `SIGKILL`) on `EOF` or termination, leaving zero orphan processes.
 
+Release verification requires `SHA256SUMS.txt` to list each expected archive exactly once as a plain filename. Use the checksums and attestations from the corresponding GitHub Release when verifying a download.
+
 ## Explicit limits and residual risks
 
 - `kat0-nexus` relies on the operating system sandbox and the runtime's native restrictions for operations the runtime performs independently. Confirmation for agent control files applies to writes mediated by `kat0-nexus`.

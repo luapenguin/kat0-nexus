@@ -4,6 +4,9 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+### Security
+- Require the release checksum manifest to list each expected archive exactly once, using plain filenames.
+
 ### Fixed
 - Read the latest SQLite token metrics directly for ACP status and session reopening, and drain accepted database operations on connection shutdown.
 - Process ACP cancellations, workspace trust revocations, and client replies while an earlier request is still running. Keep ordinary requests in arrival order and reject excess requests when the queue is full.

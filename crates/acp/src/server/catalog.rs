@@ -34,7 +34,7 @@ type Discoveries = BTreeMap<RuntimeId, RuntimeDiscovery>;
 /// Owns the discovered catalog. Its state lock is only held to read or merge
 /// results; the runtimes are always queried without it.
 #[derive(Debug)]
-pub(crate) struct CatalogCoordinator {
+pub(super) struct CatalogCoordinator {
     /// `None` until the first discovery finishes.
     discoveries: Mutex<Option<Discoveries>>,
     /// Single permit held by the only update allowed at a time.
@@ -58,7 +58,7 @@ impl CatalogCoordinator {
     }
 
     /// Returns the known catalog, discovering every runtime only the first time.
-    pub(crate) async fn current(&self, registry: &AgentRegistry) -> UnifiedCatalog {
+    pub(super) async fn current(&self, registry: &AgentRegistry) -> UnifiedCatalog {
         if let Some(catalog) = self.snapshot() {
             return catalog;
         }
@@ -72,7 +72,7 @@ impl CatalogCoordinator {
     }
 
     /// Like [`Self::current`], but first retries the failed runtimes that are due.
-    pub(crate) async fn latest(&self, registry: &AgentRegistry) -> UnifiedCatalog {
+    pub(super) async fn latest(&self, registry: &AgentRegistry) -> UnifiedCatalog {
         match self.retry_failed(registry).await {
             Some(catalog) => catalog,
             None => self.current(registry).await,

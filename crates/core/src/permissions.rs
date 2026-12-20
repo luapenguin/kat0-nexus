@@ -23,9 +23,10 @@ use crate::error::CoreError;
 pub use classifier::{filter_allowlisted_env, git_read_subcommand, is_allowed_subprocess_env_key};
 pub(crate) use classifier::{has_shell_metacharacters, is_shell_program};
 pub use evaluator::{PolicyEvaluation, WorkspacePolicyEvaluator};
+use paths::targets_personal_credentials;
 pub use paths::{
     CanonicalWorkspaceRoot, LinkedGitWorktree, MAX_ADDITIONAL_ROOTS, ProtectedCredentialRoots,
-    WorkspaceRootSet, targets_git_metadata, targets_personal_credentials,
+    WorkspaceRootSet, targets_git_metadata,
 };
 pub use step_outputs::StepOutputScope;
 
