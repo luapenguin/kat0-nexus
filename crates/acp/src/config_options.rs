@@ -176,7 +176,7 @@ fn default_reasoning_for(model: &ModelDescriptor) -> Option<String> {
         .or_else(|| model.reasoning_options.first().map(|o| o.id.clone()))
 }
 
-fn runtime_catalog_for<'a>(
+pub(crate) fn runtime_catalog_for<'a>(
     catalog: &'a UnifiedCatalog,
     runtime_id: &RuntimeId,
 ) -> Option<&'a RuntimeCatalog> {
@@ -380,7 +380,7 @@ fn build_toggle_option_json(
     }
 }
 
-fn capitalize_runtime(raw: &str) -> String {
+pub(crate) fn capitalize_runtime(raw: &str) -> String {
     let mut chars = raw.chars();
     match chars.next() {
         None => String::new(),

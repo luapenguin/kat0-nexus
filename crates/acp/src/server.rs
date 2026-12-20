@@ -5,6 +5,7 @@
 
 mod config_and_cancel;
 mod prompt_content;
+mod response_label;
 mod session_handlers;
 mod state;
 mod turn;

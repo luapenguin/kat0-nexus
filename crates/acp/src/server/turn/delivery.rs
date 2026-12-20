@@ -27,6 +27,8 @@ use tokio::sync::mpsc::error::TrySendError;
 
 use kat0_nexus_core::text::truncate_utf8;
 
+use super::super::response_label::{PendingLabel, has_visible_text};
+
 /// Maximum text bytes carried by a single `session/update` frame.
 const MAX_TEXT_FRAME_BYTES: usize = 32 * 1024;
 /// Worst-case growth of text once JSON-escaped (`\u00XX`), with envelope slack.
@@ -80,6 +82,8 @@ enum PendingFrame {
 struct OutboxState {
     message_redactor: StreamingRedactor,
     thought_redactor: StreamingRedactor,
+    /// Blank start of the reply, held until the label can precede visible text.
+    leading_blank: String,
     pending: VecDeque<PendingFrame>,
     pending_bytes: usize,
     failure: Option<DeliveryFailure>,
@@ -103,6 +107,12 @@ impl OutboxState {
         true
     }
 
+    fn take_leading_blank(&mut self) -> String {
+        let blank = std::mem::take(&mut self.leading_blank);
+        self.pending_bytes = self.pending_bytes.saturating_sub(blank.len());
+        blank
+    }
+
     /// Records that the transport is gone; nothing pending can be delivered.
     fn close(&mut self) {
         self.failure = Some(DeliveryFailure::ChannelClosed);
@@ -116,6 +126,7 @@ pub(super) struct Outbox {
     out_tx: mpsc::Sender<Value>,
     session_id: AcpSessionId,
     message_id: String,
+    label: PendingLabel,
     max_text_bytes: usize,
     state: StdMutex<OutboxState>,
     wakeup: Notify,
@@ -136,11 +147,34 @@ impl Outbox {
         if !state.accepts_input() {
             return;
         }
-        let safe = match stream {
-            TextStream::Message => state.message_redactor.push_chunk(delta),
-            TextStream::Thought => state.thought_redactor.push_chunk(delta),
-        };
-        self.enqueue_text(&mut state, stream, &safe);
+        match stream {
+            TextStream::Message => {
+                let safe = state.message_redactor.push_chunk(delta);
+                self.enqueue_message(&mut state, safe);
+            }
+            TextStream::Thought => {
+                let safe = state.thought_redactor.push_chunk(delta);
+                self.enqueue_text(&mut state, stream, &safe);
+            }
+        }
+    }
+
+    /// Enqueues redacted reply text, preceded by the label on its first visible part.
+    fn enqueue_message(&self, state: &mut OutboxState, safe: String) {
+        if !self.label.is_pending() {
+            self.enqueue_text(state, TextStream::Message, &safe);
+            return;
+        }
+        if !has_visible_text(&safe) {
+            if state.reserve_pending(safe.len()) {
+                state.leading_blank.push_str(&safe);
+            }
+            return;
+        }
+        let mut text = self.label.take().unwrap_or_default();
+        text.push_str(&state.take_leading_blank());
+        text.push_str(&safe);
+        self.enqueue_text(state, TextStream::Message, &text);
     }
 
     /// Enqueues an already redacted `session/update` notification.
@@ -360,6 +394,7 @@ impl TurnDelivery {
         out_tx: mpsc::Sender<Value>,
         session_id: &SessionId,
         message_id: String,
+        label: PendingLabel,
         limits: PayloadLimits,
         redactor: &SecretRedactor,
     ) -> Self {
@@ -368,12 +403,14 @@ impl TurnDelivery {
                 out_tx,
                 session_id: AcpSessionId::new(session_id.as_str()),
                 message_id,
+                label,
                 max_text_bytes: MAX_TEXT_FRAME_BYTES
                     .min(limits.max_message_bytes / JSON_ESCAPE_HEADROOM)
                     .max(1),
                 state: StdMutex::new(OutboxState {
                     message_redactor: StreamingRedactor::new(redactor.clone()),
                     thought_redactor: StreamingRedactor::new(redactor.clone()),
+                    leading_blank: String::new(),
                     pending: VecDeque::new(),
                     pending_bytes: 0,
                     failure: None,
@@ -416,8 +453,11 @@ impl TurnDelivery {
                 self.outbox
                     .enqueue_text(&mut state, TextStream::Thought, &thought);
                 let message = state.message_redactor.finish();
+                self.outbox.enqueue_message(&mut state, message);
+                // A reply without visible text is delivered as is, without a label.
+                let blank = state.take_leading_blank();
                 self.outbox
-                    .enqueue_text(&mut state, TextStream::Message, &message);
+                    .enqueue_text(&mut state, TextStream::Message, &blank);
             }
             state.finished = true;
         }
@@ -456,6 +496,13 @@ mod tests {
     const SECRET: &str = "split-me-token-4711";
 
     fn delivery(capacity: usize) -> Result<(TurnDelivery, mpsc::Receiver<Value>), JsonRpcError> {
+        labeled_delivery(capacity, PendingLabel::default())
+    }
+
+    fn labeled_delivery(
+        capacity: usize,
+        label: PendingLabel,
+    ) -> Result<(TurnDelivery, mpsc::Receiver<Value>), JsonRpcError> {
         let (out_tx, out_rx) = mpsc::channel(capacity);
         let session_id = SessionId::new("sess-delivery")
             .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
@@ -465,6 +512,7 @@ mod tests {
             out_tx,
             &session_id,
             "msg-1".to_owned(),
+            label,
             PayloadLimits::default(),
             &redactor,
         );
@@ -570,6 +618,42 @@ mod tests {
         );
         let joined: String = frames.iter().map(|frame| &frame[2..]).collect();
         assert_eq!(joined, text);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn label_precedes_the_first_visible_text_once_per_turn() -> Result<(), JsonRpcError> {
+        for (deltas, expected) in [
+            (vec!["hi ", "there "], "L\n\nhi there "),
+            (vec!["\n", "    ", "code "], "L\n\n\n    code "),
+            (vec!["", "\n "], "\n "),
+            (vec![], ""),
+        ] {
+            let label = PendingLabel::new("L\n\n".to_owned());
+            let (delivery, out_rx) = labeled_delivery(64, label.clone())?;
+            let outbox = delivery.outbox();
+            outbox.push_text(TextStream::Thought, "thinking ");
+            for delta in deltas {
+                outbox.push_text(TextStream::Message, delta);
+            }
+            drop(outbox);
+            let (finished, frames) = tokio::join!(delivery.finish(), received(out_rx));
+            assert_eq!(finished, Ok(()));
+            let text: String = frames
+                .iter()
+                .filter_map(|frame| frame.strip_prefix("M:"))
+                .collect();
+            assert_eq!(text, expected);
+
+            // A retry of the same turn shares the label with the first attempt.
+            let was_shown = !label.is_pending();
+            let (retry, out_rx) = labeled_delivery(64, label)?;
+            retry.outbox().push_text(TextStream::Message, "again");
+            let (finished, frames) = tokio::join!(retry.finish(), received(out_rx));
+            assert_eq!(finished, Ok(()));
+            let text: String = frames.iter().map(|frame| &frame[2..]).collect();
+            assert_eq!(text.starts_with("L\n\n"), !was_shown);
+        }
         Ok(())
     }
 

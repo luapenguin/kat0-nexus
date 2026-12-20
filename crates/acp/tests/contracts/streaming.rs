@@ -30,6 +30,9 @@ use crate::support::mock_runtime::{
     MockRuntimeAdapter, build_multi_runtime_adapters, build_test_server,
 };
 
+/// Label that precedes every reply of [`BurstAdapter`].
+const LABEL: &str = "**Codex · GPT-5.3 Codex**\n\n";
+
 /// Adapter that emits a scripted burst of events without ever yielding.
 struct BurstAdapter {
     inner: MockRuntimeAdapter,
@@ -127,7 +130,7 @@ impl RuntimeAdapter for BurstAdapter {
 }
 
 /// Runs one scripted turn and returns `(response, streamed reply, streamed thoughts)`.
-async fn run_scripted_turn(
+pub(super) async fn run_scripted_turn(
     script: Vec<TurnEvent>,
     state: TurnState,
     redactor: SecretRedactor,
@@ -179,7 +182,7 @@ pub(super) async fn prompt(
 }
 
 /// Concatenates the runtime text of `kind`, skipping the `[kat0-nexus]` banner.
-fn streamed_text(updates: &[Value], kind: &str) -> String {
+pub(super) fn streamed_text(updates: &[Value], kind: &str) -> String {
     updates
         .iter()
         .map(|frame| &frame["params"]["update"])
@@ -192,7 +195,7 @@ fn streamed_text(updates: &[Value], kind: &str) -> String {
 async fn assert_bursts_are_lossless() -> TestResult<()> {
     for count in [100_usize, 512, 2_000] {
         let mut script = Vec::with_capacity(count + count / 50);
-        let mut expected_reply = String::new();
+        let mut expected_reply = LABEL.to_owned();
         let mut expected_thoughts = String::new();
         for index in 0..count {
             let delta = format!("δ{index};");
@@ -245,7 +248,11 @@ async fn stage3_split_secrets_never_leak_and_withheld_text_survives_cancel() -> 
         let (response, reply, thoughts) =
             run_scripted_turn(script, TurnState::Cancelled, redactor).await?;
         assert_eq!(response["result"]["stopReason"], "cancelled");
-        assert_eq!(reply, "reply [REDACTED] TOP_", "cut at {cut}");
+        assert_eq!(
+            reply,
+            format!("{LABEL}reply [REDACTED] TOP_"),
+            "cut at {cut}"
+        );
         assert_eq!(thoughts, "thought [REDACTED] TOP_", "cut at {cut}");
     }
     Ok(())
