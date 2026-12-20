@@ -29,7 +29,6 @@ use crate::config_options::{
 use crate::errors::core_to_rpc;
 
 use super::prompt_content::canonicalize_cwd;
-use super::session_handlers::ensure_catalog;
 use super::state::ServerState;
 
 #[derive(Debug, Clone, Copy)]
@@ -283,7 +282,7 @@ async fn apply_config_option_mutation(
 ) -> Result<Vec<Value>, JsonRpcError> {
     let session_id = SessionId::new(raw_session_id)
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
-    let catalog = ensure_catalog(state).await;
+    let catalog = state.catalog.current(&state.registry).await;
 
     let (mut candidate_selection, existing_native) =
         validate_config_candidate(state, &catalog, &session_id, config_id, value).await?;

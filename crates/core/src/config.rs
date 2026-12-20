@@ -364,7 +364,7 @@ fn default_agents() -> BTreeMap<String, AgentConfig> {
         AgentConfig {
             enabled: true,
             runtime_type: RuntimeType::CodexAppServer,
-            command: "codex".to_owned(),
+            command: RuntimeType::CodexAppServer.official_command().to_owned(),
             args: vec!["app-server".to_owned()],
             discover_models: true,
         },
@@ -374,7 +374,7 @@ fn default_agents() -> BTreeMap<String, AgentConfig> {
         AgentConfig {
             enabled: true,
             runtime_type: RuntimeType::Acp,
-            command: "agy".to_owned(),
+            command: RuntimeType::Acp.official_command().to_owned(),
             args: vec!["acp".to_owned(), "--process-per-session".to_owned()],
             discover_models: true,
         },
@@ -455,6 +455,37 @@ pub enum RuntimeType {
     CodexAppServer,
     /// Standard Agent Client Protocol (ACP) runtime.
     Acp,
+}
+
+impl RuntimeType {
+    /// Executable name of the official CLI launched by default for this protocol.
+    #[must_use]
+    pub const fn official_command(self) -> &'static str {
+        match self {
+            Self::CodexAppServer => "codex",
+            Self::Acp => "agy",
+        }
+    }
+
+    /// Arguments that start the interactive login of the official CLI.
+    #[must_use]
+    pub const fn login_args(self) -> &'static [&'static str] {
+        match self {
+            Self::CodexAppServer | Self::Acp => &["login"],
+        }
+    }
+
+    /// Login command shown to the user for the configured executable.
+    #[must_use]
+    pub fn login_command(self, command: &str) -> String {
+        format!("{command} {}", self.login_args().join(" "))
+    }
+
+    /// Stable ACP authentication method identifier of a configured agent.
+    #[must_use]
+    pub fn login_method_id(agent_name: &str) -> String {
+        format!("{agent_name}-login")
+    }
 }
 
 /// Configuration for a single external native runtime binary.
@@ -1424,6 +1455,22 @@ const fn default_max_trace_line_bytes() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_data_keeps_the_public_identifiers_and_commands() {
+        assert_eq!(
+            RuntimeType::CodexAppServer.login_command("codex"),
+            "codex login"
+        );
+        assert_eq!(
+            RuntimeType::Acp.login_command("/opt/bin/agy"),
+            "/opt/bin/agy login"
+        );
+        assert_eq!(RuntimeType::login_method_id("codex"), "codex-login");
+        let defaults = NexusConfig::default();
+        assert_eq!(defaults.agents["codex"].command, "codex");
+        assert_eq!(defaults.agents["antigravity"].command, "agy");
+    }
 
     #[test]
     fn stage_five_rejects_unsupported_configuration() -> Result<(), CoreError> {

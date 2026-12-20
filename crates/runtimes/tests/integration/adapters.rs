@@ -16,149 +16,171 @@ use kat0_nexus_core::runtime::{
 };
 use kat0_nexus_core::session::{RuntimeId, SessionId, TurnState};
 use kat0_nexus_core::traits::CatalogCache;
-use kat0_nexus_runtimes::AgentRegistry;
+use kat0_nexus_runtimes::{AgentRegistry, DiscoveryFailureKind};
 use tokio::sync::Mutex;
+
+#[derive(Default)]
+struct InMemoryCatalogCache {
+    entries: Mutex<HashMap<RuntimeId, CachedCatalogRecord>>,
+    read_only: bool,
+}
+
+impl CatalogCache for InMemoryCatalogCache {
+    fn get_cached_catalog(
+        &self,
+        runtime_id: RuntimeId,
+    ) -> BoxFuture<'_, Result<Option<CachedCatalogRecord>, CoreError>> {
+        Box::pin(async move { Ok(self.entries.lock().await.get(&runtime_id).cloned()) })
+    }
+
+    fn put_cached_catalog(
+        &self,
+        record: CachedCatalogRecord,
+    ) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            if self.read_only {
+                return Err(CoreError::Storage("simulated read-only cache".to_owned()));
+            }
+            self.entries
+                .lock()
+                .await
+                .insert(record.runtime_id.clone(), record);
+            Ok(())
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StubDiscovery {
+    Succeeds,
+    Offline,
+    AuthRequired,
+    Panics,
+}
+
+struct StubAdapter {
+    id: RuntimeId,
+    version: Mutex<String>,
+    discovery: StubDiscovery,
+    discover_calls: AtomicUsize,
+    shutdown_calls: AtomicUsize,
+}
+
+impl RuntimeAdapter for StubAdapter {
+    fn runtime_id(&self) -> &RuntimeId {
+        &self.id
+    }
+
+    fn binary_version(&self) -> BoxFuture<'_, Result<String, CoreError>> {
+        Box::pin(async move { Ok(self.version.lock().await.clone()) })
+    }
+
+    fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
+        Box::pin(async move {
+            self.discover_calls.fetch_add(1, Ordering::SeqCst);
+            match self.discovery {
+                StubDiscovery::Succeeds => {}
+                StubDiscovery::Offline => {
+                    return Err(CoreError::Runtime("simulated offline runtime".to_owned()));
+                }
+                StubDiscovery::AuthRequired => {
+                    return Err(CoreError::RuntimeAuthRequired {
+                        runtime: self.id.to_string(),
+                        detail: "sign in first".to_owned(),
+                    });
+                }
+                StubDiscovery::Panics => std::panic::resume_unwind(Box::new(())),
+            }
+            let ver = self.version.lock().await.clone();
+            Ok(RuntimeCatalog {
+                runtime_id: self.id.clone(),
+                binary_version: ver,
+                capabilities: RuntimeCapabilities::default(),
+                models: vec![ModelDescriptor {
+                    runtime_id: self.id.clone(),
+                    provider: "OpenAI".to_owned(),
+                    model_id: "gpt-mock".to_owned(),
+                    display_name: "GPT Mock".to_owned(),
+                    reasoning_options: vec![],
+                    default_reasoning: None,
+                    context_window_tokens: None,
+                }],
+                modes: Vec::new(),
+                default_mode: None,
+                discovered_at_ms: 1_700_000_000_000,
+            })
+        })
+    }
+
+    fn start_session(
+        &self,
+        _logical_session_id: &SessionId,
+        _cwd: &CanonicalWorkspaceRoot,
+        _model_id: &str,
+        _reasoning_effort: Option<&str>,
+        _mcp_servers: &[kat0_nexus_core::mcp::McpServerInjection],
+        _sandbox: &kat0_nexus_core::permissions::NativeSandboxPolicy,
+    ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
+        Box::pin(async move {
+            Ok(NativeSessionHandle {
+                runtime_id: self.id.clone(),
+                native_session_id: "mock-sess".to_owned(),
+            })
+        })
+    }
+
+    fn run_turn(
+        &self,
+        _input: PromptInput,
+        _sink: TurnEventSink,
+    ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>> {
+        Box::pin(async move {
+            Ok(TurnOutcome {
+                state: TurnState::Completed,
+                final_text: "ok".to_owned(),
+                real_input_tokens: None,
+                real_output_tokens: None,
+                context_used_tokens: None,
+                context_window_tokens: None,
+                error: None,
+                confirmed_model_id: None,
+            })
+        })
+    }
+
+    fn cancel_turn(
+        &self,
+        _logical_session_id: &SessionId,
+        _native_session: &NativeSessionHandle,
+    ) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+}
+
+impl StubAdapter {
+    fn new(id: &str, version: &str, discovery: StubDiscovery) -> Result<Arc<Self>, CoreError> {
+        Ok(Arc::new(Self {
+            id: RuntimeId::new(id)?,
+            version: Mutex::new(version.to_owned()),
+            discovery,
+            discover_calls: AtomicUsize::new(0),
+            shutdown_calls: AtomicUsize::new(0),
+        }))
+    }
+}
 
 #[tokio::test]
 async fn registry_discovers_in_parallel_caches_by_version_and_degrades_on_failure()
 -> Result<(), Box<dyn std::error::Error>> {
-    #[derive(Default)]
-    struct InMemoryCatalogCache {
-        entries: Mutex<HashMap<RuntimeId, CachedCatalogRecord>>,
-    }
-
-    impl CatalogCache for InMemoryCatalogCache {
-        fn get_cached_catalog(
-            &self,
-            runtime_id: RuntimeId,
-        ) -> BoxFuture<'_, Result<Option<CachedCatalogRecord>, CoreError>> {
-            Box::pin(async move { Ok(self.entries.lock().await.get(&runtime_id).cloned()) })
-        }
-
-        fn put_cached_catalog(
-            &self,
-            record: CachedCatalogRecord,
-        ) -> BoxFuture<'_, Result<(), CoreError>> {
-            Box::pin(async move {
-                self.entries
-                    .lock()
-                    .await
-                    .insert(record.runtime_id.clone(), record);
-                Ok(())
-            })
-        }
-    }
-
-    struct StubAdapter {
-        id: RuntimeId,
-        version: Mutex<String>,
-        fail_discovery: bool,
-        discover_calls: AtomicUsize,
-        shutdown_calls: AtomicUsize,
-    }
-
-    impl RuntimeAdapter for StubAdapter {
-        fn runtime_id(&self) -> &RuntimeId {
-            &self.id
-        }
-
-        fn binary_version(&self) -> BoxFuture<'_, Result<String, CoreError>> {
-            Box::pin(async move { Ok(self.version.lock().await.clone()) })
-        }
-
-        fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
-            Box::pin(async move {
-                self.discover_calls.fetch_add(1, Ordering::SeqCst);
-                if self.fail_discovery {
-                    return Err(CoreError::Runtime("simulated offline runtime".to_owned()));
-                }
-                let ver = self.version.lock().await.clone();
-                Ok(RuntimeCatalog {
-                    runtime_id: self.id.clone(),
-                    binary_version: ver,
-                    capabilities: RuntimeCapabilities::default(),
-                    models: vec![ModelDescriptor {
-                        runtime_id: self.id.clone(),
-                        provider: "OpenAI".to_owned(),
-                        model_id: "gpt-mock".to_owned(),
-                        display_name: "GPT Mock".to_owned(),
-                        reasoning_options: vec![],
-                        default_reasoning: None,
-                        context_window_tokens: None,
-                    }],
-                    modes: Vec::new(),
-                    default_mode: None,
-                    discovered_at_ms: 1_700_000_000_000,
-                })
-            })
-        }
-
-        fn start_session(
-            &self,
-            _logical_session_id: &SessionId,
-            _cwd: &CanonicalWorkspaceRoot,
-            _model_id: &str,
-            _reasoning_effort: Option<&str>,
-            _mcp_servers: &[kat0_nexus_core::mcp::McpServerInjection],
-            _sandbox: &kat0_nexus_core::permissions::NativeSandboxPolicy,
-        ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
-            Box::pin(async move {
-                Ok(NativeSessionHandle {
-                    runtime_id: self.id.clone(),
-                    native_session_id: "mock-sess".to_owned(),
-                })
-            })
-        }
-
-        fn run_turn(
-            &self,
-            _input: PromptInput,
-            _sink: TurnEventSink,
-        ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>> {
-            Box::pin(async move {
-                Ok(TurnOutcome {
-                    state: TurnState::Completed,
-                    final_text: "ok".to_owned(),
-                    real_input_tokens: None,
-                    real_output_tokens: None,
-                    context_used_tokens: None,
-                    context_window_tokens: None,
-                    error: None,
-                    confirmed_model_id: None,
-                })
-            })
-        }
-
-        fn cancel_turn(
-            &self,
-            _logical_session_id: &SessionId,
-            _native_session: &NativeSessionHandle,
-        ) -> BoxFuture<'_, Result<(), CoreError>> {
-            Box::pin(async move { Ok(()) })
-        }
-
-        fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>> {
-            Box::pin(async move {
-                self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            })
-        }
-    }
-
-    let healthy = Arc::new(StubAdapter {
-        id: RuntimeId::new("codex")?,
-        version: Mutex::new("1.0.0".to_owned()),
-        fail_discovery: false,
-        discover_calls: AtomicUsize::new(0),
-        shutdown_calls: AtomicUsize::new(0),
-    });
-    let broken = Arc::new(StubAdapter {
-        id: RuntimeId::new("broken")?,
-        version: Mutex::new("0.1.0".to_owned()),
-        fail_discovery: true,
-        discover_calls: AtomicUsize::new(0),
-        shutdown_calls: AtomicUsize::new(0),
-    });
+    let healthy = StubAdapter::new("codex", "1.0.0", StubDiscovery::Succeeds)?;
+    let broken = StubAdapter::new("broken", "0.1.0", StubDiscovery::Offline)?;
 
     let cache: Arc<dyn CatalogCache> = Arc::new(InMemoryCatalogCache::default());
     let registry = AgentRegistry::with_adapters(
@@ -193,6 +215,77 @@ async fn registry_discovers_in_parallel_caches_by_version_and_degrades_on_failur
     registry.shutdown_all().await;
     assert_eq!(healthy.shutdown_calls.load(Ordering::SeqCst), 1);
     assert_eq!(broken.shutdown_calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_discovery_task_is_reported_under_its_own_runtime()
+-> Result<(), Box<dyn std::error::Error>> {
+    let registry = AgentRegistry::with_adapters(
+        vec![
+            StubAdapter::new("codex", "1.0.0", StubDiscovery::Succeeds)?,
+            StubAdapter::new("crashing", "1.0.0", StubDiscovery::Panics)?,
+            StubAdapter::new("signed-out", "1.0.0", StubDiscovery::AuthRequired)?,
+        ],
+        300,
+        None,
+    );
+    let catalog = registry.discover_all(false).await;
+    assert_eq!(catalog.runtimes.len(), 1);
+    assert_eq!(catalog.runtimes[0].catalog.runtime_id.as_str(), "codex");
+    let failures: Vec<_> = catalog
+        .failures
+        .iter()
+        .map(|failure| (failure.runtime_id.as_str(), failure.kind))
+        .collect();
+    assert_eq!(
+        failures,
+        [
+            ("crashing", DiscoveryFailureKind::Other),
+            ("signed-out", DiscoveryFailureKind::AuthRequired),
+        ]
+    );
+    assert!(catalog.failures[0].reason.contains("panicked"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn rediscovery_only_queries_the_requested_runtimes() -> Result<(), Box<dyn std::error::Error>>
+{
+    let codex = StubAdapter::new("codex", "1.0.0", StubDiscovery::Succeeds)?;
+    let other = StubAdapter::new("other", "1.0.0", StubDiscovery::Succeeds)?;
+    let registry = AgentRegistry::with_adapters(
+        vec![
+            Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,
+            Arc::clone(&other) as Arc<dyn RuntimeAdapter>,
+        ],
+        300,
+        None,
+    );
+    let catalog = registry
+        .rediscover(&[RuntimeId::new("other")?, RuntimeId::new("unknown")?])
+        .await;
+    assert_eq!(catalog.runtimes.len(), 1);
+    assert!(catalog.failures.is_empty());
+    assert_eq!(codex.discover_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(other.discover_calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cache_write_failure_keeps_the_discovered_models()
+-> Result<(), Box<dyn std::error::Error>> {
+    let registry = AgentRegistry::with_adapters(
+        vec![StubAdapter::new("codex", "1.0.0", StubDiscovery::Succeeds)?],
+        300,
+        Some(Arc::new(InMemoryCatalogCache {
+            read_only: true,
+            ..InMemoryCatalogCache::default()
+        })),
+    );
+    let catalog = registry.discover_all(false).await;
+    assert!(catalog.failures.is_empty());
+    assert!(catalog.find_qualified("codex:gpt-mock").is_some());
     Ok(())
 }
 

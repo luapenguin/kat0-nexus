@@ -63,6 +63,14 @@ pub enum CoreError {
     #[error("runtime error: {0}")]
     Runtime(String),
 
+    /// The configured runtime executable does not exist on this machine.
+    #[error("runtime error: {0}")]
+    RuntimeNotInstalled(String),
+
+    /// An external runtime did not answer within its time budget.
+    #[error("runtime error: {0}")]
+    RuntimeTimedOut(String),
+
     /// External runtime reported missing or expired authentication.
     #[error("runtime '{runtime}' requires authentication: {detail}")]
     RuntimeAuthRequired {

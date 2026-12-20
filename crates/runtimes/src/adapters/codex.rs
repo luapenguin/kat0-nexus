@@ -32,12 +32,11 @@ use serde_json::{Value, json};
 
 use super::sessions::{SessionSlot, SessionSlots};
 use crate::adapters::common::{
-    DEFAULT_TURN_IDLE_TIMEOUT, DEFAULT_TURN_MAX_TIMEOUT, classify_session_error,
-    extract_string_field, is_clean_rpc_rejection, probe_binary_version, restrict_session_retry,
+    DEFAULT_TURN_IDLE_TIMEOUT, DEFAULT_TURN_MAX_TIMEOUT, classify_discovery_error,
+    classify_session_error, extract_string_field, is_clean_rpc_rejection, probe_binary_version,
+    restrict_session_retry,
 };
-use crate::jsonrpc::{
-    ChildJsonRpcClient, ChildJsonRpcSpawn, ChildStdinHandle, TurnTimeouts, is_runtime_timeout_error,
-};
+use crate::jsonrpc::{ChildJsonRpcClient, ChildJsonRpcSpawn, ChildStdinHandle, TurnTimeouts};
 use crate::supervisor::DEFAULT_SHUTDOWN_GRACE;
 
 use self::approvals::handle_codex_server_request;
@@ -111,7 +110,9 @@ async fn cancel_codex_turn(
     };
     tokio::time::timeout(DEFAULT_SHUTDOWN_GRACE, send)
         .await
-        .map_err(|_| CoreError::Runtime("timed out writing Codex turn cancellation".to_owned()))?
+        .map_err(|_| {
+            CoreError::RuntimeTimedOut("timed out writing Codex turn cancellation".to_owned())
+        })?
 }
 
 /// Adapter for `codex app-server` implementing [`RuntimeAdapter`].
@@ -158,6 +159,51 @@ impl CodexAppServerAdapter {
     pub fn with_blocked_env_vars(mut self, vars: Vec<String>) -> Self {
         self.blocked_env_vars = vars;
         self
+    }
+
+    async fn discover_catalog(&self) -> Result<RuntimeCatalog, CoreError> {
+        let version = self.binary_version().await?;
+        let (mut client, _) = self.spawn_and_handshake(&[], None).await?;
+        let result = client
+            .send_request("model/list", json!({}), CODEX_RPC_TIMEOUT, |_, _| {})
+            .await?;
+
+        let models = parse_codex_models(&self.runtime_id, &result);
+        let has_reasoning = models.iter().any(|m| !m.reasoning_options.is_empty());
+
+        let (modes, default_mode) = match client
+            .send_request(
+                "collaborationMode/list",
+                json!({}),
+                CODEX_MODES_TIMEOUT,
+                |_, _| {},
+            )
+            .await
+        {
+            Ok(raw_modes) => parse_codex_collaboration_modes(&raw_modes),
+            Err(err) => {
+                tracing::debug!(
+                    "codex collaborationMode/list unavailable (degrading to no modes): {err}"
+                );
+                (Vec::new(), None)
+            }
+        };
+
+        client.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
+        Ok(RuntimeCatalog {
+            runtime_id: self.runtime_id.clone(),
+            binary_version: version,
+            capabilities: RuntimeCapabilities {
+                load_session: true,
+                resume_session: true,
+                reasoning_options: has_reasoning,
+                mcp_injection: true,
+            },
+            models,
+            modes,
+            default_mode,
+            discovered_at_ms: now_epoch_ms(),
+        })
     }
 
     async fn spawn_and_handshake(
@@ -234,48 +280,9 @@ impl RuntimeAdapter for CodexAppServerAdapter {
 
     fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
         Box::pin(async move {
-            let version = self.binary_version().await?;
-            let (mut client, _) = self.spawn_and_handshake(&[], None).await?;
-            let result = client
-                .send_request("model/list", json!({}), CODEX_RPC_TIMEOUT, |_, _| {})
-                .await?;
-
-            let models = parse_codex_models(&self.runtime_id, &result);
-            let has_reasoning = models.iter().any(|m| !m.reasoning_options.is_empty());
-
-            let (modes, default_mode) = match client
-                .send_request(
-                    "collaborationMode/list",
-                    json!({}),
-                    CODEX_MODES_TIMEOUT,
-                    |_, _| {},
-                )
+            self.discover_catalog()
                 .await
-            {
-                Ok(raw_modes) => parse_codex_collaboration_modes(&raw_modes),
-                Err(err) => {
-                    tracing::debug!(
-                        "codex collaborationMode/list unavailable (degrading to no modes): {err}"
-                    );
-                    (Vec::new(), None)
-                }
-            };
-
-            client.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
-            Ok(RuntimeCatalog {
-                runtime_id: self.runtime_id.clone(),
-                binary_version: version,
-                capabilities: RuntimeCapabilities {
-                    load_session: true,
-                    resume_session: true,
-                    reasoning_options: has_reasoning,
-                    mcp_injection: true,
-                },
-                models,
-                modes,
-                default_mode,
-                discovered_at_ms: now_epoch_ms(),
-            })
+                .map_err(|err| classify_discovery_error(&self.runtime_id, err))
         })
     }
 
@@ -468,7 +475,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                 let start_result = match start_res {
                     Ok(res) => res,
                     Err(err) => {
-                        if is_runtime_timeout_error(&err) {
+                        if matches!(err, CoreError::RuntimeTimedOut(_)) {
                             slot.control
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
@@ -571,7 +578,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                 let completion = match completion_res {
                     Ok(done) => done,
                     Err(err) => {
-                        if is_runtime_timeout_error(&err) {
+                        if matches!(err, CoreError::RuntimeTimedOut(_)) {
                             slot.control
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)

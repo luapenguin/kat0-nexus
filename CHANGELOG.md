@@ -8,6 +8,9 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 - Process ACP cancellations, workspace trust revocations, and client replies while an earlier request is still running. Keep ordinary requests in arrival order and reject excess requests when the queue is full.
 - Cancel prompts waiting in the ACP dispatch queue and bound connection shutdown when work or output is stalled.
 - Let `agy` read and search the truncated tool outputs of its own active session, after the usual confirmation, instead of blocking them as credentials. The rest of `~/.gemini`, other sessions, other runtimes, and all writes stay blocked.
+- Recover a runtime that failed model discovery, for example because it was signed out, without restarting `kat0-nexus`. Only failed runtimes are queried again, at most once every 30 seconds, when a session is opened or the authentication status is requested.
+- Report a runtime as signed out in `auth/status` when a turn fails because its login is missing or expired. The status no longer depends on words found in the error text.
+- Report a runtime whose discovery or probe task crashes as unavailable instead of omitting it, and log a redacted warning when discovered models cannot be cached.
 
 ## [0.1.5] - 2026-12-20
 

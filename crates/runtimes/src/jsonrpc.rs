@@ -200,12 +200,6 @@ impl TurnTimeouts {
     }
 }
 
-/// Returns `true` when `err` represents a runtime RPC/turn timeout so adapters
-/// can cleanly recycle a potentially desynchronized child process.
-pub(crate) fn is_runtime_timeout_error(err: &CoreError) -> bool {
-    matches!(err, CoreError::Runtime(msg) if msg.contains("timed out") || msg.contains("idle timeout") || msg.contains("max turn timeout"))
-}
-
 /// Supervised child-process JSON-RPC 2.0 client over STDIO pipes.
 #[derive(Debug)]
 pub(crate) struct ChildJsonRpcClient {
@@ -256,7 +250,14 @@ impl ChildJsonRpcClient {
             stderr: Stdio::piped(),
         })
         .await
-        .map_err(|err| CoreError::Runtime(format!("failed to spawn runtime '{program}': {err}")))?;
+        .map_err(|err| {
+            let detail = format!("failed to spawn runtime '{program}': {err}");
+            if err.kind() == std::io::ErrorKind::NotFound {
+                CoreError::RuntimeNotInstalled(detail)
+            } else {
+                CoreError::Runtime(detail)
+            }
+        })?;
 
         let stdin_pipe = process
             .take_stdin()
@@ -385,7 +386,7 @@ impl ChildJsonRpcClient {
         loop {
             let now = tokio::time::Instant::now();
             if now >= hard_deadline {
-                return Err(CoreError::Runtime(format!(
+                return Err(CoreError::RuntimeTimedOut(format!(
                     "{} exceeded max turn timeout ({}ms) waiting for '{method}'",
                     self.channel,
                     timeouts.max_total.as_millis()
@@ -403,13 +404,13 @@ impl ChildJsonRpcClient {
                 Ok(read_res) => read_res?,
                 Err(_) => {
                     if tokio::time::Instant::now() >= hard_deadline {
-                        return Err(CoreError::Runtime(format!(
+                        return Err(CoreError::RuntimeTimedOut(format!(
                             "{} exceeded max turn timeout ({}ms) waiting for '{method}'",
                             self.channel,
                             timeouts.max_total.as_millis()
                         )));
                     }
-                    return Err(CoreError::Runtime(format!(
+                    return Err(CoreError::RuntimeTimedOut(format!(
                         "{} idle timeout after {}ms without activity waiting for '{method}'",
                         self.channel,
                         timeouts.idle.as_millis()
@@ -465,7 +466,7 @@ impl ChildJsonRpcClient {
                     let cb_remaining =
                         hard_deadline.saturating_duration_since(tokio::time::Instant::now());
                     if cb_remaining.is_zero() {
-                        return Err(CoreError::Runtime(format!(
+                        return Err(CoreError::RuntimeTimedOut(format!(
                             "{} exceeded max turn timeout ({}ms) while handling '{req_m}'",
                             self.channel,
                             timeouts.max_total.as_millis()
@@ -476,7 +477,7 @@ impl ChildJsonRpcClient {
                             Ok(Ok(val)) => build_response_ok(id, val),
                             Ok(Err(err)) => build_response_err(id, &err),
                             Err(_) => {
-                                return Err(CoreError::Runtime(format!(
+                                return Err(CoreError::RuntimeTimedOut(format!(
                                     "{} exceeded max turn timeout ({}ms) waiting on host callback",
                                     self.channel,
                                     timeouts.max_total.as_millis()
@@ -522,7 +523,7 @@ impl ChildJsonRpcClient {
         loop {
             let now = tokio::time::Instant::now();
             if now >= hard_deadline {
-                return Err(CoreError::Runtime(format!(
+                return Err(CoreError::RuntimeTimedOut(format!(
                     "{} exceeded max turn timeout ({}ms) while streaming turn",
                     self.channel,
                     timeouts.max_total.as_millis()
@@ -540,13 +541,13 @@ impl ChildJsonRpcClient {
                 Ok(read_res) => read_res?,
                 Err(_) => {
                     if tokio::time::Instant::now() >= hard_deadline {
-                        return Err(CoreError::Runtime(format!(
+                        return Err(CoreError::RuntimeTimedOut(format!(
                             "{} exceeded max turn timeout ({}ms) while streaming turn",
                             self.channel,
                             timeouts.max_total.as_millis()
                         )));
                     }
-                    return Err(CoreError::Runtime(format!(
+                    return Err(CoreError::RuntimeTimedOut(format!(
                         "{} idle timeout after {}ms without activity while streaming turn",
                         self.channel,
                         timeouts.idle.as_millis()
@@ -586,7 +587,7 @@ impl ChildJsonRpcClient {
                     let cb_remaining =
                         hard_deadline.saturating_duration_since(tokio::time::Instant::now());
                     if cb_remaining.is_zero() {
-                        return Err(CoreError::Runtime(format!(
+                        return Err(CoreError::RuntimeTimedOut(format!(
                             "{} exceeded max turn timeout ({}ms) while handling '{method}'",
                             self.channel,
                             timeouts.max_total.as_millis()
@@ -598,7 +599,7 @@ impl ChildJsonRpcClient {
                         Ok(Ok(val)) => build_response_ok(id, val),
                         Ok(Err(err)) => build_response_err(id, &err),
                         Err(_) => {
-                            return Err(CoreError::Runtime(format!(
+                            return Err(CoreError::RuntimeTimedOut(format!(
                                 "{} exceeded max turn timeout ({}ms) waiting on host callback",
                                 self.channel,
                                 timeouts.max_total.as_millis()

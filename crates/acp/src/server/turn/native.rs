@@ -34,7 +34,6 @@ use crate::terminal_stream::{MEDIATED_TERMINAL_CONTEXT, MediatedTerminalContext}
 use crate::updates::emit_notice_if_supported;
 
 use super::super::response_label::{PendingLabel, format_response_label};
-use super::super::session_handlers::ensure_catalog;
 use super::super::state::{ActiveTurn, AnnouncedSessionState, ServerState};
 use super::delivery::{DeliveryFailure, TurnDelivery};
 use super::handoff::{HandoffBuildRequest, build_handoff_if_needed, persist_handoff_event};
@@ -144,6 +143,7 @@ async fn start_and_register_native_session(
     {
         Ok(started) => started,
         Err(err) => {
+            state.catalog.observe_turn_error(adapter.runtime_id(), &err);
             cleanup_failed_start(state, adapter, session_id).await;
             return Err(core_to_rpc_with_config(
                 &err,
@@ -235,6 +235,7 @@ async fn start_and_configure_native_session(
             },
         )
         .await
+        .inspect_err(|err| state.catalog.observe_turn_error(adapter.runtime_id(), err))
         .ok();
     let verified = confirmed.as_ref().is_some_and(|c| c.verified_by_runtime);
     let effective_model_id = confirmed
@@ -372,10 +373,13 @@ pub(super) async fn ensure_or_reconstruct_native_session(
             *active_handoff = reconstructed;
             Ok(prepared)
         }
-        Err(err) => Err(JsonRpcError::new(
-            ERR_INTERNAL,
-            format!("failed to confirm active model/mode on runtime: {err}"),
-        )),
+        Err(err) => {
+            state.catalog.observe_turn_error(adapter.runtime_id(), &err);
+            Err(JsonRpcError::new(
+                ERR_INTERNAL,
+                format!("failed to confirm active model/mode on runtime: {err}"),
+            ))
+        }
     }
 }
 
@@ -473,7 +477,7 @@ pub(super) async fn turn_response_label(
     if !state.config.session.announce_active_model {
         return PendingLabel::default();
     }
-    let catalog = ensure_catalog(state).await;
+    let catalog = state.catalog.current(&state.registry).await;
     PendingLabel::new(format_response_label(
         &catalog,
         runtime_id,
@@ -587,6 +591,15 @@ async fn run_turn_delivering_updates(
             req.adapter.run_turn(input, sink),
         ));
     let result = delivery.drive(scoped).await;
+    let reported_error = match &result {
+        Ok(outcome) => outcome.error.as_ref(),
+        Err(err) => Some(err),
+    };
+    if let Some(err) = reported_error {
+        req.state
+            .catalog
+            .observe_turn_error(&req.model.runtime_id, err);
+    }
     let status = match &result {
         Ok(outcome)
             if outcome.state == TurnState::Completed
