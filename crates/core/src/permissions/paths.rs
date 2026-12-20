@@ -2,6 +2,7 @@
 
 //! Canonical workspace roots and protected path checks.
 
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -233,33 +234,34 @@ impl ProtectedCredentialRoots {
         }
     }
 
-    /// Reports whether a configuration root is the workspace and must use file-level protection.
+    /// Reports whether a dedicated configuration root is the workspace or contains it, so
+    /// paths inside the workspace must use file-level protection.
     #[must_use]
     pub fn overlaps_workspace(&self, workspace: &CanonicalWorkspaceRoot) -> bool {
         self.roots.iter().any(|root| {
-            !self.is_system_or_home_root(root) && same_path(Path::new(workspace.as_str()), root)
+            !self.is_system_or_home_root(root)
+                && path_starts_with(Path::new(workspace.as_str()), root)
         })
     }
 
-    /// Tests a literal absolute or workspace-relative filesystem path.
+    /// Tests a literal absolute, home-relative (`~/`), or workspace-relative filesystem path.
     #[must_use]
     pub fn protects_path(&self, workspace: &CanonicalWorkspaceRoot, raw: &str) -> bool {
-        if targets_personal_credentials(raw) {
+        let raw = self.relative_to_nested_workspace(workspace, raw);
+        if targets_personal_credentials(&raw) {
             return true;
         }
         if self.roots.is_empty() {
             return false;
         }
-        let input = Path::new(raw);
         let base = Path::new(workspace.as_str());
-        let absolute = if input.is_absolute() {
-            normalize_lexical_path(input)
-        } else {
-            normalize_lexical_path(&base.join(input))
-        };
+        let absolute = normalize_lexical_path(&base.join(self.expand_home(&raw)));
+        let inside_workspace = path_starts_with(&absolute, base);
         self.roots.iter().any(|root| {
+            let file_level = self.is_system_or_home_root(root)
+                || (inside_workspace && path_starts_with(base, root));
             path_starts_with(&absolute, root)
-                && ((!self.is_system_or_home_root(root) && !same_path(base, root))
+                && (!file_level
                     || absolute.file_name().is_some_and(|name| {
                         let name = name.to_string_lossy().to_ascii_lowercase();
                         is_agent_credential_name(&name)
@@ -270,11 +272,63 @@ impl ProtectedCredentialRoots {
     /// Tests a command or argument, including quoted and flag-value path references.
     #[must_use]
     pub fn protects_argument(&self, workspace: &CanonicalWorkspaceRoot, raw: &str) -> bool {
-        self.protects_path(workspace, raw)
+        let raw = self.relative_to_nested_workspace(workspace, raw);
+        self.protects_path(workspace, &raw)
             || raw
                 .split(path_token_separator)
                 .filter(|token| !token.is_empty())
                 .any(|token| self.protects_path(workspace, token))
+    }
+
+    /// Rewrites absolute references to a workspace nested in a dedicated configuration root
+    /// as relative ones, so the root's own name (such as `.codex`) does not block every file.
+    ///
+    /// References containing `..` are left untouched and keep the stricter checks.
+    fn relative_to_nested_workspace<'a>(
+        &self,
+        workspace: &CanonicalWorkspaceRoot,
+        raw: &'a str,
+    ) -> Cow<'a, str> {
+        let prefix = workspace.as_str();
+        let base = Path::new(prefix);
+        let nested = self.roots.iter().any(|root| {
+            !self.is_system_or_home_root(root)
+                && path_starts_with(base, root)
+                && !same_path(base, root)
+        });
+        let is_boundary = |c: char| matches!(c, '/' | '\\') || path_token_separator(c);
+        if !nested || raw.split(is_boundary).any(|segment| segment == "..") {
+            return Cow::Borrowed(raw);
+        }
+        let mut rewritten = String::with_capacity(raw.len());
+        let mut copied = 0;
+        for (start, _) in raw.match_indices(prefix) {
+            let end = start + prefix.len();
+            let starts_token = raw[..start]
+                .chars()
+                .next_back()
+                .is_none_or(path_token_separator);
+            let ends_component = raw[end..].chars().next().is_none_or(is_boundary);
+            if starts_token && ends_component {
+                rewritten.push_str(&raw[copied..start]);
+                rewritten.push('.');
+                copied = end;
+            }
+        }
+        if copied == 0 {
+            return Cow::Borrowed(raw);
+        }
+        rewritten.push_str(&raw[copied..]);
+        Cow::Owned(rewritten)
+    }
+
+    fn expand_home<'a>(&self, raw: &'a str) -> Cow<'a, Path> {
+        match (&self.home, raw.strip_prefix('~')) {
+            (Some(home), Some(rest)) if rest.is_empty() || rest.starts_with('/') => {
+                Cow::Owned(home.join(rest.trim_start_matches('/')))
+            }
+            _ => Cow::Borrowed(Path::new(raw)),
+        }
     }
 
     fn is_system_or_home_root(&self, root: &Path) -> bool {
@@ -333,9 +387,10 @@ fn is_common_credential_name(name: &str) -> bool {
 
 fn is_named_file_or_backup(name: &str, base: &str) -> bool {
     name == base
-        || name
-            .strip_prefix(base)
-            .is_some_and(|suffix| suffix.starts_with(['.', '~']))
+        || name.strip_prefix(base).is_some_and(|suffix| {
+            suffix.starts_with(['.', '~'])
+                && !matches!(suffix, ".example" | ".sample" | ".template")
+        })
 }
 
 pub(super) fn targets_agent_control_files(path: &str) -> bool {
