@@ -193,6 +193,9 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
                     final_text: reply,
                     real_input_tokens: Some(30),
                     real_output_tokens: Some(10),
+                    context_used_tokens: Some(30),
+                    context_window_tokens: None,
+                    error: None,
                     confirmed_model_id: Some(active),
                 })
             })
@@ -602,6 +605,9 @@ async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
                     final_text: reply,
                     real_input_tokens: Some(25),
                     real_output_tokens: Some(8),
+                    context_used_tokens: Some(25),
+                    context_window_tokens: None,
+                    error: None,
                     confirmed_model_id: Some(active),
                 })
             })
@@ -953,6 +959,9 @@ async fn native_mode_selector_syncs_switches_across_runtimes_supports_set_mode_a
                     final_text: reply,
                     real_input_tokens: Some(20),
                     real_output_tokens: Some(8),
+                    context_used_tokens: Some(20),
+                    context_window_tokens: None,
+                    error: None,
                     confirmed_model_id: Some(input.model_id),
                 })
             })

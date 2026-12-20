@@ -6,7 +6,7 @@ use kat0_nexus_core::runtime::{
     PlanStep, PlanStepPriority, ToolCallEventKind, ToolCallEventStatus, ToolDiff, ToolLocation,
     TurnEvent,
 };
-use kat0_nexus_core::session::{TaskStatus, TurnState};
+use kat0_nexus_core::session::TaskStatus;
 use serde_json::Value;
 
 use crate::adapters::common::extract_string_field;
@@ -15,16 +15,17 @@ pub(super) fn handle_codex_notification(
     method: &str,
     params: &Value,
     accumulated: &mut String,
-    completion: &mut Option<(TurnState, Option<u64>, Option<u64>)>,
     sink: &mut dyn FnMut(TurnEvent),
 ) {
     if handle_delta_notification(method, params, accumulated, sink) {
         return;
     }
-    if handle_item_notification(method, params, sink) {
-        return;
+    if !handle_item_notification(method, params, sink)
+        && method == "turn/plan/updated"
+        && let Some(steps) = parse_codex_plan_steps(params)
+    {
+        sink(TurnEvent::PlanUpdated(steps));
     }
-    handle_turn_lifecycle_notification(method, params, completion, sink);
 }
 
 fn handle_delta_notification(
@@ -94,49 +95,6 @@ fn handle_item_notification(method: &str, params: &Value, sink: &mut dyn FnMut(T
         }
         _ => false,
     }
-}
-
-fn handle_turn_lifecycle_notification(
-    method: &str,
-    params: &Value,
-    completion: &mut Option<(TurnState, Option<u64>, Option<u64>)>,
-    sink: &mut dyn FnMut(TurnEvent),
-) {
-    match method {
-        "turn/plan/updated" => {
-            if let Some(steps) = parse_codex_plan_steps(params) {
-                sink(TurnEvent::PlanUpdated(steps));
-            }
-        }
-        "turn/completed" => {
-            *completion = Some(parse_turn_completed(params));
-        }
-        "turn/cancelled" => {
-            *completion = Some((TurnState::Cancelled, None, None));
-        }
-        "turn/failed" => {
-            *completion = Some((TurnState::Failed, None, None));
-        }
-        _ => {}
-    }
-}
-
-fn parse_turn_completed(params: &Value) -> (TurnState, Option<u64>, Option<u64>) {
-    let status = extract_string_field(params, &["status"])
-        .or_else(|| {
-            params
-                .get("turn")
-                .and_then(|t| extract_string_field(t, &["status"]))
-        })
-        .unwrap_or_else(|| "completed".to_owned());
-    let state = match status.to_ascii_lowercase().as_str() {
-        "completed" | "success" | "ok" => TurnState::Completed,
-        "cancelled" | "canceled" | "interrupted" => TurnState::Cancelled,
-        "failed" | "error" => TurnState::Failed,
-        _ => TurnState::Uncertain,
-    };
-    let (real_in, real_out) = extract_usage(params);
-    (state, real_in, real_out)
 }
 
 fn parse_codex_tool_started(params: &Value) -> Option<TurnEvent> {
@@ -332,19 +290,6 @@ pub(super) fn extract_codex_model(value: &Value) -> Option<String> {
     })
 }
 
-pub(super) fn extract_usage(value: &Value) -> (Option<u64>, Option<u64>) {
-    let usage = value.get("usage").unwrap_or(value);
-    let input = usage
-        .get("inputTokens")
-        .or_else(|| usage.get("input_tokens"))
-        .and_then(Value::as_u64);
-    let output = usage
-        .get("outputTokens")
-        .or_else(|| usage.get("output_tokens"))
-        .and_then(Value::as_u64);
-    (input, output)
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -354,7 +299,6 @@ mod tests {
     #[test]
     fn codex_notification_parser_emits_thoughts_tools_and_plan() {
         let mut accumulated = String::new();
-        let mut completion = None;
         let mut events: Vec<TurnEvent> = Vec::new();
         let mut sink = |ev: TurnEvent| events.push(ev);
 
@@ -362,28 +306,24 @@ mod tests {
             "item/reasoning/delta",
             &json!({ "delta": "Checking SQLite FTS5 filter..." }),
             &mut accumulated,
-            &mut completion,
             &mut sink,
         );
         handle_codex_notification(
             "item/started",
             &json!({ "item": { "id": "cmd-1", "type": "commandExecution", "command": "cargo test" } }),
             &mut accumulated,
-            &mut completion,
             &mut sink,
         );
         handle_codex_notification(
             "item/commandExecution/outputDelta",
             &json!({ "itemId": "cmd-1", "delta": "running 1 test...\n" }),
             &mut accumulated,
-            &mut completion,
             &mut sink,
         );
         handle_codex_notification(
             "item/completed",
             &json!({ "item": { "id": "cmd-1", "type": "commandExecution", "exitCode": 101, "aggregatedOutput": "test failed" } }),
             &mut accumulated,
-            &mut completion,
             &mut sink,
         );
         handle_codex_notification(
@@ -395,7 +335,6 @@ mod tests {
                 ]
             }),
             &mut accumulated,
-            &mut completion,
             &mut sink,
         );
 
@@ -449,7 +388,6 @@ mod tests {
     #[test]
     fn parse_codex_file_change_extracts_locations_and_structured_diff() {
         let mut accumulated = String::new();
-        let mut completion = None;
         let mut events = Vec::new();
         let mut sink = |ev: TurnEvent| events.push(ev);
 
@@ -471,7 +409,6 @@ mod tests {
                 }
             }),
             &mut accumulated,
-            &mut completion,
             &mut sink,
         );
 

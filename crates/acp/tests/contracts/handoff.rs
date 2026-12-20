@@ -1235,6 +1235,9 @@ async fn rich_turn_events_stream_to_zed_and_populate_task_state_and_tool_summary
                     final_text: "Done checking.".to_owned(),
                     real_input_tokens: Some(25),
                     real_output_tokens: Some(8),
+                    context_used_tokens: Some(25),
+                    context_window_tokens: None,
+                    error: None,
                     confirmed_model_id: None,
                 })
             })
@@ -1599,7 +1602,7 @@ async fn stage2_usage_update_emits_strictly_with_real_tokens_and_known_window() 
     let store = AsyncSqliteStore::open_in_memory().await?;
     let server = build_test_server(
         NexusConfig::default(),
-        store,
+        store.clone(),
         vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
         SecretRedactor::new(),
         false,
@@ -1687,6 +1690,35 @@ async fn stage2_usage_update_emits_strictly_with_real_tokens_and_known_window() 
             .any(|u| u["params"]["update"]["sessionUpdate"] == "usage_update"),
         "must never emit usage_update when model context_window_tokens is unknown"
     );
+
+    // A runtime report overrides the catalog and keeps context usage separate from totals.
+    let _ = client
+        .set_config_option(&session_id, "model", "codex:gpt-5.3-codex")
+        .await?;
+    codex.set_real_input_tokens(Some(210));
+    codex.set_reported_context_usage(78, 64_000);
+    let pid4 = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "runtime-reported context window"}]
+            }),
+        )
+        .await?;
+    let (resp4, updates4) = client.read_until_response(pid4, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(resp4["result"]["stopReason"], "end_turn");
+    assert!(updates4.iter().any(|u| {
+        u["params"]["update"]["sessionUpdate"] == "usage_update"
+            && u["params"]["update"]["used"] == 78
+            && u["params"]["update"]["size"] == 64_000
+    }));
+    let metrics = store
+        .list_token_metrics(SessionId::new(&session_id)?)
+        .await?;
+    assert!(metrics.iter().any(|metric| {
+        metric.real_input_tokens == Some(210) && metric.real_output_tokens == Some(12)
+    }));
 
     client.close_and_join().await?;
     Ok(())
@@ -1966,6 +1998,195 @@ async fn stage2_boolean_composer_toggles_and_fresh_handoff_reconstruction() -> T
     assert!(
         recorded3[2].handoff_context.is_none(),
         "nexus_fresh_handoff must auto-reset after being consumed"
+    );
+
+    client.close_and_join().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn turn_outcome_error_emits_typed_rpc_error_notice_and_redacted_cancel_meta() -> TestResult<()>
+{
+    struct OutcomeErrorAdapter {
+        runtime_id: RuntimeId,
+    }
+
+    impl RuntimeAdapter for OutcomeErrorAdapter {
+        fn runtime_id(&self) -> &RuntimeId {
+            &self.runtime_id
+        }
+
+        fn binary_version(&self) -> BoxFuture<'_, Result<String, CoreError>> {
+            Box::pin(async { Ok("codex-cli 0.179.0".to_owned()) })
+        }
+
+        fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
+            let runtime_id = self.runtime_id.clone();
+            Box::pin(async move {
+                Ok(RuntimeCatalog {
+                    runtime_id: runtime_id.clone(),
+                    binary_version: "codex-cli 0.179.0".to_owned(),
+                    capabilities: RuntimeCapabilities::default(),
+                    models: vec![ModelDescriptor {
+                        runtime_id,
+                        provider: "OpenAI".to_owned(),
+                        model_id: "gpt-5.3-codex".to_owned(),
+                        display_name: "GPT-5.3 Codex".to_owned(),
+                        reasoning_options: Vec::new(),
+                        default_reasoning: None,
+                        context_window_tokens: Some(128_000),
+                    }],
+                    modes: Vec::new(),
+                    default_mode: None,
+                    discovered_at_ms: 1_000,
+                })
+            })
+        }
+
+        fn start_session(
+            &self,
+            _logical_session_id: &SessionId,
+            _cwd: &CanonicalWorkspaceRoot,
+            _model_id: &str,
+            _reasoning_effort: Option<&str>,
+            _mcp_servers: &[McpServerInjection],
+            _sandbox: &NativeSandboxPolicy,
+        ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
+            let runtime_id = self.runtime_id.clone();
+            Box::pin(async move {
+                Ok(NativeSessionHandle {
+                    runtime_id,
+                    native_session_id: "native-outcome-err".to_owned(),
+                })
+            })
+        }
+
+        fn run_turn(
+            &self,
+            input: PromptInput,
+            _sink: TurnEventSink,
+        ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>> {
+            Box::pin(async move {
+                if input.prompt == "fail-auth" {
+                    return Ok(TurnOutcome {
+                        state: TurnState::Failed,
+                        final_text: String::new(),
+                        real_input_tokens: Some(12),
+                        real_output_tokens: Some(0),
+                        context_used_tokens: Some(12),
+                        context_window_tokens: Some(64_000),
+                        error: Some(CoreError::RuntimeAuthRequired {
+                            runtime: "codex".to_owned(),
+                            detail: "unauthorized: outcome-secret-token-777".to_owned(),
+                        }),
+                        confirmed_model_id: Some(input.model_id),
+                    });
+                }
+                Ok(TurnOutcome {
+                    state: TurnState::Cancelled,
+                    final_text: String::new(),
+                    real_input_tokens: None,
+                    real_output_tokens: None,
+                    context_used_tokens: None,
+                    context_window_tokens: None,
+                    error: Some(CoreError::Runtime(
+                        "interrupted: outcome-secret-token-777".to_owned(),
+                    )),
+                    confirmed_model_id: Some(input.model_id),
+                })
+            })
+        }
+
+        fn cancel_turn(
+            &self,
+            _logical_session_id: &SessionId,
+            _native_session: &NativeSessionHandle,
+        ) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let adapter = Arc::new(OutcomeErrorAdapter {
+        runtime_id: RuntimeId::new("codex")?,
+    });
+    let mut redactor = SecretRedactor::new();
+    redactor.register("outcome-secret-token-777".into());
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let server = build_test_server(
+        NexusConfig::default(),
+        store,
+        vec![adapter as Arc<dyn RuntimeAdapter>],
+        redactor,
+        false,
+    )
+    .await?;
+
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    let _ = client.initialize().await?;
+    let ws = TempDir::new()?;
+    let new_resp = client.session_new(ws.path(), json!([])).await?;
+    let session_id = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+
+    let pid_fail = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "fail-auth"}]
+            }),
+        )
+        .await?;
+    let (resp_fail, updates_fail) = client
+        .read_until_response(pid_fail, DEFAULT_IO_TIMEOUT)
+        .await?;
+    let err_msg = resp_fail["error"]["message"]
+        .as_str()
+        .ok_or("expected JSON-RPC error for failed turn with outcome.error")?;
+    assert!(
+        err_msg.contains("codex login") && err_msg.contains("[REDACTED]"),
+        "expected auth guidance and redaction in error message, got {err_msg}"
+    );
+    assert!(
+        !err_msg.contains("outcome-secret-token-777"),
+        "secret must never leak in JSON-RPC error"
+    );
+    assert!(
+        updates_fail.iter().any(|u| {
+            u["params"]["update"]["sessionUpdate"] == "notice"
+                && u["params"]["update"]["severity"] == "error"
+                && u["params"]["update"]["title"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Authentication required"))
+        }),
+        "expected structured ACP notice for outcome.error auth failure, got {updates_fail:?}"
+    );
+
+    let pid_cancel = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "cancel-with-error"}]
+            }),
+        )
+        .await?;
+    let (resp_cancel, _) = client
+        .read_until_response(pid_cancel, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert_eq!(resp_cancel["result"]["stopReason"], "cancelled");
+    let cancel_meta = resp_cancel["result"]["_meta"]["kat0-nexus/runtimeError"]
+        .as_str()
+        .ok_or("expected kat0-nexus/runtimeError in cancelled response _meta")?;
+    assert!(
+        cancel_meta.contains("[REDACTED]") && !cancel_meta.contains("outcome-secret-token-777"),
+        "expected redacted runtime error in cancel _meta, got {cancel_meta}"
     );
 
     client.close_and_join().await?;

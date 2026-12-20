@@ -706,7 +706,7 @@ async fn reconstruct_and_retry_turn(
     }))
 }
 
-async fn emit_runtime_turn_error_notice(
+pub(super) async fn emit_runtime_turn_error_notice(
     caps: NegotiatedClientCapabilities,
     out_tx: &mpsc::Sender<Value>,
     session_id: &SessionId,

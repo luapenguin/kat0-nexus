@@ -573,29 +573,50 @@ fn sanitize_optional_mime(mime: Option<String>) -> Option<String> {
 #[must_use]
 pub fn classify_runtime_error(runtime: &str, detail: String) -> CoreError {
     let lower = detail.to_ascii_lowercase();
-    if lower.contains("not authenticated")
-        || lower.contains("authentication required")
-        || lower.contains("auth required")
-        || lower.contains("unauthorized")
-        || lower.contains("invalid api key")
-        || lower.contains("please login")
-        || lower.contains("please log in")
-        || lower.contains("login required")
-        || lower.contains("token expired")
-        || lower.contains("401")
+    let is_word_char = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let contains_phrase = |phrase: &str| {
+        lower.match_indices(phrase).any(|(start, matched)| {
+            !lower[..start].chars().next_back().is_some_and(is_word_char)
+                && !lower[start + matched.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_word_char)
+        })
+    };
+    if [
+        "not authenticated",
+        "authentication required",
+        "auth required",
+        "unauthorized",
+        "invalid api key",
+        "please login",
+        "please log in",
+        "login required",
+        "token expired",
+        "401",
+    ]
+    .into_iter()
+    .any(contains_phrase)
     {
         return CoreError::RuntimeAuthRequired {
             runtime: runtime.to_owned(),
             detail,
         };
     }
-    if lower.contains("quota exceeded")
-        || lower.contains("insufficient quota")
-        || lower.contains("out of quota")
-        || lower.contains("rate limit")
-        || lower.contains("usage limit")
-        || lower.contains("too many requests")
-        || lower.contains("429")
+    if [
+        "quota exceeded",
+        "insufficient quota",
+        "out of quota",
+        "rate limit",
+        "rate limited",
+        "rate limits",
+        "usage limit",
+        "usage limits",
+        "too many requests",
+        "429",
+    ]
+    .into_iter()
+    .any(contains_phrase)
     {
         return CoreError::RuntimeQuotaExhausted {
             runtime: runtime.to_owned(),
@@ -862,7 +883,7 @@ pub struct ConfirmedSessionConfig {
 }
 
 /// Final observable result of a runtime turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct TurnOutcome {
     /// Conservative lifecycle outcome (`Completed`, `Cancelled`, `Failed`, `Uncertain`).
     pub state: TurnState,
@@ -872,6 +893,12 @@ pub struct TurnOutcome {
     pub real_input_tokens: Option<u64>,
     /// Real output token count reported by the runtime (never estimated).
     pub real_output_tokens: Option<u64>,
+    /// Occupied context tokens reported for the latest model invocation.
+    pub context_used_tokens: Option<u64>,
+    /// Effective context window reported by the runtime for this turn.
+    pub context_window_tokens: Option<u64>,
+    /// Redacted diagnostic for an explicitly failed or interrupted turn.
+    pub error: Option<CoreError>,
     /// Effective model identifier confirmed by the runtime for this turn, if known.
     pub confirmed_model_id: Option<String>,
 }
@@ -1113,6 +1140,16 @@ mod tests {
         assert!(PromptResource::embedded_text("file:///bad\0uri", None, "x").is_err());
         assert!(PromptResource::resource_link("   ", "file:///workspace/a.rs", None).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn classify_runtime_error_requires_full_words() {
+        for detail in ["line 4012", "token429", "error_401", "usage limitation"] {
+            assert!(matches!(
+                classify_runtime_error("codex", detail.to_owned()),
+                CoreError::Runtime(original) if original == detail
+            ));
+        }
     }
 
     #[test]

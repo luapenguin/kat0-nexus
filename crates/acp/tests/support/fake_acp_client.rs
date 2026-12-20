@@ -453,8 +453,15 @@ pub struct ConfigurableMockRuntime {
     mediated_elicitation_action: StdMutex<Option<Value>>,
     extra_turn_events: StdMutex<Vec<TurnEvent>>,
     real_input_tokens: StdMutex<Option<u64>>,
+    context_usage: StdMutex<Option<ReportedContextUsage>>,
     forced_error: StdMutex<Option<CoreError>>,
     recorded_prompts: StdMutex<Vec<RecordedMockPrompt>>,
+}
+
+#[derive(Clone, Copy)]
+struct ReportedContextUsage {
+    used: u64,
+    window: u64,
 }
 
 impl ConfigurableMockRuntime {
@@ -489,6 +496,7 @@ impl ConfigurableMockRuntime {
             mediated_elicitation_action: StdMutex::new(None),
             extra_turn_events: StdMutex::new(Vec::new()),
             real_input_tokens: StdMutex::new(Some(42)),
+            context_usage: StdMutex::new(None),
             forced_error: StdMutex::new(None),
             recorded_prompts: StdMutex::new(Vec::new()),
         })
@@ -520,6 +528,13 @@ impl ConfigurableMockRuntime {
     pub fn set_real_input_tokens(&self, tokens: Option<u64>) {
         if let Ok(mut guard) = self.real_input_tokens.lock() {
             *guard = tokens;
+        }
+    }
+
+    /// Supplies reported context usage separately from cumulative token counts.
+    pub fn set_reported_context_usage(&self, used: u64, window: u64) {
+        if let Ok(mut guard) = self.context_usage.lock() {
+            *guard = Some(ReportedContextUsage { used, window });
         }
     }
 
@@ -716,6 +731,7 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default();
         let reported_real_input = self.real_input_tokens.lock().ok().and_then(|g| *g);
+        let context_usage = self.context_usage.lock().ok().and_then(|g| *g);
 
         let block_until_released = self
             .block_until_released
@@ -837,6 +853,9 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
                     final_text: String::new(),
                     real_input_tokens: None,
                     real_output_tokens: None,
+                    context_used_tokens: None,
+                    context_window_tokens: None,
+                    error: None,
                     confirmed_model_id: Some(input.model_id),
                 });
             }
@@ -854,6 +873,11 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
                 final_text: text,
                 real_input_tokens: reported_real_input,
                 real_output_tokens: reported_real_input.map(|_| 12),
+                context_used_tokens: context_usage
+                    .map(|usage| usage.used)
+                    .or(reported_real_input),
+                context_window_tokens: context_usage.map(|usage| usage.window),
+                error: None,
                 confirmed_model_id: Some(input.model_id),
             })
         })
