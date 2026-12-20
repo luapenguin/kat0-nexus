@@ -11,6 +11,8 @@
 
 mod adapters;
 pub mod jsonrpc;
+#[cfg(all(test, unix))]
+mod jsonrpc_tests;
 mod registry;
 mod sandbox;
 mod supervisor;
