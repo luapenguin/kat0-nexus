@@ -4,14 +4,21 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-21
+
 ### Added
 - Run Claude Code 2.1.353+ over STDIO with model and effort discovery, streamed text and thoughts, image and resource inputs, native resume, and cancellation.
 - Mediate Claude Code tool requests through workspace policy, inject scoped local MCP endpoints, and report duplicate Claude MCP registrations and user settings that affect permissions.
 - Persist runtime-reported prompt cache creation and read counts independently in SQLite schema v11 and show them in session diagnostics.
 
 ### Changed
+- Back up the SQLite database before upgrading. The upgrade applies any pending v10 and v11 migrations, including the session index and prompt cache counters. A database upgraded to v11 cannot be reopened by v0.1.x.
 - Show at most 50 recent sessions in `session list` and warn when more are stored. Look up `session show` directly by session ID.
 - Limit SQLite's retained WAL size to 64 MiB after a WAL reset and index sessions by recency.
+
+### Security
+- Redact runtime stderr before retaining its diagnostic tail or forwarding chunks to the debug log.
+- Require literal shell argument boundaries for Claude Bash approval and reject malformed requests to disable its sandbox.
 
 ## [0.1.8] - 2026-12-21
 

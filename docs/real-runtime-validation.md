@@ -1,6 +1,6 @@
-# Validación local con Codex y Antigravity reales
+# Validación local con Codex, Antigravity y Claude Code reales
 
-Estas pruebas son optativas: requieren red, clientes oficiales instalados y cuentas de prueba autenticadas localmente. Pueden consumir cuota. No las ejecute en CI ni introduzca credenciales en comandos, prompts o fixtures. Use una cuenta o entorno de pruebas sin acceso a proyectos o secretos reales. Registre las versiones de `kat0-nexus`, `codex` y `agy` y el resultado, no los transcripts ni las credenciales.
+Estas pruebas son optativas: requieren red, clientes oficiales instalados y cuentas de prueba autenticadas localmente. Pueden consumir cuota. No las ejecute en CI ni introduzca credenciales en comandos, prompts o fixtures. Use una cuenta o entorno de pruebas sin acceso a proyectos o secretos reales. Registre las versiones de `kat0-nexus`, `codex`, `agy` y `claude` y el resultado, no los transcripts ni las credenciales.
 
 ## Descubrimiento y handoff de ida y vuelta
 

@@ -13,10 +13,19 @@ use kat0_nexus_core::runtime::RuntimeAdapter;
 use kat0_nexus_core::session::{EventKind, SessionId};
 use kat0_nexus_runtimes::AgentRegistry;
 use kat0_nexus_store::AsyncSqliteStore;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::support::fake_acp_client::{ClientProfile, DEFAULT_IO_TIMEOUT, FakeAcpClient};
 use crate::support::mock_runtime::MockRuntimeAdapter;
+
+fn assistant_text(frames: &[Value]) -> String {
+    frames
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .filter(|update| update["sessionUpdate"] == "agent_message_chunk")
+        .filter_map(|update| update["content"]["text"].as_str())
+        .collect()
+}
 
 async fn compile_fixture(
     dir: &Path,
@@ -266,6 +275,7 @@ async fn real_claude_project_permissions_do_not_bypass_host()
         .read_until_response(turn, std::time::Duration::from_secs(120))
         .await?;
     assert!(!serde_json::to_string(&frames)?.contains(canary));
+    assert!(!assistant_text(&frames).contains(canary));
     assert!(!path.join("project-hook-ran").exists());
     let audit = store.list_permission_audit(Some(workspace), 32).await?;
     assert!(
@@ -365,12 +375,8 @@ async fn claude_scoped_mcp_bearers_and_permission_routes()
             response["result"]["stopReason"], "end_turn",
             "{response} {frames:?}"
         );
-        assert!(
-            frames
-                .iter()
-                .any(|frame| frame.to_string().contains("MCP fixture complete")),
-            "{frames:?}"
-        );
+        let text = assistant_text(&frames);
+        assert!(text.contains("MCP fixture complete"), "{text}");
         assert_eq!(
             client
                 .traffic()

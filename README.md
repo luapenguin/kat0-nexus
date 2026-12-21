@@ -4,13 +4,13 @@
 
 A session-centric, multi-provider agent orchestrator written in **Rust** (Edition 2024) for **Zed Editor** and any **ACP (Agent Client Protocol)**-compatible client.
 
-> **Status:** `v0.1.8` MVP ready — all four pillars are implemented, verified with `kat0-pipeline` and security/resilience contract tests, and packaged as a single native Rust binary with no Node.js, Python, or Go runtime dependencies in the core.
+> **Status:** `v0.2.0` release candidate — all four pillars are implemented, verified with `kat0-pipeline` and security/resilience contract tests, and packaged as a single native Rust binary with no Node.js, Python, or Go runtime dependencies in the core.
 
 ## What problem does it solve?
 
-`kat0-nexus` lets different AI agents continue working within the **same logical session** without having to repeat context when switching agents. It preserves conversation history, decisions, task state, tool results, and Git workspace changes. Initial targets are **Codex** (`codex app-server`) and **Antigravity** (`agy acp --process-per-session`), with **OpenCode** (`opencode acp`) and additional ACP runtimes planned for later releases.
+`kat0-nexus` lets different AI agents continue working within the **same logical session** without having to repeat context when switching agents. It preserves conversation history, decisions, task state, tool results, and Git workspace changes. Supported runtimes are **Codex** (`codex app-server`), **Antigravity** (`agy acp --process-per-session`), and **Claude Code** (`claude -p`). **OpenCode** (`opencode acp`) is planned.
 
-`kat0-nexus` invokes the installed official binaries directly. It does **not** replace Zed or external runtimes, merge binaries, intercept private inference traffic, modify global agent/editor configuration files (`~/.codex/config.toml`, `~/.gemini/config/mcp_config.json`, or Zed's `context_servers`), or extract OAuth tokens from personal subscriptions.
+`kat0-nexus` invokes the installed official binaries directly. It does **not** replace Zed or external runtimes, merge binaries, intercept private inference traffic, modify global agent/editor configuration files (`~/.codex/config.toml`, `~/.gemini/config/mcp_config.json`, `~/.claude.json`, `~/.claude/settings.json`, or Zed's `context_servers`), or extract OAuth tokens from personal subscriptions.
 
 ## The four pillars
 
@@ -19,7 +19,7 @@ A session-centric, multi-provider agent orchestrator written in **Rust** (Editio
 | **Shared Session Engine** | Maintains a shared logical session in SQLite WAL + FTS5 (`schema v11`, external-content `porter unicode61`), *append-only* history with per-turn `(runtime_id, model_id)` attribution, session titles and native ACP thread lifecycle (`session/list`, `session/resume`, `session/set_title`, `session/close`, `session/fork`), bounded parent-child subagent tracking (`subagent_update` + `ToolCallContent::Session`), stable `messageId` streaming, conservative per-runtime checkpoints, Git drift snapshots, `payload_blobs` spilling, and delimited incremental handoffs mapped to each agent's native sessions. |
 | **Centralized Local MCP Manager** | Manages zero, one, or many strictly local MCP servers — either **individual local servers** (STDIO or loopback Streamable HTTP) or a **local centralized MCP broker** (such as a local MCPHub instance) — without making MCPHub mandatory, keeping credentials isolated inside `kat0-nexus`, enforcing progressive/direct discovery, and injecting ephemeral endpoints per runtime. |
 | **Context Optimization Engine** | Reduces handoff size through mechanical compaction, including incremental checkpoints, `blake3` deduplication, selective SQLite FTS5 retrieval, `payload_ref` spilling, and progressive MCP discovery. These reductions apply with the default `"noop"` compression backend. The opt-in `"lexical"` backend uses deterministic local heuristics to compress narrative with no model inference, with verbatim span shielding and automatic fallback. `token_metrics` reports local estimates separately from runtime-reported usage. |
-| **Workspace Permission Manager** | Authorizes each project directory explicitly (including multi-root `additionalDirectories` up to 8 roots with zero implicit inheritance from `cwd` and selective per-root revocation), enforces `child_policy ⊆ parent_policy` for subagents, evaluates immutable declarative `[permissions.rules]` (`deny > confirm > allow` on tokenized `argv`, workspace-relative globs, and `mcp:<server>:<tool>`), enforces descriptor-based `cap-std` filesystem confinement and bidirectional Codex/Antigravity approval mediation, blocks `sudo`, `AF_UNIX` Unix domain sockets, symlink escapes, `..` traversal, and personal credentials by default, and always computes effective permissions as the intersection `kat0-nexus ∩ runtime ∩ OS ∩ MCP`. |
+| **Workspace Permission Manager** | Authorizes each project directory explicitly (including multi-root `additionalDirectories` up to 8 roots with zero implicit inheritance from `cwd` and selective per-root revocation), enforces `child_policy ⊆ parent_policy` for subagents, evaluates immutable declarative `[permissions.rules]` (`deny > confirm > allow` on tokenized `argv`, workspace-relative globs, and `mcp:<server>:<tool>`), uses descriptor-based `cap-std` confinement for host filesystem operations and mediates approvals bidirectionally for Codex, Antigravity, and Claude Code, blocks `sudo`, `AF_UNIX` Unix domain sockets, symlink escapes, `..` traversal, and personal credentials by default, and always computes effective permissions as the intersection `kat0-nexus ∩ runtime ∩ OS ∩ MCP`. |
 
 ## Target runtimes and protocols
 
@@ -27,9 +27,18 @@ A session-centric, multi-provider agent orchestrator written in **Rust** (Editio
 - **Native runtimes:**
   - OpenAI Codex CLI (`codex app-server`)
   - Google Antigravity CLI (`agy acp --process-per-session`)
-  - Claude Code 2.1.353+ (`claude -p` over stream-JSON, with text and image turns, host-mediated tools, and scoped local MCP in the development build)
+  - Claude Code 2.1.353+ (`claude -p` over stream-JSON, with text and image turns, host-mediated tools, and scoped local MCP)
   - OpenCode (`opencode acp`, planned for `v0.3.0`)
 - **Local MCP support (optional):** Individual local STDIO / loopback (`127.0.0.1`) Streamable HTTP MCP servers or a local centralized MCP broker.
+
+## Upgrading to v0.2.0
+
+Back up your SQLite database before upgrading. Close all sessions and stop
+`kat0-nexus` before copying the database and its WAL sidecar if present. Opening
+the database in v0.2.0 applies pending migrations through schema v11, including
+the v10 session index and the v11 prompt cache counters. Versions in the v0.1.x
+line cannot open a database upgraded to v11. Restore the pre-upgrade backup to
+return to v0.1.x.
 
 ## Quick start
 
@@ -39,7 +48,7 @@ A session-centric, multi-provider agent orchestrator written in **Rust** (Editio
 cargo build --release --locked
 ```
 
-The single native binary is produced at `target/release/kat0-nexus`. The v0.1.x line supports Linux and macOS on x86-64 and ARM64. Prebuilt archives for those platforms are distributed through [GitHub Releases](https://github.com/luapenguin/kat0-nexus/releases). Before extracting a downloaded archive, compare its SHA-256 digest with the corresponding entry in the release’s `SHA256SUMS.txt`.
+The single native binary is produced at `target/release/kat0-nexus`. The binary supports Linux and macOS on x86-64 and ARM64. Prebuilt archives for those platforms are distributed through [GitHub Releases](https://github.com/luapenguin/kat0-nexus/releases). Before extracting a downloaded archive, compare its SHA-256 digest with the corresponding entry in the release’s `SHA256SUMS.txt`.
 
 **Toolchain & MSRV policy:** `Cargo.toml` declares `rust-version = "1.89"` as the minimum supported Rust version (MSRV) floor. The repository intentionally tracks current `stable` Rust without pinning an exact compiler version in `rust-toolchain.toml` so local developer environments and CI runners remain portable.
 
@@ -110,10 +119,12 @@ Rather than asking the LLM to self-report its identity, `kat0-nexus` verifies mo
 - **In the CLI:** `kat0-nexus session show <session_id>` displays `@ <runtime>/<model>` for every persisted event and token-metric row (falling back to `@ <runtime>` on legacy pre-v5 rows).
 - **Local slash commands (`/nexus-*`, 0 LLM tokens):** `kat0-nexus` advertises `/nexus-status`, `/nexus-recall <query>`, `/nexus-handoff [fresh]`, `/nexus-mcp`, and `/nexus-trust` via ACP `available_commands_update`. These commands execute strictly locally without invoking any LLM, without mutating `session_events`, and without colliding with native runtime slash commands (such as `/plan` or `/compact`).
 - **Native ACP thread lifecycle, multi-root workspaces, subagents, inline diffs, and opt-in editor buffer `fs/*`:** `kat0-nexus` advertises `sessionCapabilities.{list, resume, title, close, fork, additionalDirectories}` with strict workspace-root isolation and opaque cursor pagination (`session/list`), automatic redacted titling + live `session/set_title` updates (`session_info_update`), replay-free `session/resume`, in-memory session cleanup on `session/close` without deleting persisted history, atomic `session/fork` cloning events and `task_state` (sharing `payload_blobs` without cloning `runtime_sessions` or `checkpoints` so forked branches reconstruct clean conservative handoffs across runtimes), multi-root `additionalDirectories` (up to 8 roots, zero implicit inheritance from `cwd`, selective hot revocation), bounded subagents (`subagent_update` + `ToolCallContent::Session` when `clientCapabilities.subagents` and `orchestrator.max_parallel_agents > 1`, enforcing `child_policy ⊆ parent_policy` and cascading cancel/close), stable `messageId` streaming on `agent_message_chunk`, inline `ToolCallContent::Diff` + clickable `ToolCallLocation` updates (validated against the workspace root, secret-redacted, and bounded by `limits.max_tool_output_bytes`), and an opt-in `permissions.fs_backend = "client"` setting (default `"sandbox"`) that delegates authorized workspace reads/writes to the editor's live buffers and Action Log while preserving policy approval and `.git` metadata write protection.
-- **On the wire & two-hop debugging:** launch with `kat0-nexus --trace-wire acp` for live stderr wire traces, or opt in to `kat0-nexus acp --debug-log` to capture secret-redacted, blob-stripped two-hop traffic (`Client ↔ kat0-nexus ↔ codex/agy` plus child `stderr`, correlated by `session_id` and W3C `traceparent`) in `0600` rotating JSONL files inspectable via `kat0-nexus session trace <session_id>`.
-- **ACP Agent Registry distribution:** verifiable native binary registry manifests live under `registry/` ([registry/kat0-nexus/agent.json](registry/kat0-nexus/agent.json), [registry/kat0-nexus/icon.svg](registry/kat0-nexus/icon.svg), and [registry/registry.json](registry/registry.json)), using `distribution.binary` only (zero Node.js or Python); `agent.json` lists archive URLs. GitHub Releases publishes the archive SHA-256 digests separately in `SHA256SUMS.txt`. Note that the ACP Registry distributes `kat0-nexus` itself — external official CLIs (`codex`, `agy`) must still be installed and authenticated separately (`kat0-nexus doctor` diagnoses missing prerequisites).
+- **On the wire & two-hop debugging:** launch with `kat0-nexus --trace-wire acp` for live stderr wire traces, or opt in to `kat0-nexus acp --debug-log` to capture secret-redacted, blob-stripped two-hop traffic (`Client ↔ kat0-nexus ↔ codex/agy/claude` plus child `stderr`, correlated by `session_id` and W3C `traceparent`) in `0600` rotating JSONL files inspectable via `kat0-nexus session trace <session_id>`.
+- **ACP Agent Registry distribution:** verifiable native binary registry manifests live under `registry/` ([registry/kat0-nexus/agent.json](registry/kat0-nexus/agent.json), [registry/kat0-nexus/icon.svg](registry/kat0-nexus/icon.svg), and [registry/registry.json](registry/registry.json)), using `distribution.binary` only (zero Node.js or Python); `agent.json` lists archive URLs. GitHub Releases publishes the archive SHA-256 digests separately in `SHA256SUMS.txt`. Note that the ACP Registry distributes `kat0-nexus` itself — external official CLIs (`codex`, `agy`, `claude`) must still be installed and authenticated separately (`kat0-nexus doctor` diagnoses missing prerequisites).
 
 ## Verification
+
+The [v0.2.0 audit report](docs/auditoria-v0.2.0.md) records the benchmark comparison and release checks.
 
 `kat0-pipeline.toml` defines the quality and security checks for local runs and GitHub Actions. Run the checks locally with history enabled.
 
@@ -134,13 +145,9 @@ kat0-pipeline export-release --github --force
 kat0-pipeline export-release --github --check
 ```
 
-The [release workflow](.github/workflows/release.yml) (exported from `release.toml` and `workflows/`) publishes when a pushed tag matches the workspace version in `Cargo.toml` (for example, `v0.1.8`). Before pushing the tag, run the workflow manually on the intended release ref. It verifies and packages that ref without publishing and uploads `release-bundle`, containing all four archives, `SHA256SUMS.txt`, and `release-notes.md`. After that run passes, review the bundle and obtain explicit approval before creating and pushing the matching tag from the same commit. Keep `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md` (under a version heading such as `## [0.1.8] - YYYY-MM-DD`), `registry/kat0-nexus/agent.json`, `registry/registry.json`, and the tag in sync. The workflow runs verification before building locked binaries for Linux and macOS (x86-64 and ARM64). Every archive includes the binary, `LICENSE`, and `README.md`. Download the archives and `SHA256SUMS.txt` from the same release and run `sha256sum -c SHA256SUMS.txt --ignore-missing` to verify the archives you downloaded.
+The [release workflow](.github/workflows/release.yml) (exported from `release.toml` and `workflows/`) publishes when a pushed tag matches the workspace version in `Cargo.toml` (for example, `v0.2.0`). Before pushing the tag, run the workflow manually on the intended release ref. It verifies and packages that ref without publishing and uploads `release-bundle`, containing all four archives, `SHA256SUMS.txt`, and `release-notes.md`. After that run passes, review the bundle and obtain explicit approval before creating and pushing the matching tag from the same commit. Keep `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md` (under a version heading such as `## [0.2.0] - YYYY-MM-DD`), `registry/kat0-nexus/agent.json`, `registry/registry.json`, and the tag in sync. The workflow runs verification before building locked binaries for Linux and macOS (x86-64 and ARM64). Every archive includes the binary, `LICENSE`, and `README.md`. Download the archives and `SHA256SUMS.txt` from the same release and run `sha256sum -c SHA256SUMS.txt --ignore-missing` to verify the archives you downloaded.
 
-Real-runtime end-to-end discovery tests (requiring installed and authenticated `codex` / `agy` binaries) are marked `#[ignore]`:
-
-```bash
-cargo test --workspace -- --ignored
-```
+Tests against real runtimes require installed and authenticated `codex`, `agy`, or `claude` binaries, may consume account quota, and are marked `#[ignore]`. See [real-runtime validation](docs/real-runtime-validation.md) (in Spanish) for the commands and safety precautions.
 
 ## Security & Architecture
 

@@ -1473,7 +1473,7 @@ dependencies = [
 
 [[package]]
 name = "kat0-nexus"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "clap",
  "directories",
@@ -1493,7 +1493,7 @@ dependencies = [
 
 [[package]]
 name = "kat0-nexus-acp"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "agent-client-protocol",
  "getrandom 0.4.4",
@@ -1517,7 +1517,7 @@ dependencies = [
 
 [[package]]
 name = "kat0-nexus-context"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "insta",
  "kat0-nexus-core",
@@ -1531,7 +1531,7 @@ dependencies = [
 
 [[package]]
 name = "kat0-nexus-core"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -1545,7 +1545,7 @@ dependencies = [
 
 [[package]]
 name = "kat0-nexus-mcp"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "axum",
  "blake3",
@@ -1573,7 +1573,7 @@ dependencies = [
 
 [[package]]
 name = "kat0-nexus-runtimes"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "agent-client-protocol",
  "cap-std",
@@ -1591,7 +1591,7 @@ dependencies = [
 
 [[package]]
 name = "kat0-nexus-store"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "kat0-nexus-core",
  "rusqlite",
@@ -3603,7 +3603,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "sha2",

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Read-only detector for duplicate global MCP server registrations across
-//! `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json`, and Zed
-//! `settings.json` (`context_servers`).
+//! Read-only detector for duplicate global and workspace MCP server
+//! registrations across `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json`,
+//! `~/.claude.json`, `<workspace>/.mcp.json`, and Zed `settings.json`
+//! (`context_servers`).
 //!
 //! Never modifies any global runtime or editor configuration file.
 
@@ -19,7 +20,7 @@ use serde_json::Value as JsonValue;
 /// MCP server managed by `kat0-nexus`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DuplicateMcpWarning {
-    /// Human-readable source label (`codex`, `antigravity`, or `zed`).
+    /// Human-readable source label (`codex`, `antigravity`, `claude`, `claude-workspace`, or `zed`).
     pub runtime_or_editor: &'static str,
     /// Path to the global config file inspected (read-only).
     pub config_path: PathBuf,

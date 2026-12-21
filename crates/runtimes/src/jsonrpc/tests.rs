@@ -144,6 +144,22 @@ async fn process_exit_fails_the_pending_request_with_redacted_stderr() -> TestRe
 }
 
 #[tokio::test]
+async fn stderr_tail_redacts_before_discarding_old_bytes() -> TestResult {
+    let script = format!(
+        "IFS= read -r line || exit 1\nprintf '%s' '{SECRET}{}diagnostic' >&2\nexit 23",
+        "x".repeat(2030)
+    );
+    let mut client = fixture(&script, None).await?;
+    let result = client
+        .send_request("pending", Value::Null, TIMEOUT, |_, _| {})
+        .await;
+    assert!(matches!(result, Err(CoreError::Runtime(message))
+        if message.contains("diagnostic") && !message.contains("re-value")));
+    client.shutdown(GRACE).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancelling_a_pending_request_allows_shutdown_and_closes_the_writer() -> TestResult {
     let mut client = fixture(
         r#"IFS= read -r line || exit 1
