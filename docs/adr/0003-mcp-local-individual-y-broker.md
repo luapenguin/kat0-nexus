@@ -23,6 +23,11 @@
    - **Codex (`codex app-server`):** inyección mediante overrides efímeros `-c mcp_servers.<nombre>.*` en argumentos separados y variable de entorno efímera de sesión (`KAT0_NEXUS_MCP_SESSION_TOKEN*`, conteniendo solo el token de sesión del broker local, nunca la credencial upstream), sin modificar `~/.codex/config.toml`.
    - **Detección de bypass en solo lectura:** `detect_duplicate_mcp_configs` inspecciona `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json` y `context_servers` de Zed para emitir advertencias en `kat0-nexus doctor` y arranque ACP sin editar archivos globales.
 
+4. **Concurrencia y catálogo del cliente MCP:**
+   - El cliente STDIO comparte una conexión por servidor y admite hasta 16 solicitudes activas. Mantiene el bloqueo de sesión durante el establecimiento y el cierre, y lo libera antes de consultar el servidor.
+   - Los fallos de transporte y los timeouts invalidan únicamente la generación usada por la solicitud. Los errores de herramienta o de aplicación conservan la conexión. El cliente no reintenta invocaciones automáticamente.
+   - Cada actualización publica el catálogo ordenado junto con sus campos de búsqueda normalizados y el índice de nombres cualificados.
+
 ## Consecuencias
 
 - Los usuarios pueden empezar sin MCPs, conectar MCPs locales individuales o conectar un hub local como MCPHub con la misma interfaz y garantías de seguridad.

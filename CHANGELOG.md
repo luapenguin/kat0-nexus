@@ -5,6 +5,7 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 ## [Unreleased]
 
 ### Changed
+- Allow up to 16 concurrent requests per local STDIO MCP server and reuse indexed metadata for tool search and lookup.
 - Return a 4 KiB preview and a session-scoped payload reference for successful MCP outputs above 16 KiB when local storage confirms the write.
 - Compact complete JSON objects and arrays in MCP tool results and progressive discovery responses.
 

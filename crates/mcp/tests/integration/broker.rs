@@ -973,6 +973,23 @@ async fn tool_catalog_serialization_is_independent_of_registration_order()
         let descriptors = registry.list_all().await;
         let names: Vec<_> = descriptors.iter().map(|tool| tool.name.as_str()).collect();
         assert_eq!(names, ["alpha/shared", "beta/shared", "zulu"]);
+        assert_eq!(registry.search("  FiXtUrE  ", 3).await, descriptors);
+        assert_eq!(
+            registry.search("AlPhA", 3).await,
+            [descriptors[0].clone(), descriptors[2].clone()]
+        );
+        assert_eq!(registry.search("ShArEd", 2).await, descriptors[..2]);
+        assert_eq!(registry.search(" ", 0).await, descriptors[..1]);
+        assert_eq!(
+            registry.describe("alpha/shared").await.as_ref(),
+            descriptors.first()
+        );
+        assert_eq!(
+            registry.describe("alpha/zulu").await,
+            registry.describe("zulu").await
+        );
+        assert!(registry.describe("shared").await.is_none());
+        assert!(registry.describe("beta/zulu").await.is_none());
         let registry_bytes = serde_json::to_vec(&descriptors)?;
         let service = McpBrokerService::new(
             registry,
