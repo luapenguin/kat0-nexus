@@ -14,7 +14,9 @@ use kat0_nexus_core::mcp::{McpToolDescriptor, McpToolGrant};
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision};
 use kat0_nexus_core::redaction::{SecretRedactor, SharedRedactor};
 use kat0_nexus_core::runtime::BoxFuture;
-use kat0_nexus_core::session::{Criticality, EventKind, PayloadBlob, RuntimeId, SessionId, TurnId};
+use kat0_nexus_core::session::{
+    ContentHash, Criticality, EventKind, PayloadBlob, RuntimeId, SessionId, TurnId,
+};
 use kat0_nexus_core::traits::{McpTurnContext, NewSessionEvent};
 use kat0_nexus_mcp::{
     BrokerBindTarget, BrokerCredentialResolver, DenyOnAskPrompter, LocalHttpBroker,
@@ -99,20 +101,21 @@ struct RecordingSink {
 }
 
 impl ToolEventRecorder for RecordingSink {
-    fn record_tool_exchange(
-        &self,
+    fn record_tool_exchange<'a>(
+        &'a self,
         _turn: Option<McpTurnContext>,
         server_name: String,
         tool_name: String,
         _redacted_args: String,
-        framed_output: String,
+        redacted_output: &'a str,
         _is_error: bool,
-    ) -> BoxFuture<'_, ()> {
+    ) -> BoxFuture<'a, Option<ContentHash>> {
         Box::pin(async move {
             self.entries
                 .lock()
                 .await
-                .push((server_name, tool_name, framed_output));
+                .push((server_name, tool_name, redacted_output.to_owned()));
+            None
         })
     }
 }
@@ -802,6 +805,12 @@ async fn stage2_broker_per_session_isolation_origin_body_limit_qualified_grants_
     assert!(search_txt.contains("nonce=\""));
     assert!(!search_txt.contains(secret_desc));
     assert!(!search_txt.contains('\x1b'));
+    let search_body = search_txt
+        .split_once('\n')
+        .and_then(|(_, rest)| rest.strip_suffix("\n</untrusted_mcp_tool_output>"))
+        .ok_or("missing framed search body")?;
+    assert!(!search_body.contains('\n'));
+    assert!(serde_json::from_str::<Value>(search_body).is_ok());
 
     let desc_res = client_a
         .peer()
@@ -818,6 +827,12 @@ async fn stage2_broker_per_session_isolation_origin_body_limit_qualified_grants_
         .unwrap_or("");
     assert!(desc_txt.contains("<untrusted_mcp_tool_output"));
     assert!(!desc_txt.contains(secret_desc));
+    let desc_body = desc_txt
+        .split_once('\n')
+        .and_then(|(_, rest)| rest.strip_suffix("\n</untrusted_mcp_tool_output>"))
+        .ok_or("missing framed describe body")?;
+    assert!(!desc_body.contains('\n'));
+    assert!(serde_json::from_str::<Value>(desc_body).is_ok());
 
     let big_arg = "A".repeat(700);
     let call_a = client_a
@@ -992,7 +1007,7 @@ async fn tool_catalog_serialization_is_independent_of_registration_order()
 }
 
 #[tokio::test]
-async fn stage_0_h6_large_tool_result_is_bounded_and_inline()
+async fn large_tool_result_without_confirmed_spill_is_bounded_and_inline()
 -> Result<(), Box<dyn std::error::Error>> {
     let upstream = Arc::new(FakeUpstream {
         name: "fixture".to_owned(),
@@ -1050,14 +1065,19 @@ async fn stage_0_h6_large_tool_result_is_bounded_and_inline()
         .and_then(|block| block.as_text())
         .ok_or("expected inline tool result")?
         .text;
-    // Stage 2 replaces this inline baseline with a preview and a confirmed reference.
-    assert!(text.len() > limit);
-    assert!(text.contains("[truncated to 32768 bytes"));
+    assert!(text.len() < limit);
+    assert!(text.contains("[truncated by kat0-nexus payload limits]"));
     assert!(!text.contains("payload_ref:"));
-    assert_eq!(
-        recorder.entries.lock().await.as_slice(),
-        [("fixture".to_owned(), "report".to_owned(), text.clone())]
+    let entries = recorder.entries.lock().await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].2.len(), limit);
+    assert!(
+        entries[0]
+            .2
+            .ends_with("[truncated by kat0-nexus payload limits]")
     );
+    assert!(!entries[0].2.contains("<untrusted_mcp_tool_output"));
+    drop(entries);
     client.cancel().await?;
     server.cancel().await?;
     Ok(())

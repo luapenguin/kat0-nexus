@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use kat0_nexus_core::config::ToolDiscoveryMode;
+use kat0_nexus_core::config::{MAX_TOOL_OUTPUT_BYTES_CAP, ToolDiscoveryMode};
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::jsonrpc::map_json_strings;
 use kat0_nexus_core::mcp::{
@@ -25,6 +25,7 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Map, Value, json};
 
+use crate::output::{bounded_output, inline_output};
 use crate::{
     McpPolicyEvaluator, PROGRESSIVE_CALL_TOOL, PROGRESSIVE_DESCRIBE_TOOL, PROGRESSIVE_SEARCH_TOOL,
     RESOLVE_PAYLOAD_REF_TOOL, SESSION_RECALL_TOOL,
@@ -133,7 +134,9 @@ impl McpBrokerService {
             }
         };
 
-        let raw_args_json = serde_json::to_string(&arguments.clone().unwrap_or_default())
+        let raw_args_json = arguments
+            .as_ref()
+            .map_or_else(|| Ok("{}".to_owned()), serde_json::to_string)
             .unwrap_or_else(|_| "{}".to_owned());
         let redacted_args = self.redact_str(&raw_args_json);
 
@@ -256,34 +259,39 @@ impl McpBrokerService {
             invocation.text
         };
 
-        let redacted_payload = self.redact_str(&raw_payload);
-        let bounded_payload = if redacted_payload.len() > self.config.limits.max_tool_output_bytes {
-            let truncated =
-                truncate_utf8(&redacted_payload, self.config.limits.max_tool_output_bytes);
-            format!(
-                "{truncated}\n[truncated to {} bytes by kat0-nexus payload limits]",
-                self.config.limits.max_tool_output_bytes
-            )
-        } else {
-            redacted_payload
-        };
+        let bounded_payload = bounded_output(
+            self.redactor.snapshot(),
+            raw_payload,
+            self.config
+                .limits
+                .max_tool_output_bytes
+                .min(MAX_TOOL_OUTPUT_BYTES_CAP),
+            invocation.is_error,
+        )
+        .await;
 
-        let framed = format_untrusted_mcp_output(
-            &descriptor.server_name,
-            &descriptor.name,
-            &bounded_payload,
-        );
+        if self.revoked.load(Ordering::Acquire) {
+            return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                ContentBlock::text(
+                    "MCP access was revoked during execution; tool result discarded.",
+                ),
+            ])));
+        }
 
-        self.recorder
+        let confirmed_ref = self
+            .recorder
             .record_tool_exchange(
                 turn,
                 descriptor.server_name.clone(),
                 descriptor.name.clone(),
                 redacted_args,
-                framed.clone(),
+                &bounded_payload,
                 invocation.is_error,
             )
             .await;
+        let inline = inline_output(&bounded_payload, invocation.is_error, confirmed_ref);
+        let framed =
+            format_untrusted_mcp_output(&descriptor.server_name, &descriptor.name, &inline);
 
         let result = if invocation.is_error {
             CallToolResult::error(vec![ContentBlock::text(framed)])
@@ -341,7 +349,7 @@ impl McpBrokerService {
                 })
             })
             .collect();
-        let body = serde_json::to_string_pretty(&json!({ "tools": summary }))
+        let body = serde_json::to_string(&json!({ "tools": summary }))
             .unwrap_or_else(|_| "{\"tools\":[]}".to_owned());
         let framed = format_untrusted_mcp_output("kat0-nexus", PROGRESSIVE_SEARCH_TOOL, &body);
         Ok(CallToolResponse::Complete(CallToolResult::success(vec![
@@ -370,7 +378,7 @@ impl McpBrokerService {
                 .into_iter()
                 .find(|t| t.name.as_ref() == name)
         {
-            let body = serde_json::to_string_pretty(&json!({
+            let body = serde_json::to_string(&json!({
                 "name": builtin.name,
                 "server": "kat0-nexus",
                 "description": builtin.description,
@@ -396,7 +404,7 @@ impl McpBrokerService {
             .as_deref()
             .map(|d| sanitize_mcp_metadata_text(&self.redact_str(d), MAX_DIRECT_DESCRIPTION_BYTES));
         self.redact_json_strings(&mut tool.input_schema);
-        let body = serde_json::to_string_pretty(&json!({
+        let body = serde_json::to_string(&json!({
             "name": tool.name,
             "server": tool.server_name,
             "description": safe_desc,

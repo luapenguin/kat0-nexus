@@ -14,3 +14,4 @@ Registro vivo de decisiones arquitectónicas relevantes del proyecto.
 | [ADR-0008](0008-multi-root-subagents-debug-log-and-acp-registry.md) | Workspaces multi-raíz (`WorkspaceRootSet`), subagentes acotados, inspector `--debug-log` y distribución ACP Registry | Aceptada |
 | [ADR-0009](0009-raices-de-credenciales-y-archivos-de-control.md) | Raíces de credenciales y archivos de control de agentes | Aceptada |
 | [ADR-0010](0010-despacho-acp-ordenado.md) | Despacho ACP ordenado y cierre acotado | Aceptada |
+| [ADR-0012](0012-pipeline-redaccion-limite-spill.md) | Redacción, límites y persistencia de salidas | Aceptada |

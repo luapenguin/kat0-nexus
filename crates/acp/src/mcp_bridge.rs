@@ -14,17 +14,18 @@ use agent_client_protocol::v1::schema::{
     RequestPermissionRequest, RequestPermissionResponse, SessionId as AcpSessionId, ToolCallId,
     ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
-use kat0_nexus_core::config::PayloadLimits;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::jsonrpc::{JsonRpcError, build_notification, build_request};
+use kat0_nexus_core::mcp::format_untrusted_mcp_output;
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, PermissionAuditRecord};
-use kat0_nexus_core::redaction::SharedRedactor;
+use kat0_nexus_core::redaction::{REDACT_BLOCKING_THRESHOLD_BYTES, SharedRedactor};
 use kat0_nexus_core::runtime::BoxFuture;
-use kat0_nexus_core::session::{Criticality, EventKind};
+use kat0_nexus_core::session::{ContentHash, Criticality, EventKind};
 use kat0_nexus_core::time::now_epoch_ms;
 use kat0_nexus_core::traits::{McpSessionIdentity, McpTurnContext, NewSessionEvent};
 use kat0_nexus_mcp::{
-    McpApprovalOutcome, McpApprovalRequest, McpPermissionPrompter, ToolEventRecorder,
+    MAX_MCP_INLINE_BYTES, MAX_MCP_PREVIEW_BYTES, McpApprovalOutcome, McpApprovalRequest,
+    McpPermissionPrompter, ToolEventRecorder,
 };
 use kat0_nexus_store::AsyncSqliteStore;
 use serde_json::Value;
@@ -32,7 +33,8 @@ use tokio::sync::{mpsc, oneshot};
 
 const PERMISSION_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
-use crate::server::{ServerState, TurnLifecycle, spill_large_output};
+use crate::payload_spill::spill_output;
+use crate::server::{ServerState, TurnLifecycle};
 
 type PendingRequests = HashMap<u64, oneshot::Sender<Result<Value, JsonRpcError>>>;
 
@@ -268,7 +270,6 @@ impl McpPermissionPrompter for AcpMcpPrompter {
 pub(crate) struct AcpMcpEventRecorder {
     store: AsyncSqliteStore,
     redactor: SharedRedactor,
-    limits: PayloadLimits,
     state: Weak<ServerState>,
 }
 
@@ -276,13 +277,11 @@ impl AcpMcpEventRecorder {
     pub(crate) fn new(
         store: AsyncSqliteStore,
         redactor: SharedRedactor,
-        limits: PayloadLimits,
         state: Weak<ServerState>,
     ) -> Self {
         Self {
             store,
             redactor,
-            limits,
             state,
         }
     }
@@ -351,75 +350,84 @@ impl ToolEventRecorder for AcpMcpEventRecorder {
         })
     }
 
-    fn record_tool_exchange(
-        &self,
+    fn record_tool_exchange<'a>(
+        &'a self,
         turn: Option<McpTurnContext>,
         server_name: String,
         tool_name: String,
         redacted_args: String,
-        framed_output: String,
+        redacted_output: &'a str,
         is_error: bool,
-    ) -> BoxFuture<'_, ()> {
+    ) -> BoxFuture<'a, Option<ContentHash>> {
         Box::pin(async move {
-            let Some(attr) = turn else {
-                return;
+            let attr = turn?;
+            let event = |kind, criticality, content| NewSessionEvent {
+                session_id: attr.session.session_id.clone(),
+                turn_id: attr.turn_id.clone(),
+                runtime_id: attr.runtime_id.clone(),
+                model_id: Some(attr.model_id.clone()),
+                kind,
+                criticality,
+                content,
+                created_at_ms: now_epoch_ms(),
+            };
+            let call = event(
+                EventKind::ToolCall,
+                Criticality::Compressible,
+                self.redactor.redact(&format!(
+                    "mcp_call server={server_name} tool={tool_name} args={redacted_args}"
+                )),
+            );
+
+            let (output, blob) = if !is_error && redacted_output.len() > MAX_MCP_INLINE_BYTES {
+                let text = redacted_output.to_owned();
+                let (preview, blob) = if text.len() > REDACT_BLOCKING_THRESHOLD_BYTES {
+                    match tokio::task::spawn_blocking(move || {
+                        spill_output(text, MAX_MCP_PREVIEW_BYTES)
+                    })
+                    .await
+                    {
+                        Ok(spilled) => spilled,
+                        Err(err) => {
+                            tracing::warn!(
+                                "failed to spill MCP payload: {}",
+                                self.redactor.redact(&err.to_string())
+                            );
+                            return None;
+                        }
+                    }
+                } else {
+                    spill_output(text, MAX_MCP_PREVIEW_BYTES)
+                };
+                (
+                    format_untrusted_mcp_output(&server_name, &tool_name, &preview),
+                    Some(blob),
+                )
+            } else {
+                (
+                    format_untrusted_mcp_output(&server_name, &tool_name, redacted_output),
+                    None,
+                )
             };
 
-            let call_text = self.redactor.redact(&format!(
-                "mcp_call server={server_name} tool={tool_name} args={redacted_args}"
-            ));
-            if let Err(err) = self
-                .store
-                .append_event(NewSessionEvent {
-                    session_id: attr.session.session_id.clone(),
-                    turn_id: attr.turn_id.clone(),
-                    runtime_id: attr.runtime_id.clone(),
-                    model_id: Some(attr.model_id.clone()),
-                    kind: EventKind::ToolCall,
-                    // The broker records a redacted invocation summary. Its
-                    // result has an independent criticality classification.
-                    criticality: Criticality::Compressible,
-                    content: call_text,
-                    created_at_ms: now_epoch_ms(),
-                })
-                .await
-            {
+            let hash = blob.as_ref().map(|blob| blob.blob_hash.clone());
+            let result = event(
+                EventKind::ToolResult,
+                if is_error {
+                    Criticality::Critical
+                } else {
+                    Criticality::Compressible
+                },
+                output,
+            );
+            if let Err(err) = self.store.append_tool_exchange(call, result, blob).await {
                 tracing::warn!(
-                    "failed to record MCP ToolCall event for '{server_name}/{tool_name}': {}",
+                    "failed to record MCP exchange: {}",
                     self.redactor.redact(&err.to_string())
                 );
+                return None;
             }
-
-            let safe_output = self.redactor.redact(&framed_output);
-            let (stored_output, blob) =
-                spill_large_output(safe_output, self.limits.max_tool_output_bytes);
-
-            if let Err(err) = self
-                .store
-                .append_event_with_blobs(
-                    NewSessionEvent {
-                        session_id: attr.session.session_id,
-                        turn_id: attr.turn_id,
-                        runtime_id: attr.runtime_id,
-                        model_id: Some(attr.model_id),
-                        kind: EventKind::ToolResult,
-                        criticality: if is_error {
-                            Criticality::Critical
-                        } else {
-                            Criticality::Compressible
-                        },
-                        content: stored_output,
-                        created_at_ms: now_epoch_ms(),
-                    },
-                    blob.into_iter().collect(),
-                )
-                .await
-            {
-                tracing::warn!(
-                    "failed to record MCP ToolResult event for '{server_name}/{tool_name}': {}",
-                    self.redactor.redact(&err.to_string())
-                );
-            }
+            hash
         })
     }
 }

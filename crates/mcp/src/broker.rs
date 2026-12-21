@@ -22,6 +22,7 @@ use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
 use kat0_nexus_core::redaction::{EphemeralRedaction, SharedRedactor};
 use kat0_nexus_core::runtime::BoxFuture;
+use kat0_nexus_core::session::ContentHash;
 use kat0_nexus_core::traits::{McpBrokerStore, McpSessionIdentity, McpTurnContext};
 use rmcp::service::ServiceExt;
 use tokio_util::sync::CancellationToken;
@@ -84,7 +85,7 @@ impl McpPermissionPrompter for DenyOnAskPrompter {
 }
 
 /// Audit/event sink recording authorized MCP tool calls and redacted results
-/// into `Event Store` (strictly delimited as untrusted data).
+/// into the Event Store.
 pub trait ToolEventRecorder: Send + Sync {
     /// Resolves the active turn once, before policy and approval.
     fn resolve_turn(
@@ -94,16 +95,17 @@ pub trait ToolEventRecorder: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
-    /// Records an authorized MCP tool invocation and its redacted result payload.
-    fn record_tool_exchange(
-        &self,
+    /// Records an authorized invocation and its already redacted, bounded, unframed output.
+    /// Returns a hash only after the payload and its session ownership have been committed.
+    fn record_tool_exchange<'a>(
+        &'a self,
         turn: Option<McpTurnContext>,
         server_name: String,
         tool_name: String,
         redacted_args: String,
-        framed_output: String,
+        redacted_output: &'a str,
         is_error: bool,
-    ) -> BoxFuture<'_, ()>;
+    ) -> BoxFuture<'a, Option<ContentHash>>;
 }
 
 /// No-op recorder used in standalone/headless contexts without an active session.
@@ -111,16 +113,16 @@ pub trait ToolEventRecorder: Send + Sync {
 pub struct NoopToolEventRecorder;
 
 impl ToolEventRecorder for NoopToolEventRecorder {
-    fn record_tool_exchange(
-        &self,
+    fn record_tool_exchange<'a>(
+        &'a self,
         _turn: Option<McpTurnContext>,
         _server_name: String,
         _tool_name: String,
         _redacted_args: String,
-        _framed_output: String,
+        _redacted_output: &'a str,
         _is_error: bool,
-    ) -> BoxFuture<'_, ()> {
-        Box::pin(async {})
+    ) -> BoxFuture<'a, Option<ContentHash>> {
+        Box::pin(async { None })
     }
 }
 

@@ -161,3 +161,56 @@ async fn payload_access_requires_ownership_and_survives_only_the_forked_range() 
     assert!(!store.session_references_blob(fork, late_hash).await?);
     Ok(())
 }
+
+#[tokio::test]
+async fn append_tool_exchange_commits_atomically_and_rolls_back_on_error() -> TestResult {
+    let dir = TempDir::new()?;
+    let db_path = dir.path().join("exchange.db");
+    let store = AsyncSqliteStore::open(&db_path).await?;
+    let sid = SessionId::new("exchange")?;
+    store.ensure_session(sid.clone(), None, 1).await?;
+
+    let mut call = event(&sid, "mcp_call server=srv tool=op args={}".to_owned())?;
+    call.kind = EventKind::ToolCall;
+    let blob = PayloadBlob::from_bytes(b"redacted-output".to_vec(), 2);
+    let blob_hash = blob.blob_hash.clone();
+    let result = event(
+        &sid,
+        format!("preview...\n[payload_ref:{}]", blob_hash.as_str()),
+    )?;
+    store
+        .append_tool_exchange(call.clone(), result.clone(), Some(blob))
+        .await?;
+
+    let committed = store.list_events_after(sid.clone(), None).await?;
+    assert_eq!(committed.len(), 2);
+    assert_eq!(committed[0].kind, EventKind::ToolCall);
+    assert_eq!(committed[1].kind, EventKind::ToolResult);
+    assert!(
+        store
+            .session_references_blob(sid.clone(), blob_hash.clone())
+            .await?
+    );
+    assert!(store.get_payload_blob(blob_hash).await?.is_some());
+
+    Connection::open(&db_path)?.execute_batch(
+        "CREATE TRIGGER fail_result_insert BEFORE INSERT ON session_events
+         WHEN NEW.kind = 'tool_result' BEGIN SELECT RAISE(ABORT, 'inject failure'); END;",
+    )?;
+    let rolled_back_blob = PayloadBlob::from_bytes(b"rolled-back-output".to_vec(), 3);
+    let rolled_back_hash = rolled_back_blob.blob_hash.clone();
+    let err = store
+        .append_tool_exchange(call, result, Some(rolled_back_blob))
+        .await;
+    assert!(err.is_err());
+
+    let after = store.list_events_after(sid.clone(), None).await?;
+    assert_eq!(after.len(), 2);
+    assert!(
+        !store
+            .session_references_blob(sid, rolled_back_hash.clone())
+            .await?
+    );
+    assert!(store.get_payload_blob(rolled_back_hash).await?.is_none());
+    Ok(())
+}

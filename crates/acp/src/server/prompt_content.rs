@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Async workspace path canonicalization, prompt block validation, and
-//! cryptographic session nonce, and oversized text spilling helpers.
+//! session nonce generation.
 
 use std::fmt::Write as _;
 use std::io;
@@ -17,12 +17,6 @@ use kat0_nexus_core::redaction::SecretRedactor;
 use kat0_nexus_core::runtime::{
     MAX_PROMPT_IMAGES, MAX_PROMPT_RESOURCES, PromptImage, PromptResource, extract_file_uri_path,
 };
-use kat0_nexus_core::session::PayloadBlob;
-use kat0_nexus_core::text::truncate_utf8;
-use kat0_nexus_core::time::now_epoch_ms;
-
-/// Maximum UTF-8 byte length of the preview left in place of a spilled text.
-const MAX_SPILL_PREVIEW_BYTES: usize = 256;
 
 pub(super) async fn extract_prompt_content(
     blocks: &[ContentBlock],
@@ -176,18 +170,6 @@ pub(crate) async fn resolve_resource_path(path: &Path) -> io::Result<PathBuf> {
         }
     }
     Err(io::Error::from(io::ErrorKind::NotFound))
-}
-
-/// Replaces `text` longer than `max_bytes` by a preview citing a `payload_ref`,
-/// returning the payload that must be persisted along with the citing event.
-pub(crate) fn spill_large_output(text: String, max_bytes: usize) -> (String, Option<PayloadBlob>) {
-    if text.len() <= max_bytes {
-        return (text, None);
-    }
-    let preview = truncate_utf8(&text, max_bytes.min(MAX_SPILL_PREVIEW_BYTES));
-    let blob = PayloadBlob::from_bytes(text.as_bytes().to_vec(), now_epoch_ms());
-    let content = format!("{preview}...\n[payload_ref:{}]", blob.blob_hash.as_str());
-    (content, Some(blob))
 }
 
 /// Validates and canonicalizes an ACP `cwd` without blocking Tokio worker threads.

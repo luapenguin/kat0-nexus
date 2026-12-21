@@ -4,11 +4,13 @@
 
 use std::sync::atomic::Ordering;
 
+use kat0_nexus_core::config::MAX_TOOL_OUTPUT_BYTES_CAP;
 use kat0_nexus_core::mcp::format_untrusted_mcp_output;
 use kat0_nexus_core::session::ContentHash;
 use rmcp::model::{CallToolResponse, CallToolResult, ContentBlock, ErrorData};
 use serde_json::{Map, Value, json};
 
+use crate::output::redact_async;
 use crate::{RESOLVE_PAYLOAD_REF_TOOL, SESSION_RECALL_TOOL};
 
 use super::{BrokerSessionBinding, McpBrokerService};
@@ -202,14 +204,15 @@ impl McpBrokerService {
             }
         };
 
-        let raw_text = String::from_utf8_lossy(&blob.content_bytes);
-        let redacted_content = self.redact_str(&raw_text);
+        let raw_text = String::from_utf8(blob.content_bytes)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+        let redacted_content = redact_async(self.redactor.snapshot(), raw_text).await;
         // A window must fit any character, or pagination could never advance.
         let limit_cap = self
             .config
             .limits
             .max_tool_output_bytes
-            .max(MAX_UTF8_CHAR_BYTES);
+            .clamp(MAX_UTF8_CHAR_BYTES, MAX_TOOL_OUTPUT_BYTES_CAP);
         let requested_max = arguments
             .as_ref()
             .and_then(|m| m.get("max_bytes"))
