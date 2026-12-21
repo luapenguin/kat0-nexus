@@ -795,6 +795,76 @@ async fn run_command_caps_output_byte_limit_to_host_limit() -> Result<(), Box<dy
 }
 
 #[tokio::test]
+async fn mediated_command_normalizes_model_output_and_preserves_live_chunks()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::terminal_stream::{MEDIATED_TERMINAL_CONTEXT, MediatedTerminalContext};
+    use kat0_nexus_core::runtime::{TurnEvent, TurnEventSink};
+
+    let temp = tempfile::tempdir()?;
+    let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let redactor = SharedRedactor::default();
+    redactor.register("test-command-secret".into());
+    let mut config = PermissionsConfig::default();
+    config.rules.allow.push(PermissionRule::Exec {
+        id: None,
+        program: "printf".to_owned(),
+        arg_patterns: vec!["**".to_owned()],
+    });
+    let (manager, _out_rx) =
+        test_manager(store, redactor, ProtectedCredentialRoots::default(), config);
+    manager
+        .client_capabilities
+        .write()
+        .await
+        .terminal_output_meta = true;
+    let session = SessionId::new("terminal-normalization")?;
+    manager
+        .session_trusts
+        .write()
+        .await
+        .insert((session.clone(), root.clone()), TrustScope::Session);
+    let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+    let live = Arc::new(Mutex::new(String::new()));
+    let captured = Arc::clone(&live);
+    let sink: TurnEventSink = Box::new(move |event| {
+        if let TurnEvent::TerminalOutputDelta { chunk, .. } = event {
+            captured
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push_str(&chunk);
+        }
+    });
+    let output = MEDIATED_TERMINAL_CONTEXT
+        .scope(
+            MediatedTerminalContext {
+                sink: Mutex::new(sink),
+                cancelled,
+            },
+            manager.run_command(
+                session,
+                root,
+                RuntimeId::new("antigravity")?,
+                "printf".to_owned(),
+                vec![
+                    r"old\r\033[32m%s\033[0m\r\n".to_owned(),
+                    "test-command-secret".to_owned(),
+                ],
+                None,
+            ),
+        )
+        .await?;
+    assert_eq!(output.output, "[REDACTED]\n");
+    assert_eq!(
+        live.lock()
+            .map_err(|_| "live terminal lock poisoned")?
+            .as_str(),
+        "old\r\x1b[32m[REDACTED]\x1b[0m\r\n"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn step_outputs_are_not_shared_and_end_with_the_native_session()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut fixture = StepOutputFixture::new().await?;

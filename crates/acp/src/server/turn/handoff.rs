@@ -84,7 +84,11 @@ pub(super) async fn persist_handoff_event(
                 model_id: Some(model_id.to_owned()),
                 kind: EventKind::Handoff,
                 criticality: Criticality::Critical,
-                content: state.redactor.redact(&pkg.rendered),
+                content: crate::redaction::redact_async(
+                    state.redactor.snapshot(),
+                    pkg.rendered.clone(),
+                )
+                .await,
                 created_at_ms: now_ms,
             },
             degraded_blobs,

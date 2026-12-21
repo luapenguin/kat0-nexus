@@ -19,9 +19,11 @@ mod fs_bridge;
 mod mcp_bridge;
 mod payload_spill;
 mod permissions;
+mod redaction;
 mod server;
 mod session_lifecycle;
 mod subagents;
+mod terminal_output;
 mod terminal_stream;
 #[cfg(feature = "acp-unstable-v2")]
 mod unstable_v2;

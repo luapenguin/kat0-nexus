@@ -12,9 +12,8 @@ mod catalog;
 mod config;
 mod events;
 
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
@@ -29,9 +28,8 @@ use kat0_nexus_core::mcp::McpServerInjection;
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
 use kat0_nexus_core::redaction::WireTracer;
 use kat0_nexus_core::runtime::{
-    BoxFuture, ConfirmedSessionConfig, MediatedCommandOutput, NativeSessionHandle, PromptInput,
-    RuntimeAdapter, RuntimeCapabilities, RuntimeCatalog, SessionConfigRequest, TurnEventSink,
-    TurnOutcome,
+    BoxFuture, ConfirmedSessionConfig, NativeSessionHandle, PromptInput, RuntimeAdapter,
+    RuntimeCapabilities, RuntimeCatalog, SessionConfigRequest, TurnEventSink, TurnOutcome,
 };
 use kat0_nexus_core::session::{RuntimeId, SessionId};
 use kat0_nexus_core::time::now_epoch_ms;
@@ -46,7 +44,7 @@ use crate::adapters::common::{
 use crate::jsonrpc::{ChildJsonRpcClient, ChildJsonRpcSpawn, ChildStdinHandle, TurnTimeouts};
 use crate::supervisor::DEFAULT_SHUTDOWN_GRACE;
 
-use self::callbacks::{AcpCallbackContext, handle_acp_client_callback};
+use self::callbacks::{AcpCallbackContext, TerminalCache, handle_acp_client_callback};
 use self::catalog::{parse_acp_session_models, parse_init_capabilities, resolve_default_mode};
 use self::config::{
     AppliedAcpSessionConfig, apply_acp_session_config, parse_acp_config_snapshot,
@@ -390,9 +388,7 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                 let workspace_root = input.workspace_root.clone();
                 let runtime_id = self.runtime_id.clone();
                 let mediator = input.host_mediator.clone();
-                let terminals: Arc<Mutex<HashMap<String, MediatedCommandOutput>>> =
-                    Arc::new(Mutex::new(HashMap::new()));
-                let next_term_seq = Arc::new(AtomicU64::new(1));
+                let terminals = Arc::new(Mutex::new(TerminalCache::default()));
 
                 let mut accumulated = String::new();
                 let callback_started = AtomicBool::new(false);
@@ -417,7 +413,6 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                                     runtime_id: runtime_id.clone(),
                                     mediator: mediator.clone(),
                                     terminals: Arc::clone(&terminals),
-                                    next_term_seq: Arc::clone(&next_term_seq),
                                 },
                                 req_method,
                                 req_params,

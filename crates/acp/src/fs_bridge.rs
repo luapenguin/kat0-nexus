@@ -32,6 +32,7 @@ use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
 use crate::mcp_bridge::OutboundClientRpc;
+use crate::redaction::redact_async;
 
 const CLIENT_FS_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -89,7 +90,7 @@ impl ClientFsDelegate for ClientFsBridge {
                 "sessionId": session_id.as_str(),
                 "path": resolved,
             });
-            let resp = self
+            let mut resp = self
                 .rpc
                 .send_request("fs/read_text_file", params, CLIENT_FS_TIMEOUT)
                 .await
@@ -99,11 +100,18 @@ impl ClientFsDelegate for ClientFsBridge {
                     ))
                 })?;
 
-            let content = resp.get("content").and_then(Value::as_str).ok_or_else(|| {
-                CoreError::Runtime(
-                    "client fs/read_text_file response missing string 'content'".to_owned(),
-                )
-            })?;
+            let content = resp
+                .get_mut("content")
+                .map(Value::take)
+                .and_then(|value| match value {
+                    Value::String(content) => Some(content),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    CoreError::Runtime(
+                        "client fs/read_text_file response missing string 'content'".to_owned(),
+                    )
+                })?;
 
             if content.len() > self.limits.max_tool_output_bytes {
                 return Err(CoreError::BudgetExceeded {
@@ -112,7 +120,7 @@ impl ClientFsDelegate for ClientFsBridge {
                 });
             }
 
-            Ok(Some(self.redactor.redact(content)))
+            Ok(Some(redact_async(self.redactor.snapshot(), content).await))
         })
     }
 

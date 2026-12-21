@@ -21,6 +21,8 @@ use kat0_nexus_core::unicode::{
 use kat0_nexus_runtimes::{DEFAULT_COMMAND_TIMEOUT, WorkspaceSandbox};
 use serde_json::Value;
 
+use crate::redaction::redact_async;
+use crate::terminal_output::normalize_for_model;
 use crate::terminal_stream::{LiveTerminalRunParams, run_sandbox_command_with_live_terminal};
 
 use super::WorkspacePermissionManager;
@@ -129,7 +131,7 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
             .await
             .map_err(|err| CoreError::Runtime(format!("sandbox read task failed: {err}")))??;
 
-            Ok(self.redactor.redact(&raw))
+            Ok(redact_async(self.redactor.snapshot(), raw).await)
         })
     }
 
@@ -219,7 +221,8 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
             let redactor = self.redactor.snapshot();
 
             let host_limit = self.limits.max_tool_output_bytes;
-            run_sandbox_command_with_live_terminal(LiveTerminalRunParams {
+            let max_output_bytes = output_byte_limit.unwrap_or(host_limit).min(host_limit);
+            let output = run_sandbox_command_with_live_terminal(LiveTerminalRunParams {
                 caps,
                 workspace_root: &workspace_root,
                 call_id: &call_id,
@@ -227,11 +230,18 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                 command: &command,
                 args: &args,
                 timeout: DEFAULT_COMMAND_TIMEOUT,
-                max_output_bytes: output_byte_limit.unwrap_or(host_limit).min(host_limit),
+                max_output_bytes,
                 suffix_only: output_byte_limit.is_some(),
                 redactor: &redactor,
             })
-            .await
+            .await?;
+            Ok(normalize_for_model(
+                output,
+                redactor,
+                max_output_bytes,
+                output_byte_limit.is_some(),
+            )
+            .await)
         })
     }
 
