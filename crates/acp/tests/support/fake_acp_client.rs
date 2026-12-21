@@ -826,6 +826,7 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
                         runtime_id.clone(),
                         cmd,
                         args,
+                        None,
                     )
                     .await?;
                 fs_suffix.push_str(&format!(" | cmd_out={}", out.output.trim()));

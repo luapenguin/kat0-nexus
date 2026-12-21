@@ -174,11 +174,7 @@ async fn full_acp_lifecycle_unified_catalog_switch_replay_and_eof_shutdown()
                 .as_str()
                 .is_some_and(|t| t.contains("[kat0-nexus] active: codex · gpt-5.3-codex"))
     }));
-    let text1 = updates1
-        .iter()
-        .find(|u| u["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
-        .and_then(|u| u["params"]["update"]["content"]["text"].as_str())
-        .ok_or("missing agent_message_chunk text")?;
+    let text1 = super::streaming::streamed_text(&updates1, "agent_message_chunk");
     assert!(text1.contains("CODEX[gpt-5.3-codex|low]"));
     assert!(!text1.contains("tok_secret_never_leak"));
     assert!(text1.contains("[REDACTED]"));
@@ -261,11 +257,7 @@ async fn full_acp_lifecycle_unified_catalog_switch_replay_and_eof_shutdown()
                     )
                 })
     }));
-    let text2 = updates2
-        .iter()
-        .find(|u| u["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
-        .and_then(|u| u["params"]["update"]["content"]["text"].as_str())
-        .ok_or("missing agy agent_message_chunk")?;
+    let text2 = super::streaming::streamed_text(&updates2, "agent_message_chunk");
     assert!(text2.contains("AGY[gemini-3-pro|deep]: continue task"));
 
     let unrelated = TempDir::new()?;

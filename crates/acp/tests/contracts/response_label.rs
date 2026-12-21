@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use kat0_nexus_core::config::NexusConfig;
 use kat0_nexus_core::redaction::SecretRedactor;
-use kat0_nexus_core::runtime::{RuntimeAdapter, TurnEvent};
+use kat0_nexus_core::runtime::{RuntimeAdapter, ToolCallEventKind, ToolCallEventStatus, TurnEvent};
 use kat0_nexus_core::session::{
     Criticality, EventKind, RuntimeId, SessionEvent, SessionId, TurnId, TurnState,
 };
@@ -16,7 +16,9 @@ use kat0_nexus_store::AsyncSqliteStore;
 use serde_json::json;
 use tempfile::TempDir;
 
-use super::streaming::{new_session, prompt, run_scripted_turn, streamed_text};
+use super::streaming::{
+    new_session, prompt, run_scripted_turn, scripted_turn_updates, streamed_text,
+};
 use crate::support::fake_acp_client::{ClientProfile, FakeAcpClient, TestResult};
 use crate::support::mock_runtime::{
     MockRuntimeAdapter, build_multi_runtime_adapters, build_test_server,
@@ -192,12 +194,76 @@ async fn retried_turn_shows_one_label_and_local_commands_show_none() -> TestResu
 async fn turns_without_visible_text_have_no_label() -> TestResult<()> {
     for (script, expected) in [
         (vec![TurnEvent::PlanUpdated(Vec::new())], ""),
-        (vec![TurnEvent::ThoughtDelta("thinking".to_owned())], ""),
+        (vec![TurnEvent::ThoughtDelta(" \n".to_owned())], ""),
         (vec![TurnEvent::TextDelta(" \n".to_owned())], " \n"),
     ] {
         let (_, reply, _) =
             run_scripted_turn(script, TurnState::Completed, SecretRedactor::new()).await?;
         assert_eq!(reply, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn label_tracks_the_first_visible_activity() -> TestResult<()> {
+    let thought = || TurnEvent::ThoughtDelta("thinking".to_owned());
+    let tool = || TurnEvent::ToolCallStarted {
+        call_id: "tool-1".to_owned(),
+        title: "Inspect project".to_owned(),
+        kind: ToolCallEventKind::Read,
+        status: ToolCallEventStatus::InProgress,
+        locations: Vec::new(),
+        diff: None,
+    };
+    for (script, state, announce, first_activity) in [
+        (
+            vec![thought(), tool(), TurnEvent::TextDelta("done".to_owned())],
+            TurnState::Completed,
+            true,
+            "agent_thought_chunk",
+        ),
+        (
+            vec![thought()],
+            TurnState::Failed,
+            true,
+            "agent_thought_chunk",
+        ),
+        (vec![tool()], TurnState::Failed, true, "tool_call"),
+        (
+            vec![thought(), tool(), TurnEvent::TextDelta("done".to_owned())],
+            TurnState::Completed,
+            false,
+            "agent_thought_chunk",
+        ),
+    ] {
+        let mut config = NexusConfig::default();
+        config.session.announce_active_model = announce;
+        let (_, frames) =
+            scripted_turn_updates(script, state, SecretRedactor::new(), config).await?;
+        let updates: Vec<_> = frames
+            .iter()
+            .map(|frame| &frame["params"]["update"])
+            .collect();
+        let labels: Vec<_> = updates
+            .iter()
+            .enumerate()
+            .filter(|(_, update)| update["content"]["text"] == CODEX)
+            .map(|(index, _)| index)
+            .collect();
+        let activity = updates
+            .iter()
+            .position(|update| {
+                update["sessionUpdate"] == first_activity
+                    && (first_activity != "agent_thought_chunk"
+                        || update["content"]["text"] == "thinking")
+            })
+            .ok_or("missing activity")?;
+        if announce {
+            assert_eq!(labels.len(), 1, "{updates:?}");
+            assert!(labels[0] < activity);
+        } else {
+            assert!(labels.is_empty(), "{updates:?}");
+        }
     }
     Ok(())
 }

@@ -717,6 +717,7 @@ async fn bidirectional_proxy_approver_mediates_codex_and_antigravity_callbacks()
             _runtime_id: RuntimeId,
             command: String,
             args: Vec<String>,
+            _output_byte_limit: Option<usize>,
         ) -> BoxFuture<'_, Result<MediatedCommandOutput, CoreError>> {
             let eval = self.evaluator.evaluate(
                 &workspace_root,

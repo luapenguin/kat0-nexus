@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod adapters;
+mod command_capture;
 pub mod jsonrpc;
 #[cfg(all(test, unix))]
 mod jsonrpc_tests;
@@ -22,7 +23,7 @@ mod workspace;
 pub use registry::{
     AgentRegistry, DiscoveryFailure, DiscoveryFailureKind, RuntimeCatalogEntry, UnifiedCatalog,
 };
-pub use sandbox::{DEFAULT_COMMAND_TIMEOUT, WorkspaceSandbox};
+pub use sandbox::{CommandCaptureOptions, DEFAULT_COMMAND_TIMEOUT, WorkspaceSandbox};
 pub use workspace::{capture_workspace_snapshot, resolve_linked_git_worktree};
 
 use std::io::ErrorKind;

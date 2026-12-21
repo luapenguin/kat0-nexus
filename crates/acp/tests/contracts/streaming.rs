@@ -135,9 +135,23 @@ pub(super) async fn run_scripted_turn(
     state: TurnState,
     redactor: SecretRedactor,
 ) -> TestResult<(Value, String, String)> {
+    let (response, updates) =
+        scripted_turn_updates(script, state, redactor, NexusConfig::default()).await?;
+    let reply = streamed_text(&updates, "agent_message_chunk");
+    let thoughts = streamed_text(&updates, "agent_thought_chunk");
+    Ok((response, reply, thoughts))
+}
+
+/// Runs a scripted turn and returns its frames in delivery order.
+pub(super) async fn scripted_turn_updates(
+    script: Vec<TurnEvent>,
+    state: TurnState,
+    redactor: SecretRedactor,
+    config: NexusConfig,
+) -> TestResult<(Value, Vec<Value>)> {
     let adapter = Arc::new(BurstAdapter::new(script, state)?);
     let server = build_test_server(
-        NexusConfig::default(),
+        config,
         AsyncSqliteStore::open_in_memory().await?,
         vec![adapter as Arc<dyn RuntimeAdapter>],
         redactor,
@@ -148,12 +162,9 @@ pub(super) async fn run_scripted_turn(
     client.initialize().await?;
     let workspace = TempDir::new()?;
     let session_id = new_session(&mut client, &workspace).await?;
-    let (response, updates) = prompt(&mut client, &session_id, "stream").await?;
+    let result = prompt(&mut client, &session_id, "stream").await?;
     client.close_and_join().await?;
-
-    let reply = streamed_text(&updates, "agent_message_chunk");
-    let thoughts = streamed_text(&updates, "agent_thought_chunk");
-    Ok((response, reply, thoughts))
+    Ok(result)
 }
 
 pub(super) async fn new_session(

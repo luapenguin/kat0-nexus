@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 
 use agent_client_protocol::v1::schema::{
     ContentBlock, ContentChunk, SessionId as AcpSessionId, SessionNotification, SessionUpdate,
-    TextContent,
+    TextContent, ToolCall,
 };
 use kat0_nexus_core::config::PayloadLimits;
 use kat0_nexus_core::jsonrpc::{ERR_INTERNAL, JsonRpcError, build_notification};
@@ -147,34 +147,38 @@ impl Outbox {
         if !state.accepts_input() {
             return;
         }
-        match stream {
-            TextStream::Message => {
-                let safe = state.message_redactor.push_chunk(delta);
-                self.enqueue_message(&mut state, safe);
-            }
-            TextStream::Thought => {
-                let safe = state.thought_redactor.push_chunk(delta);
-                self.enqueue_text(&mut state, stream, &safe);
-            }
+        if has_visible_text(delta) {
+            self.enqueue_label(&mut state);
         }
-    }
-
-    /// Enqueues redacted reply text, preceded by the label on its first visible part.
-    fn enqueue_message(&self, state: &mut OutboxState, safe: String) {
-        if !self.label.is_pending() {
-            self.enqueue_text(state, TextStream::Message, &safe);
-            return;
-        }
-        if !has_visible_text(&safe) {
+        let safe = match stream {
+            TextStream::Message => state.message_redactor.push_chunk(delta),
+            TextStream::Thought => state.thought_redactor.push_chunk(delta),
+        };
+        if matches!(stream, TextStream::Message) && self.label.is_pending() {
             if state.reserve_pending(safe.len()) {
                 state.leading_blank.push_str(&safe);
             }
-            return;
+        } else {
+            self.enqueue_text(&mut state, stream, &safe);
         }
-        let mut text = self.label.take().unwrap_or_default();
-        text.push_str(&state.take_leading_blank());
-        text.push_str(&safe);
-        self.enqueue_text(state, TextStream::Message, &text);
+    }
+
+    fn enqueue_label(&self, state: &mut OutboxState) {
+        if let Some(label) = self.label.take() {
+            let mut remaining = label.as_str();
+            while !remaining.is_empty() {
+                let (head, tail) = split_at_boundary(remaining, self.max_text_bytes);
+                let Some(frame) = self.render_text(TextStream::Message, head) else {
+                    break;
+                };
+                if !self.enqueue_frame(state, frame) {
+                    break;
+                }
+                remaining = tail;
+            }
+            let blank = state.take_leading_blank();
+            self.enqueue_text(state, TextStream::Message, &blank);
+        }
     }
 
     /// Enqueues an already redacted `session/update` notification.
@@ -183,10 +187,14 @@ impl Outbox {
     /// outbox is finished, closed, or exceeded [`MAX_PENDING_BYTES`].
     pub(super) fn push_frame(&self, frame: Value) -> bool {
         let mut state = self.lock();
+        self.enqueue_frame(&mut state, frame)
+    }
+
+    fn enqueue_frame(&self, state: &mut OutboxState, frame: Value) -> bool {
         if !state.accepts_input() {
             return false;
         }
-        let Some(frame) = self.send_if_idle(&mut state, frame) else {
+        let Some(frame) = self.send_if_idle(state, frame) else {
             return state.failure.is_none();
         };
         let bytes = frame.to_string().len();
@@ -254,6 +262,19 @@ impl Outbox {
     pub(super) fn push_update(&self, update: SessionUpdate) -> bool {
         self.render_update(update, false)
             .is_some_and(|frame| self.push_frame(frame))
+    }
+
+    /// Sends the label before an admitted tool start.
+    pub(super) fn push_tool_start(&self, update: ToolCall) -> bool {
+        let Some(frame) = self.render_update(SessionUpdate::ToolCall(update), false) else {
+            return false;
+        };
+        let mut state = self.lock();
+        if !state.accepts_input() {
+            return false;
+        }
+        self.enqueue_label(&mut state);
+        self.enqueue_frame(&mut state, frame)
     }
 
     fn enqueue_text(&self, state: &mut OutboxState, stream: TextStream, mut text: &str) {
@@ -453,11 +474,11 @@ impl TurnDelivery {
                 self.outbox
                     .enqueue_text(&mut state, TextStream::Thought, &thought);
                 let message = state.message_redactor.finish();
-                self.outbox.enqueue_message(&mut state, message);
-                // A reply without visible text is delivered as is, without a label.
                 let blank = state.take_leading_blank();
-                self.outbox
-                    .enqueue_text(&mut state, TextStream::Message, &blank);
+                for text in [&blank, &message] {
+                    self.outbox
+                        .enqueue_text(&mut state, TextStream::Message, text);
+                }
             }
             state.finished = true;
         }
@@ -632,7 +653,6 @@ mod tests {
             let label = PendingLabel::new("L\n\n".to_owned());
             let (delivery, out_rx) = labeled_delivery(64, label.clone())?;
             let outbox = delivery.outbox();
-            outbox.push_text(TextStream::Thought, "thinking ");
             for delta in deltas {
                 outbox.push_text(TextStream::Message, delta);
             }
@@ -651,8 +671,10 @@ mod tests {
             retry.outbox().push_text(TextStream::Message, "again");
             let (finished, frames) = tokio::join!(retry.finish(), received(out_rx));
             assert_eq!(finished, Ok(()));
-            let text: String = frames.iter().map(|frame| &frame[2..]).collect();
-            assert_eq!(text.starts_with("L\n\n"), !was_shown);
+            assert_eq!(
+                frames.first().is_some_and(|frame| frame == "M:L\n\n"),
+                !was_shown
+            );
         }
         Ok(())
     }

@@ -23,7 +23,7 @@ use kat0_nexus_core::runtime::{
     MediatedCommandOutput, ToolCallEventKind, ToolCallEventStatus, TurnEvent, TurnEventSink,
 };
 use kat0_nexus_core::session::SessionId;
-use kat0_nexus_runtimes::WorkspaceSandbox;
+use kat0_nexus_runtimes::{CommandCaptureOptions, WorkspaceSandbox};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
@@ -326,6 +326,8 @@ pub(crate) struct LiveTerminalRunParams<'a> {
     pub(crate) args: &'a [String],
     pub(crate) timeout: Duration,
     pub(crate) max_output_bytes: usize,
+    pub(crate) suffix_only: bool,
+    pub(crate) redactor: &'a SecretRedactor,
 }
 
 /// Executes an authorized command strictly inside [`WorkspaceSandbox`] while
@@ -353,19 +355,27 @@ pub(crate) async fn run_sandbox_command_with_live_terminal(
         args,
         timeout,
         max_output_bytes,
+        suffix_only,
+        redactor,
         ..
     } = params;
-    if !stream_output {
-        return WorkspaceSandbox::run_command_until(
+    let run = |chunk_tx| {
+        WorkspaceSandbox::run_command_until(
             workspace_root,
             command,
             args,
             timeout,
-            max_output_bytes,
-            None,
+            CommandCaptureOptions {
+                max_bytes: max_output_bytes,
+                suffix_only,
+                redactor,
+                chunk_tx,
+            },
             cancelled,
         )
-        .await;
+    };
+    if !stream_output {
+        return run(None).await;
     }
 
     emit_mediated_event(TurnEvent::ToolCallStarted {
@@ -391,18 +401,7 @@ pub(crate) async fn run_sandbox_command_with_live_terminal(
             });
         }
     };
-    let (run_result, ()) = tokio::join!(
-        WorkspaceSandbox::run_command_until(
-            workspace_root,
-            command,
-            args,
-            timeout,
-            max_output_bytes,
-            Some(chunk_tx),
-            cancelled,
-        ),
-        forward_chunks,
-    );
+    let (run_result, ()) = tokio::join!(run(Some(chunk_tx)), forward_chunks);
 
     let (exit_code, truncated) = match &run_result {
         Ok(out) => (out.exit_code, out.truncated),
@@ -487,6 +486,7 @@ mod tests {
             "-c".to_owned(),
             r#"printf '%s\n' "$$"; exec /bin/sleep 30"#.to_owned(),
         ];
+        let redactor = SecretRedactor::new();
         let command = MEDIATED_TERMINAL_CONTEXT.scope(
             MediatedTerminalContext {
                 sink: Mutex::new(sink),
@@ -504,6 +504,8 @@ mod tests {
                 args: &args,
                 timeout: Duration::from_secs(30),
                 max_output_bytes: 1024,
+                suffix_only: false,
+                redactor: &redactor,
             }),
         );
         let (result, pid) = tokio::time::timeout(Duration::from_secs(10), async {
