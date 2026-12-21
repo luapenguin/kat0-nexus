@@ -692,7 +692,8 @@ pub(crate) async fn maybe_auto_title_session(
     }
 
     let redactor = state.redactor.snapshot();
-    let redacted_prompt = redactor.redact(prompt_text);
+    let redacted_prompt =
+        crate::redaction::redact_async(Arc::clone(&redactor), prompt_text.to_owned()).await;
     let Some(title) = SessionTitle::from_prompt(&redacted_prompt) else {
         return;
     };

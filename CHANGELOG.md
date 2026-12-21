@@ -4,7 +4,12 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-21
+
 ### Changed
+- Fit handoff references in linear time while preserving their order and exact framing.
+- Offload redaction of large ACP payloads and evict completed Antigravity terminal entries in insertion order.
+- Remove ANSI control sequences and resolve carriage returns in mediated command output sent to the runtime. Zed continues to receive the live redacted stream.
 - Allow up to 16 concurrent requests per local STDIO MCP server and reuse indexed metadata for tool search and lookup.
 - Return a 4 KiB preview and a session-scoped payload reference for successful MCP outputs above 16 KiB when local storage confirms the write.
 - Compact complete JSON objects and arrays in MCP tool results and progressive discovery responses.

@@ -142,6 +142,66 @@ fn incremental_handoff_snapshot_preserves_critical_blocks_and_deduplicates()
 }
 
 #[test]
+fn many_references_fit_with_one_render_and_match_the_previous_bytes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let refs = (0..72)
+        .map(|index| {
+            let tail = ["é", "🚀/", "last word", " \t\r\n", "123"][index % 5];
+            let preview = format!("output {index} {}{tail}", "</unsafe>".repeat(24));
+            ToolOutputRef {
+                blob_hash: ContentHash::from_bytes(preview.as_bytes()),
+                byte_len: preview.len(),
+                preview,
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut lines = refs
+        .iter()
+        .map(|reference| {
+            format!(
+                "- [payload_ref:{}] ({} bytes): {}",
+                reference.blob_hash.as_str(),
+                reference.byte_len,
+                reference.preview
+            )
+        })
+        .collect::<Vec<_>>();
+    let nonce = "many-refs-fixed-nonce";
+    let root = Root {
+        mode: "reconstructed",
+        nonce,
+    };
+    let section = Section::ToolOutputRefs;
+    let budget = count_tokens(&root.render(&[], true))
+        + section.envelope_tokens(nonce)
+        + lines
+            .iter()
+            .map(|line| count_tokens(line) + 1)
+            .sum::<usize>();
+    // Baseline stage 0 admitted these lines by their original cost, then
+    // rebuilt the whole document after dropping each neutralized row.
+    let expected = loop {
+        let candidate = root.render(&[&section.render(nonce, &lines)], false);
+        if count_tokens(&candidate) <= budget {
+            break candidate;
+        }
+        assert!(lines.pop().is_some());
+    };
+    assert!(lines.len() + 1 < refs.len());
+    envelope::ROOT_RENDERS.with(|count| count.set(0));
+    let pkg = HandoffBuilder::new(TokenBudget::new(budget)?, true).build_with_nonce(
+        handoff_input(&[], &[], &refs)?,
+        &NoopCompressor,
+        nonce,
+    );
+    assert_eq!(envelope::ROOT_RENDERS.with(std::cell::Cell::get), 1);
+    assert_eq!(pkg.rendered.as_bytes(), expected.as_bytes());
+    assert_eq!(pkg.estimated_final_tokens, count_tokens(&expected));
+    assert!(!pkg.critical_overflow);
+    Ok(())
+}
+
+#[test]
 fn falls_back_safely_and_reconstructs_when_checkpoint_is_absent()
 -> Result<(), Box<dyn std::error::Error>> {
     let events = vec![

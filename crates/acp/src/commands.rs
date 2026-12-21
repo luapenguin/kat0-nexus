@@ -154,7 +154,7 @@ pub(crate) async fn execute_local_command(
         ),
     };
 
-    let safe_body = state.redactor.redact(&body);
+    let safe_body = crate::redaction::redact_async(state.redactor.snapshot(), body).await;
     let notif = SessionNotification::new(
         AcpSessionId::new(session_id.as_str()),
         SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(

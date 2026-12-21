@@ -11,6 +11,11 @@ use kat0_nexus_core::framing::neutralize_closing_tags;
 
 use crate::count_tokens;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static ROOT_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Sections of a handoff document, in rendering order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Section {
@@ -53,21 +58,39 @@ impl Section {
         if lines.is_empty() {
             return String::new();
         }
-        let (tag, attributes) = (self.tag(), self.attributes());
-        let mut out = format!("<{tag} {attributes} nonce=\"{nonce}\">\n");
-        for line in lines {
-            out.push_str(&neutralize_closing_tags(line.as_ref()));
-            out.push('\n');
-        }
-        out.push_str("</");
-        out.push_str(tag);
-        out.push_str(">\n");
+        self.render_body(nonce, |out| {
+            for line in lines {
+                out.push_str(&neutralize_closing_tags(line.as_ref()));
+                out.push('\n');
+            }
+        })
+    }
+
+    /// Adds delimiters to a body whose lines are already neutralized.
+    pub(super) fn render_body(self, nonce: &str, write_body: impl FnOnce(&mut String)) -> String {
+        let mut out = self.opening(nonce);
+        write_body(&mut out);
+        out.push_str(&self.closing());
         out
     }
 
-    /// Token cost of the section delimiters alone.
+    /// Budget reserved for the delimiters and an empty body line.
     pub(super) fn envelope_tokens(self, nonce: &str) -> usize {
         count_tokens(&self.render(nonce, &[""]))
+    }
+
+    /// Exact delimiter cost when the body starts with a reference line.
+    pub(super) fn reference_delimiter_tokens(self, nonce: &str) -> usize {
+        count_tokens(&self.opening(nonce)) + count_tokens(&self.closing())
+    }
+
+    fn opening(self, nonce: &str) -> String {
+        let (tag, attributes) = (self.tag(), self.attributes());
+        format!("<{tag} {attributes} nonce=\"{nonce}\">\n")
+    }
+
+    fn closing(self) -> String {
+        format!("</{}>\n", self.tag())
     }
 }
 
@@ -79,26 +102,37 @@ pub(super) struct Root<'a> {
 }
 
 impl Root<'_> {
-    /// Wraps already rendered `sections` into the final document.
-    ///
-    /// `narrative_omitted` signals, without spending a whole section, that the
-    /// recent narrative did not fit at all.
-    pub(super) fn render(self, sections: &[&str], narrative_omitted: bool) -> String {
+    const CLOSING: &str = "</nexus_handoff>";
+
+    fn opening(self, narrative_omitted: bool) -> String {
         let Self { mode, nonce } = self;
         let omission = if narrative_omitted {
             " earlier_narrative=\"omitted; use session_recall\""
         } else {
             ""
         };
+        format!("<nexus_handoff mode=\"{mode}\" nonce=\"{nonce}\"{omission}>\n")
+    }
+
+    /// Exact root delimiter cost because every section starts with `<` after a newline.
+    pub(super) fn envelope_tokens(self, narrative_omitted: bool) -> usize {
+        count_tokens(&self.opening(narrative_omitted)) + count_tokens(Self::CLOSING)
+    }
+
+    /// Wraps already rendered `sections` into the final document.
+    ///
+    /// `narrative_omitted` signals, without spending a whole section, that the
+    /// recent narrative did not fit at all.
+    pub(super) fn render(self, sections: &[&str], narrative_omitted: bool) -> String {
+        #[cfg(test)]
+        ROOT_RENDERS.with(|count| count.set(count.get() + 1));
         let body_len: usize = sections.iter().map(|section| section.len()).sum();
         let mut out = String::with_capacity(body_len.saturating_add(160));
-        out.push_str(&format!(
-            "<nexus_handoff mode=\"{mode}\" nonce=\"{nonce}\"{omission}>\n"
-        ));
+        out.push_str(&self.opening(narrative_omitted));
         for section in sections {
             out.push_str(section);
         }
-        out.push_str("</nexus_handoff>");
+        out.push_str(Self::CLOSING);
         out
     }
 }

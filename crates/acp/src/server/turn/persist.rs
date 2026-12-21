@@ -30,6 +30,7 @@ use super::super::state::ServerState;
 use super::reserve::PromptPayload;
 use super::sink::{MAX_COMPACT_PREVIEW_BYTES, TurnActivityTracker};
 use crate::payload_spill::spill_large_output;
+use crate::redaction::redact_async;
 
 /// Embedded text resources larger than this threshold are spilled to
 /// `payload_blobs` (`blake3`) when persisting `UserPrompt` in `session_events`.
@@ -83,7 +84,8 @@ pub(super) async fn capture_and_record_workspace_drift(
     };
 
     if drifted {
-        let diff_summary = state.redactor.redact(&effective_snap.render_summary());
+        let diff_summary =
+            redact_async(state.redactor.snapshot(), effective_snap.render_summary()).await;
         state
             .store
             .append_event(NewSessionEvent {
@@ -154,7 +156,7 @@ pub(super) async fn persist_user_prompt_with_attachments(
         }
     }
 
-    let redacted_prompt = state.redactor.redact(&payload.text);
+    let redacted_prompt = redact_async(state.redactor.snapshot(), payload.text.clone()).await;
     let stored_prompt_content = if attachment_refs.is_empty() {
         redacted_prompt
     } else if redacted_prompt.trim().is_empty() {
@@ -191,7 +193,7 @@ pub(super) struct TurnOutcomePersistence<'a> {
     pub(super) user_prompt_event: &'a SessionEvent,
     pub(super) outcome: &'a TurnOutcome,
     pub(super) activity: &'a TurnActivityTracker,
-    pub(super) turn_redactor: &'a SecretRedactor,
+    pub(super) turn_redactor: &'a Arc<SecretRedactor>,
 }
 
 pub(super) async fn persist_turn_outcomes(
@@ -210,7 +212,8 @@ pub(super) async fn persist_turn_outcomes(
     } = req;
     let mut last_event_id = user_prompt_event.event_id;
     if !outcome.final_text.is_empty() {
-        let redacted_reply = turn_redactor.redact(&outcome.final_text);
+        let redacted_reply =
+            redact_async(Arc::clone(turn_redactor), outcome.final_text.clone()).await;
         let (stored_content, blob) =
             spill_large_output(redacted_reply, state.config.limits.max_tool_output_bytes);
         let assistant_event = state
@@ -235,7 +238,7 @@ pub(super) async fn persist_turn_outcomes(
 
     let snapshot = activity.snapshot();
     if let Some((summary_text, had_failure)) = snapshot.render_tool_summary() {
-        let redacted_summary = turn_redactor.redact(&summary_text);
+        let redacted_summary = redact_async(Arc::clone(turn_redactor), summary_text).await;
         let tool_summary_event = state
             .store
             .append_event(NewSessionEvent {

@@ -155,34 +155,35 @@ impl HandoffBuilder {
             .collect();
         let directives = Section::UserDirectives.render(nonce, &delta.directives);
         let tasks = Section::TaskState.render(nonce, &task_lines);
-        let verbatim_tokens = count_tokens(&root.render(&[&directives, &tasks], true));
+        let directives_and_tasks = count_tokens(&directives) + count_tokens(&tasks);
+        let omitted_root_tokens = root.envelope_tokens(true);
+        let verbatim_tokens = omitted_root_tokens + directives_and_tasks;
 
         // Critical ceiling: diffs degrade first, failure summaries last.
         let mut degraded_payloads = Vec::new();
-        let render_critical = |delta: &Delta| {
-            let workspace = Section::WorkspaceDiff.render(nonce, delta.workspace.lines());
-            let failures = Section::ToolFailures.render(nonce, delta.failures.lines());
-            let tokens = verbatim_tokens
-                .saturating_add(count_tokens(&workspace))
-                .saturating_add(count_tokens(&failures));
-            (workspace, failures, tokens)
-        };
-        let (mut workspace, mut failures, mut fixed_tokens) = render_critical(&delta);
-        for section in [Section::WorkspaceDiff, Section::ToolFailures] {
-            let excess = fixed_tokens.saturating_sub(max_tokens);
-            if excess == 0 {
-                break;
-            }
-            let blocks = if section == Section::WorkspaceDiff {
-                &mut delta.workspace
-            } else {
-                &mut delta.failures
-            };
-            if let Some(payload) = blocks.degrade_oldest(excess) {
-                degraded_payloads.push(payload);
-                (workspace, failures, fixed_tokens) = render_critical(&delta);
-            }
+        let mut workspace = Section::WorkspaceDiff.render(nonce, delta.workspace.lines());
+        let mut failures = Section::ToolFailures.render(nonce, delta.failures.lines());
+        let mut workspace_tokens = count_tokens(&workspace);
+        let mut failure_tokens = count_tokens(&failures);
+        let excess =
+            (verbatim_tokens + workspace_tokens + failure_tokens).saturating_sub(max_tokens);
+        if excess > 0
+            && let Some(payload) = delta.workspace.degrade_oldest(excess)
+        {
+            degraded_payloads.push(payload);
+            workspace = Section::WorkspaceDiff.render(nonce, delta.workspace.lines());
+            workspace_tokens = count_tokens(&workspace);
         }
+        let excess =
+            (verbatim_tokens + workspace_tokens + failure_tokens).saturating_sub(max_tokens);
+        if excess > 0
+            && let Some(payload) = delta.failures.degrade_oldest(excess)
+        {
+            degraded_payloads.push(payload);
+            failures = Section::ToolFailures.render(nonce, delta.failures.lines());
+            failure_tokens = count_tokens(&failures);
+        }
+        let fixed_tokens = verbatim_tokens + workspace_tokens + failure_tokens;
         let remaining = max_tokens.saturating_sub(fixed_tokens);
 
         // Reserve a retrieval quota (~20%, at least 128 tokens) so the narrative
@@ -216,8 +217,9 @@ impl HandoffBuilder {
                     .map(|block| block.event_id),
             )
             .collect();
+        let mut narrative_tokens = count_tokens(&narrative);
         let refs_budget = remaining
-            .saturating_sub(count_tokens(&narrative))
+            .saturating_sub(narrative_tokens)
             .saturating_sub(Section::ToolOutputRefs.envelope_tokens(nonce));
         let mut ref_lines = collect_tool_and_fts_refs(
             input.tool_output_refs,
@@ -226,10 +228,36 @@ impl HandoffBuilder {
             refs_budget,
         );
 
-        // Token counts are not strictly additive: drop optional content until the
-        // assembled document really fits.
+        // Every section starts with '<' after a newline, an o200k_base
+        // pre-tokenization boundary. Sum component costs before rendering, drop
+        // references from the end before reducing the narrative, and verify the
+        // rendered document once against `max_tokens`.
+        let normal_root_tokens = root.envelope_tokens(false);
+        let fixed_body_tokens = fixed_tokens.saturating_sub(omitted_root_tokens);
+        let ref_delimiter_tokens = Section::ToolOutputRefs.reference_delimiter_tokens(nonce);
         let (rendered, estimated_final_tokens) = loop {
-            let refs = Section::ToolOutputRefs.render(nonce, &ref_lines);
+            let omitted = !delta.narrative.is_empty() && narrative.is_empty();
+            let root_tokens = if omitted {
+                omitted_root_tokens
+            } else {
+                normal_root_tokens
+            };
+            let without_refs = root_tokens + fixed_body_tokens + narrative_tokens;
+            ref_lines.fit(
+                max_tokens.saturating_sub(without_refs),
+                ref_delimiter_tokens,
+            );
+            let tokens = without_refs + ref_lines.tokens(ref_delimiter_tokens);
+            let excess = tokens.saturating_sub(max_tokens);
+            if excess > 0 && !narrative.is_empty() {
+                narrative_budget = narrative_budget.saturating_sub(excess);
+                fitted = FittedNarrative::fit(&compressed.text, narrative_budget);
+                narrative = render_narrative(&compressed.text, &fitted, nonce);
+                narrative_tokens = count_tokens(&narrative);
+                continue;
+            }
+
+            let refs = ref_lines.render(nonce);
             let rendered = root.render(
                 &[
                     &directives,
@@ -239,21 +267,23 @@ impl HandoffBuilder {
                     &narrative,
                     &refs,
                 ],
-                !delta.narrative.is_empty() && narrative.is_empty(),
+                omitted,
             );
-            let tokens = count_tokens(&rendered);
-            let excess = tokens.saturating_sub(max_tokens);
-            if excess == 0 {
-                break (rendered, tokens);
+            let actual_tokens = count_tokens(&rendered);
+            let actual_excess = actual_tokens.saturating_sub(max_tokens);
+            if actual_excess == 0 {
+                break (rendered, actual_tokens);
             }
-            if ref_lines.pop().is_none() {
-                if narrative.is_empty() {
-                    break (rendered, tokens);
-                }
-                narrative_budget = narrative_budget.saturating_sub(excess);
-                fitted = FittedNarrative::fit(&compressed.text, narrative_budget);
-                narrative = render_narrative(&compressed.text, &fitted, nonce);
+            if ref_lines.pop() {
+                continue;
             }
+            if narrative.is_empty() {
+                break (rendered, actual_tokens);
+            }
+            narrative_budget = narrative_budget.saturating_sub(actual_excess);
+            fitted = FittedNarrative::fit(&compressed.text, narrative_budget);
+            narrative = render_narrative(&compressed.text, &fitted, nonce);
+            narrative_tokens = count_tokens(&narrative);
         };
         let trimmed_count = trimmed_blocks(
             &delta.narrative,

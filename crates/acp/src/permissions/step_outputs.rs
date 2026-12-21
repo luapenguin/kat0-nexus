@@ -9,6 +9,7 @@ use kat0_nexus_core::session::{RuntimeId, SessionId};
 use kat0_nexus_runtimes::WorkspaceSandbox;
 
 use super::WorkspacePermissionManager;
+use crate::redaction::redact_async;
 
 /// The only runtime that stores truncated outputs under a protected root.
 const STEP_OUTPUT_RUNTIME: &str = "antigravity";
@@ -75,7 +76,7 @@ impl WorkspacePermissionManager {
         })
         .await
         .map_err(|err| CoreError::Runtime(format!("sandbox read task failed: {err}")))??;
-        Ok(self.redactor.redact(&raw))
+        Ok(redact_async(self.redactor.snapshot(), raw).await)
     }
 }
 

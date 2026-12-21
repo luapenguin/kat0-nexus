@@ -6,6 +6,7 @@
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::{ContentBlock, EmbeddedResourceResource};
 use kat0_nexus_core::error::CoreError;
@@ -22,7 +23,7 @@ pub(super) async fn extract_prompt_content(
     blocks: &[ContentBlock],
     roots: &WorkspaceRootSet,
     credential_roots: &ProtectedCredentialRoots,
-    redactor: &SecretRedactor,
+    redactor: &Arc<SecretRedactor>,
 ) -> Result<(String, Vec<PromptImage>, Vec<PromptResource>), JsonRpcError> {
     let mut text_parts = Vec::new();
     let mut images = Vec::new();
@@ -51,7 +52,11 @@ pub(super) async fn extract_prompt_content(
                             credential_roots,
                         )
                         .await?;
-                        let redacted_body = redactor.redact(&text_res.text);
+                        let redacted_body = crate::redaction::redact_async(
+                            Arc::clone(redactor),
+                            text_res.text.clone(),
+                        )
+                        .await;
                         let validated = PromptResource::embedded_text(
                             &text_res.uri,
                             text_res.mime_type.clone(),

@@ -3,9 +3,8 @@
 //! Bidirectional ACP client callback handlers (`session/request_permission`,
 //! `fs/*`, `terminal/*`, `elicitation/create`) mediated through [`RuntimeHostMediator`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_client_protocol::v1::schema::{
     PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
@@ -22,13 +21,43 @@ use tokio::sync::Mutex;
 
 const MAX_CACHED_TERMINALS: usize = 64;
 
+/// Per-turn cache of completed commands with FIFO eviction.
+#[derive(Default)]
+pub(super) struct TerminalCache {
+    outputs: HashMap<String, MediatedCommandOutput>,
+    insertion_order: VecDeque<String>,
+    sequence: u64,
+}
+
+impl TerminalCache {
+    fn insert(&mut self, output: MediatedCommandOutput) -> String {
+        // Drop stale IDs in batches so repeated releases stay bounded without
+        // searching the queue on every release.
+        if self.insertion_order.len() >= 2 * MAX_CACHED_TERMINALS {
+            self.insertion_order
+                .retain(|id| self.outputs.contains_key(id));
+        }
+        if self.outputs.len() >= MAX_CACHED_TERMINALS {
+            while let Some(id) = self.insertion_order.pop_front() {
+                if self.outputs.remove(&id).is_some() {
+                    break;
+                }
+            }
+        }
+        self.sequence += 1;
+        let id = format!("nexus-term-{}", self.sequence);
+        self.insertion_order.push_back(id.clone());
+        self.outputs.insert(id.clone(), output);
+        id
+    }
+}
+
 pub(super) struct AcpCallbackContext {
     pub(super) session_id: SessionId,
     pub(super) workspace_root: CanonicalWorkspaceRoot,
     pub(super) runtime_id: RuntimeId,
     pub(super) mediator: Option<Arc<dyn RuntimeHostMediator>>,
-    pub(super) terminals: Arc<Mutex<HashMap<String, MediatedCommandOutput>>>,
-    pub(super) next_term_seq: Arc<AtomicU64>,
+    pub(super) terminals: Arc<Mutex<TerminalCache>>,
 }
 
 pub(super) fn handle_acp_client_callback(
@@ -60,7 +89,7 @@ pub(super) fn handle_acp_client_callback(
             "terminal/kill" => Ok(json!({})),
             "terminal/release" => {
                 if let Some(term_id) = params.get("terminalId").and_then(Value::as_str) {
-                    ctx.terminals.lock().await.remove(term_id);
+                    ctx.terminals.lock().await.outputs.remove(term_id);
                 }
                 Ok(json!({}))
             }
@@ -251,22 +280,7 @@ async fn handle_terminal_create_callback(
         .await
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
 
-    let seq = ctx.next_term_seq.fetch_add(1, Ordering::Relaxed);
-    let term_id = format!("nexus-term-{seq}");
-    let mut guard = ctx.terminals.lock().await;
-    if guard.len() >= MAX_CACHED_TERMINALS
-        && let Some(oldest_key) = guard
-            .keys()
-            .min_by_key(|k| {
-                k.strip_prefix("nexus-term-")
-                    .and_then(|n| n.parse::<u64>().ok())
-                    .unwrap_or(u64::MAX)
-            })
-            .cloned()
-    {
-        guard.remove(&oldest_key);
-    }
-    guard.insert(term_id.clone(), output);
+    let term_id = ctx.terminals.lock().await.insert(output);
     Ok(json!({ "terminalId": term_id }))
 }
 
@@ -281,7 +295,7 @@ async fn handle_terminal_output_callback(
         ));
     };
     let guard = ctx.terminals.lock().await;
-    let Some(entry) = guard.get(term_id) else {
+    let Some(entry) = guard.outputs.get(term_id) else {
         return Err(JsonRpcError::new(
             ERR_INVALID_PARAMS,
             format!("unknown terminalId '{term_id}'"),
@@ -305,7 +319,7 @@ async fn handle_terminal_wait_callback(
         ));
     };
     let guard = ctx.terminals.lock().await;
-    let Some(entry) = guard.get(term_id) else {
+    let Some(entry) = guard.outputs.get(term_id) else {
         return Err(JsonRpcError::new(
             ERR_INVALID_PARAMS,
             format!("unknown terminalId '{term_id}'"),
@@ -525,6 +539,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn terminal_cache_evicts_oldest_live_entry_and_bounds_released_ids() {
+        let mut cache = TerminalCache::default();
+        let output = || MediatedCommandOutput {
+            output: String::new(),
+            exit_code: Some(0),
+            truncated: false,
+        };
+        let first = cache.insert(output());
+        for _ in 0..3 * MAX_CACHED_TERMINALS {
+            let released = cache.insert(output());
+            assert!(cache.outputs.remove(&released).is_some());
+            assert!(cache.insertion_order.len() <= 2 * MAX_CACHED_TERMINALS);
+        }
+        let second = cache.insert(output());
+        for _ in 2..MAX_CACHED_TERMINALS {
+            cache.insert(output());
+        }
+        assert!(cache.outputs.contains_key(&first));
+        let latest = cache.insert(output());
+        assert_eq!(cache.outputs.len(), MAX_CACHED_TERMINALS);
+        assert!(!cache.outputs.contains_key(&first));
+        assert!(cache.outputs.contains_key(&second));
+        assert!(cache.outputs.contains_key(&latest));
+    }
+
     #[tokio::test]
     async fn terminal_output_limit_is_validated_and_forwarded()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -533,8 +573,7 @@ mod tests {
             workspace_root: CanonicalWorkspaceRoot::new("/workspace/app")?,
             runtime_id: RuntimeId::new("antigravity")?,
             mediator: Some(Arc::new(AllowAllMediator)),
-            terminals: Arc::new(Mutex::new(HashMap::new())),
-            next_term_seq: Arc::new(AtomicU64::new(1)),
+            terminals: Arc::new(Mutex::new(TerminalCache::default())),
         };
         for (params, expected, truncated) in [
             (json!({ "command": "echo" }), "terminal é界", false),
@@ -606,8 +645,7 @@ mod tests {
                 workspace_root: CanonicalWorkspaceRoot::new("/workspace/app")?,
                 runtime_id: RuntimeId::new("antigravity")?,
                 mediator: Some(Arc::new(AllowAllMediator)),
-                terminals: Arc::new(Mutex::new(HashMap::new())),
-                next_term_seq: Arc::new(AtomicU64::new(1)),
+                terminals: Arc::new(Mutex::new(TerminalCache::default())),
             },
             "session/request_permission".to_owned(),
             serde_json::to_value(&req_only_always)?,
@@ -647,8 +685,7 @@ mod tests {
                 workspace_root: CanonicalWorkspaceRoot::new("/workspace/app")?,
                 runtime_id: RuntimeId::new("antigravity")?,
                 mediator: Some(Arc::new(AllowAllMediator)),
-                terminals: Arc::new(Mutex::new(HashMap::new())),
-                next_term_seq: Arc::new(AtomicU64::new(1)),
+                terminals: Arc::new(Mutex::new(TerminalCache::default())),
             },
             "session/request_permission".to_owned(),
             serde_json::to_value(&req_both)?,

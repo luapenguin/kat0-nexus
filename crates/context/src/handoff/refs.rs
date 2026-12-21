@@ -4,9 +4,51 @@
 
 use std::collections::HashSet;
 
+use kat0_nexus_core::framing::neutralize_closing_tags;
 use kat0_nexus_core::session::{EventId, EventKind, SessionEvent, ToolOutputRef};
 
+use super::envelope::Section;
 use crate::count_tokens;
+
+/// Admitted reference rows with their exact costs after framing.
+#[derive(Default)]
+pub(super) struct ReferenceLines {
+    lines: Vec<(String, usize)>,
+    body_tokens: usize,
+}
+
+impl ReferenceLines {
+    pub(super) fn fit(&mut self, budget: usize, delimiter_tokens: usize) {
+        while self.tokens(delimiter_tokens) > budget && self.pop() {}
+    }
+
+    pub(super) fn pop(&mut self) -> bool {
+        let Some((_, tokens)) = self.lines.pop() else {
+            return false;
+        };
+        self.body_tokens = self.body_tokens.saturating_sub(tokens);
+        true
+    }
+
+    pub(super) fn tokens(&self, delimiter_tokens: usize) -> usize {
+        if self.lines.is_empty() {
+            0
+        } else {
+            self.body_tokens + delimiter_tokens
+        }
+    }
+
+    pub(super) fn render(&self, nonce: &str) -> String {
+        if self.lines.is_empty() {
+            return String::new();
+        }
+        Section::ToolOutputRefs.render_body(nonce, |out| {
+            for (line, _) in &self.lines {
+                out.push_str(line);
+            }
+        })
+    }
+}
 
 /// Collects the reference lines that fit in `budget_tokens`, skipping those that
 /// do not. Nothing optional is ever admitted without budget.
@@ -15,9 +57,9 @@ pub(super) fn collect_tool_and_fts_refs(
     retrieved: &[SessionEvent],
     visible_event_ids: &HashSet<EventId>,
     budget_tokens: usize,
-) -> Vec<String> {
+) -> ReferenceLines {
     if budget_tokens == 0 {
-        return Vec::new();
+        return ReferenceLines::default();
     }
 
     let payload_lines = tool_refs.iter().map(|reference| {
@@ -48,16 +90,33 @@ pub(super) fn collect_tool_and_fts_refs(
         });
 
     let mut remaining = budget_tokens;
-    payload_lines
-        .chain(hit_lines)
-        .filter(|line| {
-            // The trailing newline may cost one extra token.
-            let cost = count_tokens(line).saturating_add(1);
-            let fits = cost <= remaining;
-            if fits {
-                remaining -= cost;
-            }
-            fits
-        })
-        .collect()
+    let mut refs = ReferenceLines::default();
+    for mut line in payload_lines.chain(hit_lines) {
+        // Preserve the admission estimate on the original line, then count its
+        // actual framed form. The o200k_base pre-tokenizer splits before each
+        // row's '-' and the closing tag's '<' after the preceding newline.
+        let admission_cost = count_tokens(&line) + 1;
+        if admission_cost > remaining {
+            continue;
+        }
+        remaining -= admission_cost;
+        let needs_neutralizing = line.contains("</");
+        let ends_with_word = line
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_alphanumeric);
+        if needs_neutralizing {
+            line = neutralize_closing_tags(&line).into_owned();
+        }
+        line.push('\n');
+        let tokens = if ends_with_word && !needs_neutralizing {
+            // After an ASCII letter or digit the newline is a separate token.
+            admission_cost
+        } else {
+            count_tokens(&line)
+        };
+        refs.body_tokens += tokens;
+        refs.lines.push((line, tokens));
+    }
+    refs
 }
