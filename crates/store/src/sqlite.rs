@@ -21,8 +21,10 @@ use rusqlite::Connection;
 use crate::migrations::apply_migrations;
 
 use self::events_fts::{event_id_from_sql, event_id_to_sql, map_event_row};
+pub(crate) use self::sessions::WorkspaceScope;
 
 const BUSY_TIMEOUT_MS: u64 = 5_000;
+const WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 67_108_864;
 
 /// Health snapshot reported by [`crate::AsyncSqliteStore::health_check`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +134,8 @@ impl SqliteStore {
             .map_err(|err| CoreError::Storage(format!("failed to enable foreign_keys: {err}")))?;
         if enable_wal {
             activate_wal(&conn)?;
+            conn.pragma_update(None, "journal_size_limit", WAL_JOURNAL_SIZE_LIMIT_BYTES)
+                .map_err(|err| CoreError::storage("failed to set journal_size_limit", err))?;
             conn.pragma_update(None, "synchronous", "NORMAL")
                 .map_err(|err| CoreError::Storage(format!("failed to set synchronous: {err}")))?;
         }
@@ -288,4 +292,44 @@ fn is_file_owner_only(path: &Path) -> Result<bool, CoreError> {
 #[cfg(not(unix))]
 fn is_file_owner_only(_path: &Path) -> Result<bool, CoreError> {
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_backed_connections_apply_wal_and_safety_pragmas()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("data").join("session.db");
+        let first = SqliteStore::open(&path)?;
+        let second = SqliteStore::open(&path)?;
+        for store in [&first, &second] {
+            let conn = store.lock_conn()?;
+            let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+            assert_eq!(mode, "wal");
+            for (pragma, expected) in [
+                ("journal_size_limit", 67_108_864_i64),
+                ("busy_timeout", 5_000),
+                ("foreign_keys", 1),
+                ("trusted_schema", 0),
+            ] {
+                let actual: i64 = conn.pragma_query_value(None, pragma, |row| row.get(0))?;
+                assert_eq!(actual, expected, "{pragma}");
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let parent = path.parent().ok_or("missing database directory")?;
+            assert_eq!(parent.metadata()?.permissions().mode() & 0o777, 0o700);
+            for name in ["session.db", "session.db-wal", "session.db-shm"] {
+                let mode = parent.join(name).metadata()?.permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{name}");
+            }
+        }
+        Ok(())
+    }
 }

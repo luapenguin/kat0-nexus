@@ -43,6 +43,115 @@ const LATEST_REPORTED_INPUT_TOKENS: &str = "SELECT real_input_tokens FROM token_
      WHERE session_id = ?1 AND runtime_id = ?2 AND real_input_tokens IS NOT NULL
      ORDER BY metric_id DESC LIMIT 1";
 
+macro_rules! select_session_summaries {
+    ($filter:literal $(, $limit:literal)?) => {
+        concat!(
+            "SELECT session_id, workspace_root, title, created_at_ms, updated_at_ms FROM sessions ",
+            $filter $(, " ORDER BY updated_at_ms DESC, session_id DESC LIMIT ", $limit)?
+        )
+    };
+}
+
+const SESSION_SUMMARY: &str = select_session_summaries!("WHERE session_id = ?1");
+const GLOBAL_SESSION_PAGE: &str = select_session_summaries!("", "?1");
+const GLOBAL_SESSION_PAGE_AFTER: &str =
+    select_session_summaries!("WHERE (updated_at_ms, session_id) < (?1, ?2)", "?3");
+const WORKSPACE_SESSION_PAGE: &str = select_session_summaries!("WHERE workspace_root = ?1", "?2");
+const WORKSPACE_SESSION_PAGE_AFTER: &str = select_session_summaries!(
+    "WHERE workspace_root = ?1 AND (updated_at_ms, session_id) < (?2, ?3)",
+    "?4"
+);
+const KNOWN_WORKSPACE_SESSION_PAGE: &str =
+    select_session_summaries!("WHERE workspace_root IS NOT NULL", "?1");
+const KNOWN_WORKSPACE_SESSION_PAGE_AFTER: &str = select_session_summaries!(
+    "WHERE workspace_root IS NOT NULL AND (updated_at_ms, session_id) < (?1, ?2)",
+    "?3"
+);
+
+/// Controls whether paginated session listing requires a non-null `workspace_root`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkspaceScope {
+    /// Include all sessions regardless of whether a workspace root is set.
+    Any,
+    /// Include only sessions with a non-null `workspace_root`.
+    Required,
+}
+
+const LATEST_WORKSPACE_SNAPSHOT_SQL: &str =
+    "SELECT snapshot_id, turn_id, git_head, git_status_summary, diff_stat, content_hash, recorded_at_ms, snapshot_truncated
+     FROM workspace_snapshots
+     WHERE session_id = ?1
+     ORDER BY snapshot_id DESC
+     LIMIT 1";
+
+impl SqliteStore {
+    /// Reads one page, optionally requiring a workspace for consumers such as ACP.
+    pub(crate) fn list_summaries(
+        &self,
+        workspace_filter: Option<&CanonicalWorkspaceRoot>,
+        cursor: Option<&OpaqueListCursor>,
+        limit: usize,
+        workspace_scope: WorkspaceScope,
+    ) -> Result<SessionListPage, CoreError> {
+        let effective_limit = limit.clamp(1, MAX_LIST_PAGE_SIZE);
+        let fetch_limit = i64::try_from(effective_limit + 1)
+            .map_err(|_| CoreError::Storage("session list limit overflow".to_owned()))?;
+        let sql = match (workspace_filter, cursor, workspace_scope) {
+            (Some(_), None, _) => WORKSPACE_SESSION_PAGE,
+            (Some(_), Some(_), _) => WORKSPACE_SESSION_PAGE_AFTER,
+            (None, None, WorkspaceScope::Required) => KNOWN_WORKSPACE_SESSION_PAGE,
+            (None, Some(_), WorkspaceScope::Required) => KNOWN_WORKSPACE_SESSION_PAGE_AFTER,
+            (None, None, WorkspaceScope::Any) => GLOBAL_SESSION_PAGE,
+            (None, Some(_), WorkspaceScope::Any) => GLOBAL_SESSION_PAGE_AFTER,
+        };
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare_cached(sql)
+            .map_err(|err| CoreError::storage("failed to prepare session list", err))?;
+        let mut rows = match (workspace_filter, cursor) {
+            (Some(ws), Some(cur)) => stmt.query(params![
+                ws.as_str(),
+                cur.updated_at_ms,
+                cur.session_id.as_str(),
+                fetch_limit
+            ]),
+            (Some(ws), None) => stmt.query(params![ws.as_str(), fetch_limit]),
+            (None, Some(cur)) => stmt.query(params![
+                cur.updated_at_ms,
+                cur.session_id.as_str(),
+                fetch_limit
+            ]),
+            (None, None) => stmt.query(params![fetch_limit]),
+        }
+        .map_err(|err| CoreError::storage("failed to query session list", err))?;
+        let mut summaries = Vec::with_capacity(effective_limit + 1);
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| CoreError::storage("failed to read session list", err))?
+        {
+            summaries.push(map_session_summary_row(row)?);
+        }
+
+        let has_more = summaries.len() > effective_limit;
+        if has_more {
+            summaries.truncate(effective_limit);
+        }
+        let next_cursor = if has_more {
+            summaries.last().map(|last| OpaqueListCursor {
+                updated_at_ms: last.updated_at_ms,
+                session_id: last.session_id.clone(),
+            })
+        } else {
+            None
+        };
+
+        Ok(SessionListPage {
+            sessions: summaries,
+            next_cursor,
+        })
+    }
+}
+
 fn map_session_summary_row(row: &rusqlite::Row<'_>) -> Result<SessionSummary, CoreError> {
     let raw_id: String = row
         .get(0)
@@ -125,124 +234,7 @@ impl SessionStore for SqliteStore {
         cursor: Option<&OpaqueListCursor>,
         limit: usize,
     ) -> Result<SessionListPage, CoreError> {
-        let effective_limit = limit.clamp(1, MAX_LIST_PAGE_SIZE);
-        let fetch_limit = i64::try_from(effective_limit.saturating_add(1))
-            .map_err(|_| CoreError::Storage("session list limit overflow".to_owned()))?;
-
-        let conn = self.lock_conn()?;
-        let mut summaries = Vec::with_capacity(effective_limit.saturating_add(1));
-
-        match (workspace_filter, cursor) {
-            (Some(ws), None) => {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT session_id, workspace_root, title, created_at_ms, updated_at_ms
-                         FROM sessions
-                         WHERE workspace_root = ?1
-                         ORDER BY updated_at_ms DESC, session_id DESC
-                         LIMIT ?2",
-                    )
-                    .map_err(|err| CoreError::Storage(err.to_string()))?;
-                let mut rows = stmt
-                    .query(params![ws.as_str(), fetch_limit])
-                    .map_err(|err| CoreError::Storage(err.to_string()))?;
-                while let Some(row) = rows
-                    .next()
-                    .map_err(|err| CoreError::Storage(err.to_string()))?
-                {
-                    summaries.push(map_session_summary_row(row)?);
-                }
-            }
-            (Some(ws), Some(cur)) => {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT session_id, workspace_root, title, created_at_ms, updated_at_ms
-                         FROM sessions
-                         WHERE workspace_root = ?1
-                           AND (updated_at_ms < ?2 OR (updated_at_ms = ?2 AND session_id < ?3))
-                         ORDER BY updated_at_ms DESC, session_id DESC
-                         LIMIT ?4",
-                    )
-                    .map_err(|err| CoreError::Storage(err.to_string()))?;
-                let mut rows = stmt
-                    .query(params![
-                        ws.as_str(),
-                        cur.updated_at_ms,
-                        cur.session_id.as_str(),
-                        fetch_limit
-                    ])
-                    .map_err(|err| CoreError::Storage(err.to_string()))?;
-                while let Some(row) = rows
-                    .next()
-                    .map_err(|err| CoreError::Storage(err.to_string()))?
-                {
-                    summaries.push(map_session_summary_row(row)?);
-                }
-            }
-            (None, None) => {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT session_id, workspace_root, title, created_at_ms, updated_at_ms
-                         FROM sessions
-                         WHERE workspace_root IS NOT NULL
-                         ORDER BY updated_at_ms DESC, session_id DESC
-                         LIMIT ?1",
-                    )
-                    .map_err(|err| CoreError::Storage(err.to_string()))?;
-                let mut rows = stmt
-                    .query(params![fetch_limit])
-                    .map_err(|err| CoreError::Storage(err.to_string()))?;
-                while let Some(row) = rows
-                    .next()
-                    .map_err(|err| CoreError::Storage(err.to_string()))?
-                {
-                    summaries.push(map_session_summary_row(row)?);
-                }
-            }
-            (None, Some(cur)) => {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT session_id, workspace_root, title, created_at_ms, updated_at_ms
-                         FROM sessions
-                         WHERE workspace_root IS NOT NULL
-                           AND (updated_at_ms < ?1 OR (updated_at_ms = ?1 AND session_id < ?2))
-                         ORDER BY updated_at_ms DESC, session_id DESC
-                         LIMIT ?3",
-                    )
-                    .map_err(|err| CoreError::Storage(err.to_string()))?;
-                let mut rows = stmt
-                    .query(params![
-                        cur.updated_at_ms,
-                        cur.session_id.as_str(),
-                        fetch_limit
-                    ])
-                    .map_err(|err| CoreError::Storage(err.to_string()))?;
-                while let Some(row) = rows
-                    .next()
-                    .map_err(|err| CoreError::Storage(err.to_string()))?
-                {
-                    summaries.push(map_session_summary_row(row)?);
-                }
-            }
-        }
-
-        let has_more = summaries.len() > effective_limit;
-        if has_more {
-            summaries.truncate(effective_limit);
-        }
-        let next_cursor = if has_more {
-            summaries.last().map(|last| OpaqueListCursor {
-                updated_at_ms: last.updated_at_ms,
-                session_id: last.session_id.clone(),
-            })
-        } else {
-            None
-        };
-
-        Ok(SessionListPage {
-            sessions: summaries,
-            next_cursor,
-        })
+        self.list_summaries(workspace_filter, cursor, limit, WorkspaceScope::Any)
     }
 
     fn get_session_summary(
@@ -251,11 +243,7 @@ impl SessionStore for SqliteStore {
     ) -> Result<Option<SessionSummary>, CoreError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
-            .prepare_cached(
-                "SELECT session_id, workspace_root, title, created_at_ms, updated_at_ms
-                 FROM sessions
-                 WHERE session_id = ?1",
-            )
+            .prepare_cached(SESSION_SUMMARY)
             .map_err(|err| CoreError::Storage(err.to_string()))?;
         let mut rows = stmt
             .query(params![session_id.as_str()])
@@ -810,11 +798,7 @@ impl SessionStore for SqliteStore {
         );
         let row: Option<SnapRow> = conn
             .query_row(
-                "SELECT snapshot_id, turn_id, git_head, git_status_summary, diff_stat, content_hash, recorded_at_ms, snapshot_truncated
-                 FROM workspace_snapshots
-                 WHERE session_id = ?1
-                 ORDER BY snapshot_id DESC
-                 LIMIT 1",
+                LATEST_WORKSPACE_SNAPSHOT_SQL,
                 params![session_id.as_str()],
                 |r| {
                     Ok((
@@ -1134,6 +1118,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn session_summary_queries_use_indexes_without_temporary_sorting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = SqliteStore::open_in_memory()?;
+        let conn = store.lock_conn()?;
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+             INSERT INTO sessions (session_id, workspace_root, created_at_ms, updated_at_ms)
+             SELECT printf('s-%05d', i), CASE WHEN i%7<>0 THEN '/ws-'||(i%40) END, i, i%100
+             FROM n;
+             ANALYZE;",
+        )?;
+
+        for (sql, bindings, expected) in [
+            (
+                SESSION_SUMMARY,
+                params!["s-00042"],
+                "SEARCH sessions USING INDEX sqlite_autoindex_sessions",
+            ),
+            (
+                GLOBAL_SESSION_PAGE,
+                params![51],
+                "SCAN sessions USING INDEX idx_sessions_updated",
+            ),
+            (
+                GLOBAL_SESSION_PAGE_AFTER,
+                params![50, "s-00042", 51],
+                "SEARCH sessions USING INDEX idx_sessions_updated",
+            ),
+            (
+                WORKSPACE_SESSION_PAGE,
+                params!["/ws-2", 51],
+                "SEARCH sessions USING INDEX idx_sessions_workspace_updated",
+            ),
+            (
+                WORKSPACE_SESSION_PAGE_AFTER,
+                params!["/ws-2", 50, "s-00042", 51],
+                "SEARCH sessions USING INDEX idx_sessions_workspace_updated",
+            ),
+            (
+                KNOWN_WORKSPACE_SESSION_PAGE,
+                params![51],
+                "SCAN sessions USING INDEX idx_sessions_updated",
+            ),
+            (
+                KNOWN_WORKSPACE_SESSION_PAGE_AFTER,
+                params![50, "s-00042", 51],
+                "SEARCH sessions USING INDEX idx_sessions_updated",
+            ),
+        ] {
+            let plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                .query_map(bindings, |row| row.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(plan.len(), 1, "{plan:?}");
+            assert!(plan[0].contains(expected), "{plan:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn latest_metric_queries_use_the_session_index_in_order()
     -> Result<(), Box<dyn std::error::Error>> {
         let store = SqliteStore::open_in_memory()?;
@@ -1154,6 +1198,26 @@ mod tests {
                 "{plan:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn latest_workspace_snapshot_uses_session_index_without_sorting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = SqliteStore::open_in_memory()?;
+        let conn = store.lock_conn()?;
+        let plan = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {LATEST_WORKSPACE_SNAPSHOT_SQL}"
+            ))?
+            .query_map(["session"], |row| row.get::<_, String>(3))?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(
+            plan[0]
+                .contains("SEARCH workspace_snapshots USING INDEX idx_workspace_snapshots_session"),
+            "{plan:?}"
+        );
         Ok(())
     }
 }

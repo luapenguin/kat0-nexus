@@ -10,7 +10,7 @@ use clap::Subcommand;
 use kat0_nexus_acp::{DebugTraceRecord, read_session_trace_records};
 use kat0_nexus_context::count_tokens;
 use kat0_nexus_core::error::CoreError;
-use kat0_nexus_core::session::{RuntimeId, SessionEvent, SessionId};
+use kat0_nexus_core::session::{MAX_LIST_PAGE_SIZE, RuntimeId, SessionEvent, SessionId};
 use kat0_nexus_core::text::truncate_utf8;
 use kat0_nexus_store::AsyncSqliteStore;
 
@@ -48,13 +48,10 @@ pub(crate) async fn run_session(
     let store = AsyncSqliteStore::open(&paths.db_path).await?;
     match action {
         SessionAction::List => {
-            let sessions = store.list_sessions().await?;
-            if sessions.is_empty() {
-                println!("No logical sessions stored yet.");
-            } else {
-                for id in sessions {
-                    println!("{id}");
-                }
+            let output = format_session_list(&store).await?;
+            print!("{}", output.stdout);
+            if let Some(warning) = output.warning {
+                eprintln!("{warning}");
             }
         }
         SessionAction::Show { session_id, limit } => {
@@ -76,19 +73,42 @@ pub(crate) async fn run_session(
     Ok(ExitCode::SUCCESS)
 }
 
+struct SessionListOutput {
+    stdout: String,
+    warning: Option<String>,
+}
+
+async fn format_session_list(store: &AsyncSqliteStore) -> Result<SessionListOutput, CoreError> {
+    let page = store
+        .list_session_summaries(None, None, MAX_LIST_PAGE_SIZE)
+        .await?;
+    if page.sessions.is_empty() {
+        return Ok(SessionListOutput {
+            stdout: "No logical sessions stored yet.\n".to_owned(),
+            warning: None,
+        });
+    }
+    let mut stdout = String::new();
+    for summary in page.sessions {
+        stdout.push_str(summary.session_id.as_str());
+        stdout.push('\n');
+    }
+    let warning = page.next_cursor.map(|_| {
+        format!("Showing the {MAX_LIST_PAGE_SIZE} most recent sessions. More sessions are stored.")
+    });
+    Ok(SessionListOutput { stdout, warning })
+}
+
 async fn format_session_show(
     store: &AsyncSqliteStore,
     session_id: &SessionId,
     limit: usize,
 ) -> Result<String, CoreError> {
-    let sessions = store.list_sessions().await?;
-    if !sessions.contains(session_id) {
+    let Some(summary) = store.get_session_summary(session_id.clone()).await? else {
         return Err(CoreError::Storage(format!(
             "logical session '{session_id}' not found"
         )));
-    }
-
-    let workspace = store.get_session_workspace(session_id.clone()).await?;
+    };
     let runtime_sessions = store.list_runtime_sessions(session_id.clone()).await?;
     let checkpoints = store.list_checkpoints(session_id.clone()).await?;
     let tasks = store.list_tasks(session_id.clone()).await?;
@@ -100,7 +120,8 @@ async fn format_session_show(
     out.push_str(&format!("Session: {session_id}\n"));
     out.push_str(&format!(
         "Workspace: {}\n",
-        workspace
+        summary
+            .workspace_root
             .as_ref()
             .map(|w| w.as_str())
             .unwrap_or("(unspecified)")
@@ -330,6 +351,63 @@ mod tests {
     use kat0_nexus_core::traits::NewSessionEvent;
 
     use super::*;
+
+    #[tokio::test]
+    async fn format_session_list_handles_empty_exact_page_and_truncation_warning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let empty = format_session_list(&store).await?;
+        assert_eq!(empty.stdout, "No logical sessions stored yet.\n");
+        assert!(empty.warning.is_none());
+
+        let ws = CanonicalWorkspaceRoot::new("/workspace/cli-list")?;
+        for i in 1..=MAX_LIST_PAGE_SIZE {
+            let root = (i % 2 == 0).then(|| ws.clone());
+            store
+                .ensure_session(SessionId::new(format!("sess-{i:03}"))?, root, i as i64)
+                .await?;
+        }
+        let exact = format_session_list(&store).await?;
+        let exact_lines: Vec<&str> = exact.stdout.lines().collect();
+        assert_eq!(exact_lines.len(), MAX_LIST_PAGE_SIZE);
+        assert_eq!(exact_lines[0], format!("sess-{MAX_LIST_PAGE_SIZE:03}"));
+        assert_eq!(exact_lines[MAX_LIST_PAGE_SIZE - 1], "sess-001");
+        assert!(exact.warning.is_none());
+
+        let newest_index = MAX_LIST_PAGE_SIZE + 1;
+        store
+            .ensure_session(
+                SessionId::new(format!("sess-{newest_index:03}"))?,
+                None,
+                newest_index as i64,
+            )
+            .await?;
+        let truncated = format_session_list(&store).await?;
+        let truncated_lines: Vec<&str> = truncated.stdout.lines().collect();
+        assert_eq!(truncated_lines.len(), MAX_LIST_PAGE_SIZE);
+        assert_eq!(truncated_lines[0], format!("sess-{newest_index:03}"));
+        assert_eq!(truncated_lines[MAX_LIST_PAGE_SIZE - 1], "sess-002");
+        assert_eq!(
+            truncated.warning.as_deref(),
+            Some(
+                format!(
+                    "Showing the {MAX_LIST_PAGE_SIZE} most recent sessions. More sessions are stored."
+                )
+                .as_str()
+            )
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn format_session_show_rejects_an_unknown_id() -> Result<(), Box<dyn std::error::Error>> {
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let id = SessionId::new("missing-session")?;
+        let result = format_session_show(&store, &id, 10).await;
+        assert!(matches!(result, Err(CoreError::Storage(message))
+            if message == "logical session 'missing-session' not found"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn format_session_show_renders_runtimes_checkpoints_tasks_and_events()

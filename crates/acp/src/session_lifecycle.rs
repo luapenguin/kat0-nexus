@@ -169,7 +169,7 @@ pub(crate) async fn handle_session_list(
 
     let page = state
         .store
-        .list_session_summaries(workspace_filter, decoded_cursor, limit)
+        .list_session_summaries_with_workspace(workspace_filter, decoded_cursor, limit)
         .await
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 

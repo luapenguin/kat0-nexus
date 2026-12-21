@@ -157,6 +157,31 @@ struct Fts5CandidateQuery<'a> {
     strict_bonus: f64,
 }
 
+const FTS5_CANDIDATES_BOUNDED_SQL: &str =
+    "SELECT e.event_id, e.session_id, e.turn_id, e.runtime_id, e.kind,
+            e.criticality, e.content_hash, e.content, e.created_at_ms, e.model_id,
+            bm25(session_events_fts, 1.0, 0.0) AS bm25_score
+     FROM session_events_fts f
+     INNER JOIN session_events e ON e.event_id = f.rowid
+     WHERE e.session_id = ?1
+       AND session_events_fts MATCH ?2
+       AND e.event_id <= ?3
+       AND e.kind NOT IN ('handoff', 'permission_decision')
+     ORDER BY bm25_score ASC
+     LIMIT ?4";
+
+const FTS5_CANDIDATES_UNBOUNDED_SQL: &str =
+    "SELECT e.event_id, e.session_id, e.turn_id, e.runtime_id, e.kind,
+            e.criticality, e.content_hash, e.content, e.created_at_ms, e.model_id,
+            bm25(session_events_fts, 1.0, 0.0) AS bm25_score
+     FROM session_events_fts f
+     INNER JOIN session_events e ON e.event_id = f.rowid
+     WHERE e.session_id = ?1
+       AND session_events_fts MATCH ?2
+       AND e.kind NOT IN ('handoff', 'permission_decision')
+     ORDER BY bm25_score ASC
+     LIMIT ?3";
+
 fn collect_fts5_candidates(
     conn: &Connection,
     query: &Fts5CandidateQuery<'_>,
@@ -168,28 +193,9 @@ fn collect_fts5_candidates(
         query.fts_match
     );
     let sql = if query.max_id_bound.is_some() {
-        "SELECT e.event_id, e.session_id, e.turn_id, e.runtime_id, e.kind,
-                e.criticality, e.content_hash, e.content, e.created_at_ms, e.model_id,
-                bm25(session_events_fts, 1.0, 0.0) AS bm25_score
-         FROM session_events_fts f
-         INNER JOIN session_events e ON e.event_id = f.rowid
-         WHERE e.session_id = ?1
-           AND session_events_fts MATCH ?2
-           AND e.event_id <= ?3
-           AND e.kind NOT IN ('handoff', 'permission_decision')
-         ORDER BY bm25_score ASC
-         LIMIT ?4"
+        FTS5_CANDIDATES_BOUNDED_SQL
     } else {
-        "SELECT e.event_id, e.session_id, e.turn_id, e.runtime_id, e.kind,
-                e.criticality, e.content_hash, e.content, e.created_at_ms, e.model_id,
-                bm25(session_events_fts, 1.0, 0.0) AS bm25_score
-         FROM session_events_fts f
-         INNER JOIN session_events e ON e.event_id = f.rowid
-         WHERE e.session_id = ?1
-           AND session_events_fts MATCH ?2
-           AND e.kind NOT IN ('handoff', 'permission_decision')
-         ORDER BY bm25_score ASC
-         LIMIT ?3"
+        FTS5_CANDIDATES_UNBOUNDED_SQL
     };
 
     let mut stmt = conn
@@ -491,4 +497,86 @@ fn is_retrieval_stop_word(lower: &str) -> bool {
             | "you"
             | "they"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_fts_syntax_is_tokenized_as_search_terms() -> Result<(), Box<dyn std::error::Error>> {
+        for input in ["\"", "*", ":", "\"(*):"] {
+            assert!(build_fts5_queries(input).is_none(), "{input}");
+        }
+        for (input, term) in [
+            ("\"needle", "needle"),
+            ("NEAR(needle haystack, 2)", "NEAR"),
+            ("needle*", "needle"),
+            ("content:needle", "content"),
+            ("needle AND OR NOT haystack", "needle"),
+        ] {
+            let (strict, broad) = build_fts5_queries(input).ok_or("missing MATCH expression")?;
+            assert!(broad.contains(&format!("\"{term}\"")), "{broad}");
+            for (expression, separator) in [(Some(broad), " OR "), (strict, " AND ")] {
+                for token in expression.iter().flat_map(|query| query.split(separator)) {
+                    let term = token
+                        .strip_prefix('"')
+                        .and_then(|text| text.strip_suffix('"'))
+                        .ok_or("unquoted search term")?;
+                    assert!(
+                        term.chars().all(|c| c.is_alphanumeric() || c == '_'),
+                        "{token}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fts5_candidate_queries_use_virtual_index_and_indexed_event_lookup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = SqliteStore::open_in_memory()?;
+        let conn = store.lock_conn()?;
+        conn.execute_batch(
+            "INSERT INTO sessions (session_id, created_at_ms, updated_at_ms)
+             VALUES ('sess-1', 1, 1), ('sess-2', 1, 1);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048)
+             INSERT INTO session_events
+                 (session_id, turn_id, runtime_id, kind, criticality, content_hash, content, created_at_ms)
+             SELECT CASE WHEN i%2=0 THEN 'sess-1' ELSE 'sess-2' END,
+                    'turn-1', 'codex', 'assistant_message', 'compressible',
+                    printf('%064x', i),
+                    CASE WHEN i=500 THEN 'needle target event' ELSE 'routine log output ' || i END,
+                    i
+             FROM n;
+             ANALYZE;",
+        )?;
+        let match_expr = "session_id : \"sess-1\" AND content : (\"needle\")";
+        for (sql, bindings) in [
+            (
+                FTS5_CANDIDATES_BOUNDED_SQL,
+                params!["sess-1", match_expr, 1000_i64, 20_i64],
+            ),
+            (
+                FTS5_CANDIDATES_UNBOUNDED_SQL,
+                params!["sess-1", match_expr, 20_i64],
+            ),
+        ] {
+            let plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                .query_map(bindings, |row| row.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert!(plan[0].contains("SCAN f VIRTUAL TABLE INDEX"), "{plan:?}");
+            assert!(
+                plan.iter().any(|step| {
+                    step.contains("SEARCH e USING INTEGER PRIMARY KEY")
+                        || step.contains("SEARCH e USING INDEX idx_session_events_session_id")
+                }),
+                "{plan:?}"
+            );
+            assert!(!plan.iter().any(|step| step.contains("SCAN e")), "{plan:?}");
+        }
+        Ok(())
+    }
 }

@@ -4,6 +4,10 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+### Changed
+- Show at most 50 recent sessions in `session list` and warn when more are stored. Look up `session show` directly by session ID.
+- Limit SQLite's retained WAL size to 64 MiB after a WAL reset and index sessions by recency.
+
 ## [0.1.8] - 2026-12-21
 
 ### Changed

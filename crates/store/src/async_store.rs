@@ -24,7 +24,7 @@ use kat0_nexus_core::traits::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::sqlite::{SqliteStore, StoreHealth};
+use crate::sqlite::{SqliteStore, StoreHealth, WorkspaceScope};
 
 /// Upper bound on queued SQLite operations to provide explicit backpressure.
 const WORKER_QUEUE_CAPACITY: usize = 256;
@@ -604,8 +604,8 @@ impl AsyncSqliteStore {
             .await
     }
 
-    /// Lists paginated logical session summaries filtered strictly by
-    /// `workspace_filter` when provided.
+    /// Lists paginated logical session summaries, including sessions without a workspace
+    /// when no workspace filter is provided.
     pub async fn list_session_summaries(
         &self,
         workspace_filter: Option<CanonicalWorkspaceRoot>,
@@ -614,6 +614,24 @@ impl AsyncSqliteStore {
     ) -> Result<SessionListPage, CoreError> {
         self.run(move |s| {
             s.list_session_summaries(workspace_filter.as_ref(), cursor.as_ref(), limit)
+        })
+        .await
+    }
+
+    /// Lists paginated sessions that have a workspace, optionally filtered to a specific root.
+    pub async fn list_session_summaries_with_workspace(
+        &self,
+        workspace_filter: Option<CanonicalWorkspaceRoot>,
+        cursor: Option<OpaqueListCursor>,
+        limit: usize,
+    ) -> Result<SessionListPage, CoreError> {
+        self.run(move |s| {
+            s.list_summaries(
+                workspace_filter.as_ref(),
+                cursor.as_ref(),
+                limit,
+                WorkspaceScope::Required,
+            )
         })
         .await
     }

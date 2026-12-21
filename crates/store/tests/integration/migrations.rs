@@ -4,8 +4,8 @@
 
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, TrustScope};
 use kat0_nexus_core::session::{
-    ContentHash, Criticality, EventKind, RuntimeId, SessionId, SessionTitle, TokenMetricRecord,
-    TokenSavingsBreakdown, TurnId,
+    ContentHash, Criticality, EventKind, MAX_LIST_PAGE_SIZE, RuntimeId, SessionId, SessionTitle,
+    TokenMetricRecord, TokenSavingsBreakdown, TurnId,
 };
 use kat0_nexus_core::traits::NewSessionEvent;
 use kat0_nexus_store::AsyncSqliteStore;
@@ -13,7 +13,7 @@ use rusqlite::{Connection, params};
 use tempfile::TempDir;
 
 /// Expected latest SQLite schema version supported by this release.
-pub(crate) const EXPECTED_LATEST_SCHEMA_VERSION: u32 = 9;
+pub(crate) const EXPECTED_LATEST_SCHEMA_VERSION: u32 = 10;
 
 /// Frozen historical `schema_migrations` ledger DDL for legacy migration tests.
 pub(crate) const LEGACY_SCHEMA_MIGRATIONS_DDL: &str = r#"
@@ -407,7 +407,9 @@ async fn migrates_v5_to_v6_backfills_updated_at_and_paginates_by_workspace()
     assert_eq!(beta_page.sessions.len(), 1);
     assert_eq!(beta_page.sessions[0].session_id.as_str(), "ws-b-1");
 
-    let all_with_cwd = store.list_session_summaries(None, None, 10).await?;
+    let all_with_cwd = store
+        .list_session_summaries_with_workspace(None, None, 10)
+        .await?;
     assert_eq!(all_with_cwd.sessions.len(), 3);
     assert!(
         all_with_cwd
@@ -477,5 +479,58 @@ async fn migration_v7_persists_parent_child_subagent_sessions()
 
     let children = store.list_child_sessions(parent).await?;
     assert_eq!(children, vec![child_a, child_b]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn global_session_pages_include_missing_workspaces_and_break_timestamp_ties()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let root = CanonicalWorkspaceRoot::new("/workspace/paged")?;
+    let newest = format!("session-{MAX_LIST_PAGE_SIZE:03}");
+    for i in 0..=MAX_LIST_PAGE_SIZE {
+        let root = (i % 2 == 1).then(|| root.clone());
+        store
+            .ensure_session(SessionId::new(format!("session-{i:03}"))?, root, 100)
+            .await?;
+    }
+
+    let first = store
+        .list_session_summaries(None, None, MAX_LIST_PAGE_SIZE)
+        .await?;
+    assert_eq!(first.sessions.len(), MAX_LIST_PAGE_SIZE);
+    assert_eq!(first.sessions[0].session_id.as_str(), newest);
+    assert!(first.sessions[0].workspace_root.is_none());
+    assert!(
+        first
+            .sessions
+            .windows(2)
+            .all(|pair| pair[0].session_id.as_str() > pair[1].session_id.as_str())
+    );
+
+    let cursor = first.next_cursor.ok_or("missing global session cursor")?;
+    let next = store
+        .list_session_summaries(None, Some(cursor), MAX_LIST_PAGE_SIZE)
+        .await?;
+    assert_eq!(next.sessions.len(), 1);
+    assert_eq!(next.sessions[0].session_id.as_str(), "session-000");
+    assert!(next.next_cursor.is_none());
+
+    let first = store
+        .list_session_summaries_with_workspace(None, None, 1)
+        .await?;
+    let cursor = first
+        .next_cursor
+        .ok_or("missing workspace session cursor")?;
+    let next = store
+        .list_session_summaries_with_workspace(None, Some(cursor), MAX_LIST_PAGE_SIZE)
+        .await?;
+    assert_eq!(next.sessions.len(), MAX_LIST_PAGE_SIZE / 2 - 1);
+    assert!(
+        next.sessions
+            .iter()
+            .all(|entry| entry.workspace_root.as_ref() == Some(&root))
+    );
+    assert!(next.next_cursor.is_none());
     Ok(())
 }
