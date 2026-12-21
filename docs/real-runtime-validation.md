@@ -27,3 +27,20 @@ La prueba usa un workspace temporal vacío, SQLite en memoria y los adaptadores 
 4. Si necesita confirmar la configuración negociada, use el modo `--debug-log` solo en el entorno descartable y confirme `approval_policy="on-request"` en la traza. No suba las trazas; retire los datos de pruebas y cierre las sesiones al terminar.
 
 Esto verifica el comportamiento observado con las versiones probadas; no certifica aislamiento a nivel del sistema operativo.
+
+
+## Contrato STDIO de Claude Code (PR 7A)
+
+Con Claude Code 2.1.353 o posterior y una cuenta de prueba configurada con
+`claude auth login`, el siguiente test optativo comprueba la versión y el
+catálogo de `initialize` por STDIO. La prueba no envía un prompt.
+
+```sh
+cargo test --locked -p kat0-nexus-runtimes --test integration real_claude_initialize_contract -- --ignored
+```
+
+Con 2.1.353, una sonda aislada sin cuenta confirmó que el CLI acepta
+`--setting-sources ""`, omite la configuración de usuario de la sonda y responde a `initialize`, `set_model`,
+`set_permission_mode` en `plan` e `interrupt`. La prueba determinista
+`claude_catalog_turn_resume_timeout_and_cancellation` cubre el ciclo del turno
+sin cuenta. La mediación y la inyección MCP por sesión corresponden al PR 7B.

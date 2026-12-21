@@ -108,6 +108,7 @@ impl RuntimeAdapter for BurstAdapter {
                 final_text: String::new(),
                 real_input_tokens: None,
                 real_output_tokens: None,
+                cache_tokens: None,
                 context_used_tokens: None,
                 context_window_tokens: None,
                 error: None,

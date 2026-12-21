@@ -905,6 +905,28 @@ impl TokenSavingsBreakdown {
     }
 }
 
+/// Prompt cache token counts reported by a runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheTokenUsage {
+    /// Reported tokens written to the prompt cache.
+    pub creation: Option<u64>,
+    /// Reported tokens read from the prompt cache.
+    pub read: Option<u64>,
+}
+
+impl CacheTokenUsage {
+    /// Constructs a metric only when at least one counter was reported.
+    #[must_use]
+    pub const fn from_counts(creation: Option<u64>, read: Option<u64>) -> Option<Self> {
+        if creation.is_none() && read.is_none() {
+            None
+        } else {
+            Some(Self { creation, read })
+        }
+    }
+}
+
 /// Persisted telemetry record in SQLite `token_metrics`.
 ///
 /// Strictly separates estimated handoff savings from real token usage reported
@@ -936,6 +958,9 @@ pub struct TokenMetricRecord {
     pub real_input_tokens: Option<u64>,
     /// Real output tokens reported directly by the runtime (never estimated).
     pub real_output_tokens: Option<u64>,
+    /// Independent cache creation and read counters reported by the runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_tokens: Option<CacheTokenUsage>,
     /// Elapsed local compression latency in milliseconds.
     pub compression_ms: u64,
     /// Optional process peak resident memory (RSS) in KiB observed on host.

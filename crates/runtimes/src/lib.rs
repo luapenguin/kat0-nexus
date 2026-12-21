@@ -2,7 +2,7 @@
 
 //! Native Runtime Manager (Layer 2).
 //!
-//! Invokes official installed runtime binaries (`codex`, `agy`, future `opencode`)
+//! Invokes official installed runtime binaries (`codex`, `agy`, `claude`)
 //! directly via `tokio::process::Command` with separated arguments (never a shell)
 //! and Unix process-group isolation with graceful `SIGTERM -> grace -> SIGKILL`
 //! cleanup without `unsafe`.
@@ -135,6 +135,17 @@ pub(crate) async fn probe_runtime_with_timeout(
                 .find(|line| !line.is_empty())
                 .map(str::to_owned);
             if output.status.success() {
+                if report.runtime_type == RuntimeType::ClaudeCode
+                    && !report
+                        .version
+                        .as_deref()
+                        .is_some_and(adapters::claude::catalog::supported_version)
+                {
+                    return report.unavailable(
+                        DiscoveryFailureKind::UnsupportedVersion,
+                        "Claude Code 2.1.353 or newer is required".to_owned(),
+                    );
+                }
                 report.available = true;
                 report
             } else {

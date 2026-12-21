@@ -140,6 +140,7 @@ impl RuntimeAdapter for StubAdapter {
                 final_text: "ok".to_owned(),
                 real_input_tokens: None,
                 real_output_tokens: None,
+                cache_tokens: None,
                 context_used_tokens: None,
                 context_window_tokens: None,
                 error: None,

@@ -857,6 +857,7 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
                     final_text: String::new(),
                     real_input_tokens: None,
                     real_output_tokens: None,
+                    cache_tokens: None,
                     context_used_tokens: None,
                     context_window_tokens: None,
                     error: None,
@@ -877,6 +878,7 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
                 final_text: text,
                 real_input_tokens: reported_real_input,
                 real_output_tokens: reported_real_input.map(|_| 12),
+                cache_tokens: None,
                 context_used_tokens: context_usage
                     .map(|usage| usage.used)
                     .or(reported_real_input),

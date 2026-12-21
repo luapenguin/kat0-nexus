@@ -380,6 +380,16 @@ fn default_agents() -> BTreeMap<String, AgentConfig> {
         },
     );
     map.insert(
+        "claude".to_owned(),
+        AgentConfig {
+            enabled: true,
+            runtime_type: RuntimeType::ClaudeCode,
+            command: RuntimeType::ClaudeCode.official_command().to_owned(),
+            args: Vec::new(),
+            discover_models: true,
+        },
+    );
+    map.insert(
         "opencode".to_owned(),
         AgentConfig {
             enabled: false,
@@ -455,6 +465,8 @@ pub enum RuntimeType {
     CodexAppServer,
     /// Standard Agent Client Protocol (ACP) runtime.
     Acp,
+    /// Claude Code CLI stream-JSON protocol.
+    ClaudeCode,
 }
 
 impl RuntimeType {
@@ -464,6 +476,7 @@ impl RuntimeType {
         match self {
             Self::CodexAppServer => "codex",
             Self::Acp => "agy",
+            Self::ClaudeCode => "claude",
         }
     }
 
@@ -472,6 +485,7 @@ impl RuntimeType {
     pub const fn login_args(self) -> &'static [&'static str] {
         match self {
             Self::CodexAppServer | Self::Acp => &["login"],
+            Self::ClaudeCode => &["auth", "login"],
         }
     }
 
@@ -1466,10 +1480,19 @@ mod tests {
             RuntimeType::Acp.login_command("/opt/bin/agy"),
             "/opt/bin/agy login"
         );
+        assert_eq!(
+            RuntimeType::ClaudeCode.login_command("claude"),
+            "claude auth login"
+        );
         assert_eq!(RuntimeType::login_method_id("codex"), "codex-login");
         let defaults = NexusConfig::default();
         assert_eq!(defaults.agents["codex"].command, "codex");
         assert_eq!(defaults.agents["antigravity"].command, "agy");
+        assert_eq!(defaults.agents["claude"].command, "claude");
+        assert_eq!(
+            defaults.agents["claude"].runtime_type,
+            RuntimeType::ClaudeCode
+        );
     }
 
     #[test]

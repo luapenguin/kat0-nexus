@@ -1235,6 +1235,7 @@ async fn rich_turn_events_stream_to_zed_and_populate_task_state_and_tool_summary
                     final_text: "Done checking.".to_owned(),
                     real_input_tokens: Some(25),
                     real_output_tokens: Some(8),
+                    cache_tokens: None,
                     context_used_tokens: Some(25),
                     context_window_tokens: None,
                     error: None,
@@ -2073,6 +2074,7 @@ async fn turn_outcome_error_emits_typed_rpc_error_notice_and_redacted_cancel_met
                         final_text: String::new(),
                         real_input_tokens: Some(12),
                         real_output_tokens: Some(0),
+                        cache_tokens: None,
                         context_used_tokens: Some(12),
                         context_window_tokens: Some(64_000),
                         error: Some(CoreError::RuntimeAuthRequired {
@@ -2087,6 +2089,7 @@ async fn turn_outcome_error_emits_typed_rpc_error_notice_and_redacted_cancel_met
                     final_text: String::new(),
                     real_input_tokens: None,
                     real_output_tokens: None,
+                    cache_tokens: None,
                     context_used_tokens: None,
                     context_window_tokens: None,
                     error: Some(CoreError::Runtime(

@@ -225,8 +225,17 @@ fn append_metrics_section(
             |kb| format!("{:.1}MiB", kb as f64 / 1024.0),
         );
         let target_label = format_runtime_model(&m.runtime_id, m.model_id.as_deref());
+        let cache = m.cache_tokens.map_or_else(String::new, |cache| {
+            let creation = cache
+                .creation
+                .map_or_else(|| "n/a".to_owned(), |v| v.to_string());
+            let read = cache
+                .read
+                .map_or_else(|| "n/a".to_owned(), |v| v.to_string());
+            format!(", cache_creation={creation}, cache_read={read}")
+        });
         out.push_str(&format!(
-            "  - {} @ {}: est_handoff={}->{} tok ({}->{} B), saved[cp={}, dedup={}, ref={}, mcp={}, comp={}], real_runtime=[in={}, out={}], backend={}, comp_ms={}, rss={}, fallback={}\n",
+            "  - {} @ {}: est_handoff={}->{} tok ({}->{} B), saved[cp={}, dedup={}, ref={}, mcp={}, comp={}], real_runtime=[in={}, out={}{cache}], backend={}, comp_ms={}, rss={}, fallback={}\n",
             m.turn_id.as_str(),
             target_label,
             m.estimated_original_tokens,
@@ -525,11 +534,37 @@ mod tests {
                 },
                 real_input_tokens: Some(310),
                 real_output_tokens: Some(64),
+                cache_tokens: None,
                 compression_ms: 2,
                 peak_rss_kb: Some(40_960),
                 used_fallback: false,
                 compressor_backend: "llmlingua-2-local".to_owned(),
                 recorded_at_ms: 1_700_000_000_100,
+            })
+            .await?;
+        store
+            .record_token_metric(TokenMetricRecord {
+                metric_id: None,
+                session_id: sid.clone(),
+                runtime_id: RuntimeId::new("claude")?,
+                model_id: Some("claude-sonnet".to_owned()),
+                turn_id: TurnId::new("turn-3")?,
+                estimated_original_bytes: 500,
+                estimated_final_bytes: 500,
+                estimated_original_tokens: 100,
+                estimated_final_tokens: 100,
+                savings: TokenSavingsBreakdown::default(),
+                real_input_tokens: Some(8),
+                real_output_tokens: Some(23),
+                cache_tokens: kat0_nexus_core::session::CacheTokenUsage::from_counts(
+                    Some(18),
+                    None,
+                ),
+                compression_ms: 0,
+                peak_rss_kb: None,
+                used_fallback: false,
+                compressor_backend: "noop".to_owned(),
+                recorded_at_ms: 1_700_000_000_200,
             })
             .await?;
 
@@ -539,6 +574,9 @@ mod tests {
         assert!(rendered.contains("[assistant_message|compressible] @ antigravity/gemini-4-neon:"));
         assert!(rendered.contains("est_handoff=500->220 tok"));
         assert!(rendered.contains("real_runtime=[in=310, out=64]"));
+        assert!(
+            rendered.contains("real_runtime=[in=8, out=23, cache_creation=18, cache_read=n/a]")
+        );
         assert!(rendered.contains("backend=llmlingua-2-local"));
         Ok(())
     }
