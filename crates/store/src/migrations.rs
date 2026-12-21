@@ -390,6 +390,11 @@ mod tests {
     /// Builds a database at the requested historical version.
     fn database_at(target: u32) -> Result<Connection, Box<dyn std::error::Error>> {
         let conn = Connection::open_in_memory()?;
+        initialize_fixture(&conn, target)?;
+        Ok(conn)
+    }
+
+    fn initialize_fixture(conn: &Connection, target: u32) -> TestResult {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA_MIGRATIONS_DDL)?;
         for &(version, sql) in MIGRATIONS.iter().filter(|(version, _)| *version <= target) {
@@ -399,7 +404,7 @@ mod tests {
                 params![version],
             )?;
         }
-        Ok(conn)
+        Ok(())
     }
 
     fn insert_event(conn: &Connection, session: &str, content: &str) -> rusqlite::Result<i64> {
@@ -413,9 +418,16 @@ mod tests {
     }
 
     #[test]
-    fn v11_preserves_old_metrics_and_independent_cache_counters() -> TestResult {
+    fn file_backed_v9_and_v10_upgrade_to_v11_and_preserve_metrics() -> TestResult {
+        use crate::sqlite::SqliteStore;
+        use kat0_nexus_core::session::{CacheTokenUsage, SessionId};
+        use kat0_nexus_core::traits::SessionStore;
+
         for initial in [9, 10] {
-            let mut conn = database_at(initial)?;
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("legacy.db");
+            let conn = Connection::open(&path)?;
+            initialize_fixture(&conn, initial)?;
             conn.execute_batch(
                 "INSERT INTO sessions (session_id, created_at_ms, updated_at_ms)
                  VALUES ('s', 1, 1);
@@ -424,31 +436,32 @@ mod tests {
                     compression_ms, used_fallback, recorded_at_ms)
                  VALUES ('s', 'codex', 't', 20, 10, 42, 1, 0, 1);",
             )?;
-            apply_migrations(&mut conn)?;
-            conn.execute(
-                "UPDATE token_metrics SET real_cache_read_input_tokens = 0",
-                [],
-            )?;
-            apply_migrations(&mut conn)?;
-            let counts = conn.query_row(
-                "SELECT real_input_tokens, real_cache_creation_input_tokens,
-                   real_cache_read_input_tokens FROM token_metrics",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, Option<i64>>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
-                    ))
-                },
-            )?;
-            assert_eq!(counts, (42, None, Some(0)));
-            let migrations: u32 = conn.query_row(
-                "SELECT count(*) FROM schema_migrations WHERE version = 11",
-                [],
-                |row| row.get(0),
-            )?;
-            assert_eq!(migrations, 1);
+            drop(conn);
+
+            let session = SessionId::new("s")?;
+            {
+                let store = SqliteStore::open(&path)?;
+                let health = store.health_check()?;
+                assert_eq!(health.schema_version, LATEST_SCHEMA_VERSION);
+                assert_eq!(health.journal_mode, "wal");
+                assert!(health.fts5_ready && health.permissions_restricted);
+                let mut legacy = store
+                    .latest_token_metric(&session)?
+                    .ok_or("v9 token metrics lost")?;
+                assert_eq!(legacy.real_input_tokens, Some(42));
+                assert_eq!(legacy.cache_tokens, None);
+                legacy.metric_id = None;
+                legacy.cache_tokens = CacheTokenUsage::from_counts(None, Some(0));
+                store.record_token_metric(&legacy)?;
+            }
+            let reopened = SqliteStore::open(&path)?;
+            let metrics = reopened.list_token_metrics(&session)?;
+            assert_eq!(metrics.len(), 2);
+            assert_eq!(metrics[0].cache_tokens, None);
+            assert_eq!(
+                metrics[1].cache_tokens,
+                CacheTokenUsage::from_counts(None, Some(0))
+            );
         }
         Ok(())
     }

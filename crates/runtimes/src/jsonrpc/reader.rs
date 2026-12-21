@@ -2,16 +2,19 @@
 
 //! Bounded inbound framing and diagnostic capture for child output pipes.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
 use kat0_nexus_core::config::PayloadLimits;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::redaction::{WireDirection, WireTracer};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdout};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
+
+use crate::command_capture::{push_suffix, read_redacted_pipe};
 
 const MAX_STDERR_TAIL_BYTES: usize = 2_048;
 
@@ -95,7 +98,7 @@ where
 #[derive(Debug)]
 pub(crate) struct ChildReader {
     stdout: BufReader<ChildStdout>,
-    stderr_tail: Arc<Mutex<Vec<u8>>>,
+    stderr_tail: Arc<Mutex<VecDeque<u8>>>,
     stderr_task: Option<JoinHandle<()>>,
     limits: PayloadLimits,
     tracer: WireTracer,
@@ -110,35 +113,26 @@ impl ChildReader {
         limits: PayloadLimits,
         tracer: WireTracer,
     ) -> Self {
-        let stderr_tail = Arc::new(Mutex::new(Vec::new()));
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
         let stderr_tracer = tracer.clone();
         let stderr_channel = format!("{channel}-stderr");
-        let stderr_task = stderr.map(|mut stderr_pipe| {
+        let stderr_task = stderr.map(|stderr_pipe| {
             let tail = Arc::clone(&stderr_tail);
+            let redactor = stderr_tracer.shared_redactor().snapshot();
             tokio::spawn(async move {
-                let mut chunk = [0_u8; 512];
-                loop {
-                    match stderr_pipe.read(&mut chunk).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if stderr_tracer.has_sink() {
-                                let text = String::from_utf8_lossy(&chunk[..n]);
-                                for line in text.lines() {
-                                    let trimmed = line.trim();
-                                    if !trimmed.is_empty() {
-                                        stderr_tracer.record_stderr(&stderr_channel, trimmed);
-                                    }
-                                }
-                            }
-                            let mut guard = tail.lock().await;
-                            guard.extend_from_slice(&chunk[..n]);
-                            if guard.len() > MAX_STDERR_TAIL_BYTES {
-                                let excess = guard.len() - MAX_STDERR_TAIL_BYTES;
-                                guard.drain(..excess);
-                            }
+                let tail = &tail;
+                let stderr_tracer = &stderr_tracer;
+                let stderr_channel = stderr_channel.as_str();
+                let _ = read_redacted_pipe(stderr_pipe, &redactor, move |text| async move {
+                    if stderr_tracer.has_sink() {
+                        for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                            stderr_tracer.record_stderr(stderr_channel, line);
                         }
                     }
-                }
+                    push_suffix(&mut *tail.lock().await, &text, MAX_STDERR_TAIL_BYTES);
+                    Ok(())
+                })
+                .await;
             })
         });
 
@@ -175,11 +169,11 @@ impl ChildReader {
         {
             self.stderr_task = None;
         }
-        let guard = self.stderr_tail.lock().await;
+        let mut guard = self.stderr_tail.lock().await;
         if guard.is_empty() {
             return None;
         }
-        let raw = String::from_utf8_lossy(&guard);
+        let raw = String::from_utf8_lossy(guard.make_contiguous());
         let redacted = self.tracer.redact(raw.trim());
         if redacted.is_empty() {
             None

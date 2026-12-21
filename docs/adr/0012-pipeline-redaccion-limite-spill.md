@@ -13,7 +13,7 @@
 
 ## Aplicación
 
-La captura de runtimes mantiene el estado de redacción por flujo, retiene solo texto redactado y comparte un presupuesto con prioridad para `stderr`. MCP aplica el margen sobre el resultado completo o su precorte, y solicita la persistencia confirmada a través del recorder de ACP. ACP centraliza la creación de vistas previas y blobs para resultados MCP y mensajes del asistente.
+La captura de runtimes mantiene el estado de redacción por flujo, retiene solo texto redactado y comparte un presupuesto con prioridad para `stderr`. El transporte de runtimes también mantiene el estado de redacción de `stderr` antes de recortar la cola de diagnósticos o enviar fragmentos al registro. MCP aplica el margen sobre el resultado completo o su precorte, y solicita la persistencia confirmada a través del recorder de ACP. ACP centraliza la creación de vistas previas y blobs para resultados MCP y mensajes del asistente.
 
 La recuperación valida la pertenencia a la sesión antes de cargar el blob y aplica la redacción vigente para cubrir datos históricos y secretos registrados después del guardado.
 

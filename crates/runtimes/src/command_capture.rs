@@ -28,19 +28,26 @@ pub(crate) async fn capture_command(
         ..Capture::default()
     });
     tokio::try_join!(
-        read_pipe(stdout, false, redactor, &capture, chunk_tx.as_ref()),
-        read_pipe(stderr, true, redactor, &capture, chunk_tx.as_ref()),
+        read_redacted_pipe(stdout, redactor, |text| {
+            retain_and_forward(text, false, &capture, chunk_tx.as_ref())
+        }),
+        read_redacted_pipe(stderr, redactor, |text| {
+            retain_and_forward(text, true, &capture, chunk_tx.as_ref())
+        }),
     )?;
     Ok(capture.into_inner().map_err(io::Error::other)?.finish())
 }
 
-async fn read_pipe(
+/// Reads UTF-8 chunks and redacts registered secrets before forwarding them.
+pub(crate) async fn read_redacted_pipe<F, Fut>(
     mut pipe: impl AsyncRead + Unpin,
-    stderr: bool,
     redactor: &SecretRedactor,
-    capture: &Mutex<Capture>,
-    tx: Option<&mpsc::Sender<String>>,
-) -> io::Result<()> {
+    mut consume: F,
+) -> io::Result<()>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = io::Result<()>>,
+{
     let mut redactor = StreamingRedactor::new(redactor.clone());
     let mut buf = vec![0; CHUNK_BYTES + 3].into_boxed_slice();
     let mut pending = 0;
@@ -60,9 +67,9 @@ async fn read_pipe(
             rest = &rest[err.valid_up_to() + invalid_len..];
         }
         let text = redactor.push_chunk(&String::from_utf8_lossy(&bytes[..complete]));
-        retain_and_forward(text, stderr, capture, tx).await?;
+        consume(text).await?;
         if n == 0 {
-            return retain_and_forward(redactor.finish(), stderr, capture, tx).await;
+            return consume(redactor.finish()).await;
         }
         pending = bytes.len() - complete;
         buf.copy_within(complete..complete + pending, 0);
@@ -253,7 +260,8 @@ fn keep_suffix(bytes: &mut VecDeque<u8>, limit: usize) {
     bytes.drain(..start);
 }
 
-fn push_suffix(bytes: &mut VecDeque<u8>, text: &str, limit: usize) {
+/// Retains the latest complete UTF-8 characters within the byte limit.
+pub(crate) fn push_suffix(bytes: &mut VecDeque<u8>, text: &str, limit: usize) {
     let mut start = text.len().saturating_sub(limit);
     while !text.is_char_boundary(start) {
         start += 1;

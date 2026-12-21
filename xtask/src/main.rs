@@ -2,7 +2,7 @@
 
 //! Release automation helpers invoked by `kat0-pipeline` sub-workflows.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -109,6 +109,82 @@ fn capture_tool_version(program: &str, args: &[&str]) -> String {
         .unwrap_or_else(|| "unavailable".to_owned())
 }
 
+fn read_registry_json(root: &Path, relative: &str) -> Result<serde_json::Value, String> {
+    let raw = fs::read_to_string(root.join(relative))
+        .map_err(|err| format!("failed reading {relative}: {err}"))?;
+    serde_json::from_str(&raw).map_err(|err| format!("failed parsing {relative}: {err}"))
+}
+
+fn verify_registry(root: &Path, version: &str) -> Result<(), String> {
+    let mut agent = read_registry_json(root, "registry/kat0-nexus/agent.json")?;
+    let icon = agent["icon"]
+        .as_str()
+        .ok_or_else(|| "agent manifest is missing icon".to_owned())?;
+    // The same icon is relative to a different directory in the aggregate registry.
+    agent["icon"] = format!("kat0-nexus/{icon}").into();
+    let registry = read_registry_json(root, "registry/registry.json")?;
+    let mut entries = registry["agents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["id"] == "kat0-nexus");
+    if agent["id"] != "kat0-nexus" || entries.next() != Some(&agent) || entries.next().is_some() {
+        return Err(
+            "expected one kat0-nexus registry entry matching registry/kat0-nexus/agent.json".into(),
+        );
+    }
+    verify_registry_distribution(
+        &agent,
+        version,
+        &read_expected_targets(&root.join("release.toml"))?,
+    )
+}
+
+fn verify_registry_distribution(
+    agent: &serde_json::Value,
+    version: &str,
+    targets: &[(String, String)],
+) -> Result<(), String> {
+    const REPOSITORY: &str = "https://github.com/luapenguin/kat0-nexus";
+    if agent["version"] != version || agent["repository"] != REPOSITORY {
+        return Err(format!(
+            "registry must refer to kat0-nexus v{version} in {REPOSITORY}"
+        ));
+    }
+    let binaries = agent["distribution"]["binary"]
+        .as_object()
+        .ok_or_else(|| "registry is missing distribution.binary".to_owned())?;
+    let mut expected = BTreeMap::new();
+    for (triple, archive) in targets {
+        let (arch, platform) = triple
+            .split_once('-')
+            .ok_or_else(|| format!("invalid release target {triple}"))?;
+        let os = match platform {
+            "apple-darwin" => "darwin",
+            "unknown-linux-gnu" => "linux",
+            _ => return Err(format!("unsupported registry target {triple}")),
+        };
+        if expected.insert(format!("{os}-{arch}"), format!(
+            "{REPOSITORY}/releases/download/v{version}/kat0-nexus-v{version}-{triple}.{archive}"
+        )).is_some() {
+            return Err(format!("duplicate registry target {triple}"));
+        }
+    }
+    if binaries.len() != expected.len()
+        || expected.iter().any(|(platform, url)| {
+            binaries
+                .get(platform)
+                .and_then(|entry| entry["archive"].as_str())
+                != Some(url.as_str())
+        })
+    {
+        return Err(format!(
+            "registry binaries must match the release.toml targets and v{version} archive URLs"
+        ));
+    }
+    Ok(())
+}
+
 fn verify_release() -> Result<(), String> {
     let version = read_workspace_version(Path::new("Cargo.toml"))?;
     let expected_tag = format!("v{version}");
@@ -126,6 +202,7 @@ fn verify_release() -> Result<(), String> {
     let changelog = fs::read_to_string("CHANGELOG.md")
         .map_err(|err| format!("failed reading CHANGELOG.md: {err}"))?;
     let notes = extract_changelog_section(&changelog, &version)?;
+    verify_registry(Path::new("."), &version)?;
 
     fs::create_dir_all(REPORTS_DIR)
         .map_err(|err| format!("failed creating {REPORTS_DIR}: {err}"))?;
@@ -565,6 +642,21 @@ mod tests {
         assert!(!is_prerelease_version("0.1.3"));
         assert!(!is_prerelease_version("0.1.3+build.1"));
         assert!(is_prerelease_version("0.1.4-rc.1"));
+    }
+
+    #[test]
+    fn verifies_registry_version_and_rejects_stale_assets() -> Result<(), String> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .ok_or_else(|| "missing workspace root".to_owned())?;
+        let version = read_workspace_version(&root.join("Cargo.toml"))?;
+        verify_registry(root, &version)?;
+        assert!(verify_registry(root, "0.0.0").is_err());
+        let targets = read_expected_targets(&root.join("release.toml"))?;
+        let mut agent = read_registry_json(root, "registry/kat0-nexus/agent.json")?;
+        agent["distribution"]["binary"]["linux-x86_64"]["archive"] = "stale".into();
+        assert!(verify_registry_distribution(&agent, &version, &targets).is_err());
+        Ok(())
     }
 
     #[test]

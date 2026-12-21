@@ -71,7 +71,9 @@ pub(super) async fn respond(
         if matches!(access, Some(Access::Command))
             && (!bash_sandboxed
                 || native.mcp.has_token()
-                || input["dangerouslyDisableSandbox"] == true)
+                || input
+                    .get("dangerouslyDisableSandbox")
+                    .is_some_and(|flag| flag.as_bool() != Some(false)))
         {
             return deny();
         }
@@ -128,32 +130,39 @@ fn operation(access: Access, input: &Value) -> Option<OperationKind> {
     };
     match access {
         Access::Command => {
-            // Shell expansions and compound commands cannot be represented by one policy operation.
+            // Preserve the same argv boundaries the shell uses for a simple command.
+            // Assignments, shell separators, and comments change what the policy would see.
             let line = field("command")?;
-            if line.chars().any(|c| {
-                c.is_control()
-                    || matches!(
-                        c,
-                        '$' | '`'
-                            | '\\'
-                            | '\''
-                            | '"'
-                            | ';'
-                            | '|'
-                            | '&'
-                            | '<'
-                            | '>'
-                            | '('
-                            | ')'
-                            | '*'
-                            | '?'
-                            | '['
-                            | ']'
-                            | '{'
-                            | '}'
-                            | '~'
-                    )
-            }) {
+            let program = line.split(' ').find(|token| !token.is_empty())?;
+            if program.contains('=')
+                || line.chars().any(|c| {
+                    c.is_control()
+                        || (c.is_whitespace() && c != ' ')
+                        || matches!(
+                            c,
+                            '$' | '`'
+                                | '\\'
+                                | '\''
+                                | '"'
+                                | ';'
+                                | '|'
+                                | '&'
+                                | '<'
+                                | '>'
+                                | '('
+                                | ')'
+                                | '*'
+                                | '?'
+                                | '['
+                                | ']'
+                                | '{'
+                                | '}'
+                                | '~'
+                                | '#'
+                                | '!'
+                        )
+                })
+            {
                 return None;
             }
             OperationKind::from_command_line(line, Vec::new())
@@ -226,4 +235,32 @@ async fn valid_native_path(native: &NativeSession, operation: &OperationKind) ->
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn claude_shell_approval_requires_one_literal_program_and_argv() {
+        for command in [
+            "sample\u{00a0}arg",
+            "COLOR=off sample",
+            "sample # comment",
+            "sample\targ",
+        ] {
+            assert!(operation(Access::Command, &json!({"command":command})).is_none());
+        }
+        assert_eq!(
+            operation(
+                Access::Command,
+                &json!({"command":"  sample  --color=off "})
+            ),
+            Some(OperationKind::TerminalCommand {
+                command: "sample".into(),
+                args: vec!["--color=off".into()],
+            }),
+        );
+    }
 }
