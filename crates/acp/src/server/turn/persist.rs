@@ -26,10 +26,10 @@ use crate::updates::emit_usage_update;
 
 use kat0_nexus_core::text::truncate_utf8;
 
-use super::super::prompt_content::spill_large_output;
 use super::super::state::ServerState;
 use super::reserve::PromptPayload;
 use super::sink::{MAX_COMPACT_PREVIEW_BYTES, TurnActivityTracker};
+use crate::payload_spill::spill_large_output;
 
 /// Embedded text resources larger than this threshold are spilled to
 /// `payload_blobs` (`blake3`) when persisting `UserPrompt` in `session_events`.

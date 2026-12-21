@@ -20,6 +20,7 @@ mod bypass;
 mod client;
 mod credentials;
 mod manager;
+mod output;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -39,6 +40,7 @@ pub use credentials::{BrokerCredentialResolver, EnvCredentialProvider};
 pub use manager::{
     LocalMcpManager, LocalMcpStartOptions, LocalMcpStartupReport, build_local_upstream_client,
 };
+pub use output::{MAX_MCP_INLINE_BYTES, MAX_MCP_PREVIEW_BYTES};
 
 /// Reserved intermediary tool names for progressive MCP tool discovery.
 pub const PROGRESSIVE_SEARCH_TOOL: &str = "nexus_search_tools";

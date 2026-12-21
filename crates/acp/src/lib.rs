@@ -17,6 +17,7 @@ mod elicitation;
 mod errors;
 mod fs_bridge;
 mod mcp_bridge;
+mod payload_spill;
 mod permissions;
 mod server;
 mod session_lifecycle;

@@ -12,6 +12,9 @@ use secrecy::{ExposeSecret, SecretString};
 use crate::error::CoreError;
 use crate::text::truncate_utf8;
 
+/// Byte threshold above which asynchronous callers offload redaction.
+pub const REDACT_BLOCKING_THRESHOLD_BYTES: usize = 64 * 1024;
+
 /// Text replacing every registered secret.
 const REDACTED_MARKER: &str = "[REDACTED]";
 
@@ -166,6 +169,15 @@ impl SecretRedactor {
                 })
             })
             .unwrap_or(input.len())
+    }
+
+    /// Checks whether text contains a registered secret without transforming it.
+    #[must_use]
+    pub fn contains_secret(&self, input: &str) -> bool {
+        self.secrets
+            .iter()
+            .chain(&self.ephemeral)
+            .any(|secret| input.contains(secret.expose_secret()))
     }
 
     /// Returns the byte length of the longest registered secret (`0` if empty).

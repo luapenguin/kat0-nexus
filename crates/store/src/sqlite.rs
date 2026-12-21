@@ -14,6 +14,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::session::PayloadBlob;
+use kat0_nexus_core::traits::NewSessionEvent;
 use rusqlite::Connection;
 
 use crate::migrations::apply_migrations;
@@ -70,6 +72,15 @@ fn activate_wal(conn: &Connection) -> Result<(), CoreError> {
 }
 
 impl SqliteStore {
+    pub(crate) fn append_tool_exchange(
+        &self,
+        call: &NewSessionEvent,
+        result: &NewSessionEvent,
+        blobs: &[PayloadBlob],
+    ) -> Result<(), CoreError> {
+        events::append_tool_exchange(&mut *self.lock_conn()?, call, result, blobs)
+    }
+
     /// Opens or creates a file-backed SQLite database in WAL mode with FTS5
     /// and restrictive owner-only Unix permissions (`0700` dir / `0600` file).
     pub fn open(path: &Path) -> Result<Self, CoreError> {

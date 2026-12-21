@@ -232,6 +232,17 @@ impl AsyncSqliteStore {
             .await
     }
 
+    /// Atomically appends a tool call and result with the result's session-owned blob.
+    pub async fn append_tool_exchange(
+        &self,
+        call: NewSessionEvent,
+        result: NewSessionEvent,
+        blob: Option<PayloadBlob>,
+    ) -> Result<(), CoreError> {
+        self.run(move |s| s.append_tool_exchange(&call, &result, blob.as_slice()))
+            .await
+    }
+
     /// Returns one ascending page of events after `after_event_id` and up to
     /// `max_event_id` inclusive, capped at [`MAX_EVENT_PAGE_SIZE`].
     pub async fn list_events_page(

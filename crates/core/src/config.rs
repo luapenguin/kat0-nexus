@@ -20,7 +20,7 @@ const MAX_PARALLEL_AGENTS_CAP: usize = 64;
 /// Hard upper bound on `limits.max_message_bytes` (64 MiB).
 const MAX_MESSAGE_BYTES_CAP: usize = 64 * 1024 * 1024;
 /// Hard upper bound on `limits.max_tool_output_bytes` (16 MiB).
-const MAX_TOOL_OUTPUT_BYTES_CAP: usize = 16 * 1024 * 1024;
+pub const MAX_TOOL_OUTPUT_BYTES_CAP: usize = 16 * 1024 * 1024;
 /// Hard upper bound on `limits.max_trace_line_bytes` (1 MiB).
 const MAX_TRACE_LINE_BYTES_CAP: usize = 1024 * 1024;
 /// Hard upper bound on `limits.max_terminal_stream_bytes` (32 MiB).
@@ -1362,7 +1362,7 @@ pub struct PayloadLimits {
     /// Maximum accepted byte size for a single ACP/App Server/MCP frame.
     #[serde(default = "default_max_message_bytes")]
     pub max_message_bytes: usize,
-    /// Maximum inline byte size for tool outputs before spilling to `payload_ref`.
+    /// Maximum retained MCP tool payload size and spill threshold for ACP assistant text.
     #[serde(default = "default_max_tool_output_bytes")]
     pub max_tool_output_bytes: usize,
     /// Maximum byte length emitted per `--trace-wire` diagnostic line.

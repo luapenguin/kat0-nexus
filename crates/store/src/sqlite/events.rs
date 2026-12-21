@@ -21,6 +21,45 @@ pub(super) fn append(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| CoreError::storage("failed to begin append transaction", err))?;
 
+    let (event_id, content_hash) = insert_event(&tx, event, blobs)?;
+    tx.commit()
+        .map_err(|err| CoreError::storage("failed to commit appended event", err))?;
+
+    Ok(SessionEvent {
+        event_id,
+        session_id: event.session_id.clone(),
+        turn_id: event.turn_id.clone(),
+        runtime_id: event.runtime_id.clone(),
+        model_id: event.model_id.clone(),
+        kind: event.kind,
+        criticality: event.criticality,
+        content_hash,
+        content: event.content.clone(),
+        created_at_ms: event.created_at_ms,
+    })
+}
+
+/// Appends the call, result, and result blobs as one observable exchange.
+pub(super) fn append_tool_exchange(
+    conn: &mut Connection,
+    call: &NewSessionEvent,
+    result: &NewSessionEvent,
+    blobs: &[PayloadBlob],
+) -> Result<(), CoreError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| CoreError::storage("failed to begin tool exchange transaction", err))?;
+    insert_event(&tx, call, &[])?;
+    insert_event(&tx, result, blobs)?;
+    tx.commit()
+        .map_err(|err| CoreError::storage("failed to commit tool exchange", err))
+}
+
+fn insert_event(
+    tx: &Transaction<'_>,
+    event: &NewSessionEvent,
+    blobs: &[PayloadBlob],
+) -> Result<(EventId, ContentHash), CoreError> {
     let content_hash = ContentHash::from_bytes(event.content.as_bytes());
     tx.prepare_cached(
         "INSERT INTO session_events
@@ -44,7 +83,7 @@ pub(super) fn append(
     let raw_event_id = tx.last_insert_rowid();
 
     for blob in blobs {
-        insert_owned_blob(&tx, &event.session_id, raw_event_id, blob)?;
+        insert_owned_blob(tx, &event.session_id, raw_event_id, blob)?;
     }
 
     tx.prepare_cached(
@@ -55,21 +94,7 @@ pub(super) fn append(
     .and_then(|mut stmt| stmt.execute(params![event.session_id.as_str(), event.created_at_ms]))
     .map_err(|err| CoreError::storage("failed to update session timestamp", err))?;
 
-    tx.commit()
-        .map_err(|err| CoreError::storage("failed to commit appended event", err))?;
-
-    Ok(SessionEvent {
-        event_id: event_id_from_sql(raw_event_id)?,
-        session_id: event.session_id.clone(),
-        turn_id: event.turn_id.clone(),
-        runtime_id: event.runtime_id.clone(),
-        model_id: event.model_id.clone(),
-        kind: event.kind,
-        criticality: event.criticality,
-        content_hash,
-        content: event.content.clone(),
-        created_at_ms: event.created_at_ms,
-    })
+    Ok((event_id_from_sql(raw_event_id)?, content_hash))
 }
 
 /// Stores `blob` unless already present and links it to the session. The first link is

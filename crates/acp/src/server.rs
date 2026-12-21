@@ -43,9 +43,7 @@ use crate::session_lifecycle::{
 };
 use crate::subagents::handle_subagent_spawn;
 
-pub(crate) use prompt_content::{
-    canonicalize_cwd, random_id_nonce, resolve_resource_path, spill_large_output,
-};
+pub(crate) use prompt_content::{canonicalize_cwd, random_id_nonce, resolve_resource_path};
 pub(crate) use session_handlers::process_client_forwarded_mcp_state;
 pub(crate) use state::{LogicalSessionState, ServerState, TurnLifecycle};
 
@@ -255,7 +253,6 @@ impl AcpServer {
         let recorder = Arc::new(AcpMcpEventRecorder::new(
             self.state.store.clone(),
             self.state.redactor.clone(),
-            self.state.config.limits,
             Arc::downgrade(&self.state),
         ));
         let cred_resolver = BrokerCredentialResolver::default();

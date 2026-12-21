@@ -52,6 +52,72 @@ async fn concurrent_codex_sessions_scope_mcp_permissions_and_record_tool_events(
     use secrecy::ExposeSecret;
     use serde_json::Map;
 
+    const FIXTURE_SECRET: &str = "synthetic-mcp-output-sentinel";
+    const RESOLVE: &str = "resolve_payload_ref";
+
+    fn payload_fixture(rows: usize, marker: &str) -> String {
+        let row = "    { \"source\": \"workspace/src/lib.rs\", \"status\": \"compilé 🚀\" },\n";
+        format!(
+            "{{\n  \"marker\": \"{marker} {FIXTURE_SECRET}\",\n  \"entries\": [\n{}    null\n  ]\n}}",
+            row.repeat(rows)
+        )
+    }
+
+    async fn resolve_pages(
+        peer: &rmcp::Peer<rmcp::RoleClient>,
+        hash: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let mut recovered = String::new();
+        let mut offset = 0;
+        for _ in 0..64 {
+            let response = peer
+                .call_tool(CallToolRequestParams::new(RESOLVE).with_arguments(
+                    serde_json::from_value(
+                        json!({"blob_hash": hash, "offset": offset, "max_bytes": 32768}),
+                    )?,
+                ))
+                .await?;
+            assert_ne!(response.is_error, Some(true));
+            let text = &response
+                .content
+                .first()
+                .and_then(|block| block.as_text())
+                .ok_or("missing resolved page")?
+                .text;
+            assert_eq!(text.matches("<untrusted_mcp_tool_output ").count(), 1);
+            let (_, framed_body) = text.split_once('\n').ok_or("missing frame")?;
+            let (header, page) = framed_body.split_once('\n').ok_or("missing page header")?;
+            let page = page
+                .strip_suffix("\n</untrusted_mcp_tool_output>")
+                .ok_or("missing closing frame")?;
+            recovered.push_str(page);
+            offset += page.len();
+            if header.ends_with("has_more=false") {
+                return Ok(recovered);
+            }
+            assert!(!page.is_empty());
+        }
+        Err("payload recovery exceeded the fixture page budget".into())
+    }
+
+    fn payload_hash(text: &str) -> Result<&str, Box<dyn std::error::Error>> {
+        let (_, citation) = text
+            .split_once("[payload_ref:")
+            .ok_or("missing payload reference")?;
+        let (hash, _) = citation
+            .split_once(']')
+            .ok_or("unterminated payload reference")?;
+        Ok(hash)
+    }
+
+    fn estimated_tokens(text: &str) -> Result<usize, Box<dyn std::error::Error>> {
+        let (prefix, rest) = text.split_once(" nonce=\"").ok_or("missing nonce")?;
+        let (_, suffix) = rest.split_once('"').ok_or("unterminated nonce")?;
+        Ok(kat0_nexus_context::count_tokens(&format!(
+            "{prefix} nonce=\"5f1c9a7e3b2d8046\"{suffix}"
+        )))
+    }
+
     // A simulated runtime that invokes the injected local loopback broker during its turn.
     struct BrokerCallingRuntime {
         runtime_id: RuntimeId,
@@ -163,16 +229,15 @@ async fn concurrent_codex_sessions_scope_mcp_permissions_and_record_tool_events(
                     .await
                     .map_err(|e| CoreError::Runtime(format!("broker tool call failed: {e}")))?;
                 let _ = mcp_client.cancel().await;
-                if res.is_error == Some(true) {
-                    return Err(CoreError::Runtime(format!("MCP tool was denied: {res:?}")));
-                }
-
                 let text = res
                     .content
                     .first()
                     .and_then(|c| c.as_text())
                     .map(|t| t.text.clone())
                     .unwrap_or_default();
+                if res.is_error == Some(true) && !text.contains("local-stdio-err-B") {
+                    return Err(CoreError::Runtime(format!("MCP tool was denied: {res:?}")));
+                }
                 sink(TurnEvent::TextDelta(text.clone()));
                 Ok(TurnOutcome {
                     state: TurnState::Completed,
@@ -202,6 +267,26 @@ async fn concurrent_codex_sessions_scope_mcp_permissions_and_record_tool_events(
 
     let dir = TempDir::new()?;
     let mcp_script = dir.path().join("local_stdio_mcp.sh");
+    let fixture_a = payload_fixture(3600, "local-stdio-ok-A");
+    let fixture_b = payload_fixture(15000, "local-stdio-ok-B");
+    let fixture_error = format!(
+        "error: local-stdio-err-B {FIXTURE_SECRET}\n{}",
+        "stack frame detail line for critical error preservation\n".repeat(400)
+    );
+    assert!((128 * 1024..=256 * 1024).contains(&fixture_a.len()));
+    assert!((1000 * 1024..=1024 * 1024).contains(&fixture_b.len()));
+    assert!(fixture_error.len() > 20 * 1024);
+    let path_over_cap = dir.path().join("output-over-cap.json");
+    let path_error = dir.path().join("output-error.json");
+    let path_a = dir.path().join("output-a.json");
+    let path_b = dir.path().join("output-b.json");
+    std::fs::write(&path_a, serde_json::to_string(&fixture_a)?)?;
+    std::fs::write(&path_b, serde_json::to_string(&fixture_b)?)?;
+    std::fs::write(
+        &path_over_cap,
+        serde_json::to_string(&payload_fixture(16000, "local-stdio-ok-over-cap"))?,
+    )?;
+    std::fs::write(&path_error, serde_json::to_string(&fixture_error)?)?;
     std::fs::write(
         &mcp_script,
         r#"#!/bin/sh
@@ -216,7 +301,25 @@ while IFS= read -r line; do
       ;;
     *'"method":"tools/call"'*)
       id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"local-stdio-ok"}],"isError":false}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":' "$id"
+      case "$line" in
+        *ONLY-SESSION-B-ERROR*)
+          cat "$4"
+          printf '}],"isError":true}}\n'
+          ;;
+        *ONLY-SESSION-B-OVER-CAP*)
+          cat "$3"
+          printf '}],"isError":false}}\n'
+          ;;
+        *ONLY-SESSION-A*)
+          cat "$1"
+          printf '}],"isError":false}}\n'
+          ;;
+        *)
+          cat "$2"
+          printf '}],"isError":false}}\n'
+          ;;
+      esac
       ;;
   esac
 done
@@ -226,6 +329,7 @@ done
 
     let mut cfg = NexusConfig::default();
     cfg.mcp.access_mode = McpAccessMode::LocalBroker;
+    cfg.limits.max_tool_output_bytes = 1024 * 1024;
     cfg.mcp.servers.insert(
         "local_stdio".to_owned(),
         McpServerConfig {
@@ -234,7 +338,12 @@ done
             transport: "stdio".to_owned(),
             url: None,
             command: Some(mcp_script.to_string_lossy().into_owned()),
-            args: Vec::new(),
+            args: vec![
+                path_a.to_string_lossy().into_owned(),
+                path_b.to_string_lossy().into_owned(),
+                path_over_cap.to_string_lossy().into_owned(),
+                path_error.to_string_lossy().into_owned(),
+            ],
             env: BTreeMap::new(),
             token_env: None,
             token_file: None,
@@ -256,7 +365,9 @@ done
         Some(Arc::new(store.clone())),
     );
     let tracer = WireTracer::new(false, 4096, SecretRedactor::new())?;
-    let server = AcpServer::new(cfg, store.clone(), registry, SecretRedactor::new(), tracer);
+    let mut redactor = SecretRedactor::new();
+    redactor.register(SecretString::from(FIXTURE_SECRET.to_owned()));
+    let server = AcpServer::new(cfg, store.clone(), registry, redactor, tracer);
 
     let (mut client_to_srv, srv_read) = tokio::io::duplex(65_536);
     let (srv_write, client_from_srv) = tokio::io::duplex(65_536);
@@ -354,8 +465,60 @@ done
         }))
     };
     send_json(&mut client_to_srv, &allow(a)?).await?;
-    let (result, _) = read_until_response_id(&mut client_reader, 3).await?;
+    let (result, updates) = read_until_response_id(&mut client_reader, 3).await?;
     assert_eq!(result["result"]["stopReason"], "end_turn");
+    let update_text = updates
+        .iter()
+        .find_map(|update| {
+            update["params"]["update"]["content"]["text"]
+                .as_str()
+                .filter(|text| text.contains("local-stdio-ok-A"))
+        })
+        .ok_or("missing model-facing MCP preview")?;
+    assert!(!update_text.contains(FIXTURE_SECRET));
+    let hash = payload_hash(update_text)?;
+
+    let resolve_client = |token: SecretString| {
+        let mut cfg = StreamableHttpClientTransportConfig::with_uri(url.clone());
+        cfg.auth_header = Some(token.expose_secret().to_owned());
+        ClientConfig::new(
+            Default::default(),
+            Implementation::new("payload-test", "0.1.0"),
+        )
+        .serve(StreamableHttpClientTransport::with_client(
+            reqwest::Client::new(),
+            cfg,
+        ))
+    };
+    let owner = resolve_client(token_a.clone()).await?;
+    let recovered = resolve_pages(owner.peer(), hash).await?;
+    owner.cancel().await?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&recovered)?,
+        serde_json::from_str::<Value>(&fixture_a.replace(FIXTURE_SECRET, "[REDACTED]"))?
+    );
+    assert!(!recovered.contains(FIXTURE_SECRET));
+    assert!(!recovered.contains('\n'));
+    let other = resolve_client(token_b.clone()).await?;
+    let denied = other
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new(RESOLVE)
+                .with_arguments(serde_json::from_value(json!({"blob_hash": hash}))?),
+        )
+        .await?;
+    assert_eq!(denied.is_error, Some(true));
+    other.cancel().await?;
+
+    let baseline = kat0_nexus_core::mcp::format_untrusted_mcp_output(
+        "local_stdio",
+        "local_status",
+        &fixture_a.replace(FIXTURE_SECRET, "[REDACTED]"),
+    );
+    let old_tokens = estimated_tokens(&baseline)?;
+    let new_tokens = estimated_tokens(update_text)?;
+    assert!(update_text.len() < baseline.len() / 10);
+    assert!(new_tokens < old_tokens / 10);
 
     send_json(
         &mut client_to_srv,
@@ -380,13 +543,13 @@ done
 
     send_json(&mut client_to_srv, &json!({
         "jsonrpc": "2.0", "id": 6, "method": "session/prompt",
-        "params": { "sessionId": b.as_str(), "prompt": [{ "type": "text", "text": "ONLY-SESSION-B" }] },
+        "params": { "sessionId": b.as_str(), "prompt": [{ "type": "text", "text": "ONLY-SESSION-B-OVER-CAP" }] },
     })).await?;
     let (result, _) = read_until_response_id(&mut client_reader, 6).await?;
     assert_eq!(result["result"]["stopReason"], "end_turn");
 
     // Calling MCP outside an active turn must be denied and audited in permission_audit.
-    let mut idle_cfg = StreamableHttpClientTransportConfig::with_uri(url);
+    let mut idle_cfg = StreamableHttpClientTransportConfig::with_uri(url.clone());
     idle_cfg.auth_header = Some(token_b.expose_secret().to_owned());
     let idle_client = ClientConfig::new(
         Default::default(),
@@ -433,18 +596,129 @@ done
             .collect();
         assert_eq!(calls.len(), count);
         assert_eq!(results.len(), count);
+        let expected_fixture = if session == a { &fixture_a } else { &fixture_b };
+        let hash =
+            kat0_nexus_core::session::ContentHash::from_hex(payload_hash(&results[0].content)?)?;
+        assert!(
+            store
+                .session_references_blob(session.clone(), hash.clone())
+                .await?
+        );
+        if session == b {
+            let owner = resolve_client(token_b.clone()).await?;
+            let recovered = resolve_pages(owner.peer(), hash.as_str()).await?;
+            owner.cancel().await?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&recovered)?,
+                serde_json::from_str::<Value>(&fixture_b.replace(FIXTURE_SECRET, "[REDACTED]"))?
+            );
+        }
+        let blob = store
+            .get_payload_blob(hash)
+            .await?
+            .ok_or("missing committed blob")?;
+        let text = String::from_utf8(blob.content_bytes)?;
+        assert!(!text.contains(FIXTURE_SECRET));
+        assert!(!text.contains("<untrusted_mcp_tool_output"));
+        assert!(!text.contains('\n'));
+        assert_eq!(
+            serde_json::from_str::<Value>(&text)?,
+            serde_json::from_str::<Value>(&expected_fixture.replace(FIXTURE_SECRET, "[REDACTED]"))?
+        );
         assert!(calls.iter().all(|event| event.content.contains(marker)));
         assert!(
             results
                 .iter()
                 .all(|event| event.content.contains("<untrusted_mcp_tool_output")
-                    && event.content.contains("local-stdio-ok"))
+                    && event.content.contains("local-stdio-ok")
+                    && event.content.contains("payload_ref:")
+                    && !event.content.contains(FIXTURE_SECRET))
         );
         assert!(
             calls
                 .iter()
                 .zip(results)
                 .all(|(call, result)| call.turn_id == result.turn_id)
+        );
+    }
+
+    let before = store.list_events_after(b.clone(), None).await?;
+    let bounded = before
+        .iter()
+        .filter(|event| event.kind == EventKind::ToolResult)
+        .find(|event| event.content.contains("local-stdio-ok-over-cap"))
+        .ok_or("missing capped payload result")?;
+    let hash = kat0_nexus_core::session::ContentHash::from_hex(payload_hash(&bounded.content)?)?;
+    let blob = store
+        .get_payload_blob(hash)
+        .await?
+        .ok_or("missing capped blob")?;
+    assert!(blob.content_bytes.len() <= 1024 * 1024);
+    let capped = String::from_utf8(blob.content_bytes)?;
+    assert!(capped.starts_with("{\n"));
+    assert!(capped.ends_with("[truncated by kat0-nexus payload limits]"));
+    assert!(!capped.contains(FIXTURE_SECRET));
+
+    // Oversized error outputs within max_tool_output_bytes stay intact in both the
+    // model response and the critical Event Store record without spilling.
+    send_json(&mut client_to_srv, &json!({
+        "jsonrpc": "2.0", "id": 7, "method": "session/prompt",
+        "params": { "sessionId": b.as_str(), "prompt": [{ "type": "text", "text": "ONLY-SESSION-B-ERROR" }] },
+    })).await?;
+    let (result, updates) = read_until_response_id(&mut client_reader, 7).await?;
+    assert_eq!(result["result"]["stopReason"], "end_turn");
+    let expected_error = fixture_error.replace(FIXTURE_SECRET, "[REDACTED]");
+    let error_update = updates
+        .iter()
+        .find_map(|update| {
+            update["params"]["update"]["content"]["text"]
+                .as_str()
+                .filter(|text| text.contains("local-stdio-err-B"))
+        })
+        .ok_or("missing critical MCP error output")?;
+    assert!(error_update.contains(&expected_error));
+    assert!(!error_update.contains(FIXTURE_SECRET));
+    assert!(!error_update.contains("payload_ref:"));
+    let before = store.list_events_after(b.clone(), None).await?;
+    let stored_error = before
+        .iter()
+        .filter(|event| event.kind == EventKind::ToolResult)
+        .find(|event| event.content.contains("local-stdio-err-B"))
+        .ok_or("missing stored critical MCP error event")?;
+    assert_eq!(
+        stored_error.criticality,
+        kat0_nexus_core::session::Criticality::Critical
+    );
+    assert!(stored_error.content.contains(&expected_error));
+    assert!(!stored_error.content.contains(FIXTURE_SECRET));
+    assert!(!stored_error.content.contains("payload_ref:"));
+
+    // Reject the second insert after the call insert to verify transaction rollback.
+    rusqlite::Connection::open(&db_path)?.execute_batch(
+        "CREATE TRIGGER fail_tool_result BEFORE INSERT ON session_events
+         WHEN NEW.kind = 'tool_result' BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;",
+    )?;
+    send_json(&mut client_to_srv, &json!({
+        "jsonrpc": "2.0", "id": 8, "method": "session/prompt",
+        "params": { "sessionId": b.as_str(), "prompt": [{ "type": "text", "text": "ONLY-SESSION-B" }] },
+    })).await?;
+    let (result, updates) = read_until_response_id(&mut client_reader, 8).await?;
+    assert_eq!(result["result"]["stopReason"], "end_turn");
+    let fallback = updates
+        .iter()
+        .find_map(|update| {
+            update["params"]["update"]["content"]["text"]
+                .as_str()
+                .filter(|text| text.contains("local-stdio-ok-B"))
+        })
+        .ok_or("missing fallback preview")?;
+    assert!(fallback.contains("[truncated by kat0-nexus payload limits]"));
+    assert!(!fallback.contains("payload_ref:"));
+    let after = store.list_events_after(b.clone(), None).await?;
+    for kind in [EventKind::ToolCall, EventKind::ToolResult] {
+        assert_eq!(
+            after.iter().filter(|e| e.kind == kind).count(),
+            before.iter().filter(|e| e.kind == kind).count()
         );
     }
 
