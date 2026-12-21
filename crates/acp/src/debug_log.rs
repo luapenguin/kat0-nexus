@@ -527,6 +527,8 @@ fn strip_heavy_payloads(value: &mut Value) {
     strip_payloads_at_depth(value, MAX_JSON_TRAVERSAL_DEPTH);
 }
 
+/// Strips large payloads with a budget of [`MAX_JSON_TRAVERSAL_DEPTH`] JSON levels.
+/// Each recursive call spends one level. At zero, the subtree is omitted.
 fn strip_payloads_at_depth(value: &mut Value, remaining: usize) {
     if remaining == 0 {
         omit_json_subtree(value);

@@ -11,7 +11,7 @@ use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
 use secrecy::SecretString;
 use serde_json::{Value, json};
 
-use crate::jsonrpc::{ChildJsonRpcClient, ChildJsonRpcSpawn, TurnTimeouts};
+use super::{ChildJsonRpcClient, ChildJsonRpcSpawn, TurnTimeouts};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 

@@ -22,24 +22,23 @@ use kat0_nexus_core::config::CompressionBackend;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::session::TokenBudget;
 use kat0_nexus_core::traits::PromptCompressor;
-use sha2::{Digest, Sha256};
 
 use crate::chunker::{Chunker512, MAX_MODEL_WINDOW_TOKENS, VerbatimShield, is_verbatim_sentinel};
 use crate::count_tokens;
 
 /// Artifact metadata and integrity specification for a local LLMLingua-2 model.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelArtifactSpec {
+pub(crate) struct ModelArtifactSpec {
     /// Upstream Hugging Face / model identifier.
-    pub model_id: &'static str,
+    pub(crate) model_id: &'static str,
     /// SPDX license identifier verified against `deny.toml` / project policy.
-    pub spdx_license: &'static str,
+    pub(crate) spdx_license: &'static str,
     /// Maximum sequence window supported by the backbone encoder.
-    pub max_sequence_tokens: usize,
+    pub(crate) max_sequence_tokens: usize,
     /// Approximate on-disk size in MiB (FP32 / INT8 ONNX weights + tokenizer).
-    pub disk_footprint_mb: u32,
+    pub(crate) disk_footprint_mb: u32,
     /// Approximate peak resident memory in MiB during local inference.
-    pub peak_ram_mb: u32,
+    pub(crate) peak_ram_mb: u32,
 }
 
 /// Official multilingual LLMLingua-2 BERT model evaluated in Stage 5.
@@ -51,10 +50,12 @@ pub(crate) const LLMLINGUA2_MULTILINGUAL_SPEC: ModelArtifactSpec = ModelArtifact
     peak_ram_mb: 950,
 };
 
+#[cfg(test)]
 impl ModelArtifactSpec {
     /// Computes the lowercase hexadecimal SHA-256 digest of model artifact bytes.
     #[must_use]
-    pub fn compute_sha256_hex(bytes: &[u8]) -> String {
+    fn compute_sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
         use std::fmt::Write as _;
 
         let digest = Sha256::digest(bytes);
@@ -66,7 +67,7 @@ impl ModelArtifactSpec {
     }
 
     /// Verifies `bytes` against an expected lowercase hexadecimal SHA-256 digest.
-    pub fn verify_sha256_bytes(bytes: &[u8], expected_hex: &str) -> Result<String, CoreError> {
+    fn verify_sha256_bytes(bytes: &[u8], expected_hex: &str) -> Result<String, CoreError> {
         let actual = Self::compute_sha256_hex(bytes);
         let normalized = expected_hex.trim().to_ascii_lowercase();
         if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {

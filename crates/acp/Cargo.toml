@@ -5,6 +5,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+# Keep tests/support.rs as a module of the contracts target.
+autotests = false
+
+[[test]]
+name = "contracts"
 
 [features]
 default = []
