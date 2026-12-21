@@ -4,6 +4,8 @@
 
 mod correlation;
 mod reader;
+#[cfg(all(test, unix))]
+mod tests;
 mod writer;
 
 pub(crate) use correlation::TurnTimeouts;

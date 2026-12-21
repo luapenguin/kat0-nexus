@@ -263,6 +263,9 @@ pub fn redact_elicitation_params(params: &mut Value, redactor: &SharedRedactor) 
     }
 }
 
+/// Traverses schema metadata with a budget of [`MAX_JSON_TRAVERSAL_DEPTH`] JSON levels.
+/// Recursing into a child spends one level. Visiting an item directly under
+/// `enum` or `examples` spends two. At zero, the subtree is omitted.
 fn redact_schema_value(
     value: &mut Value,
     redactor: &crate::redaction::SecretRedactor,
