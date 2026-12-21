@@ -71,6 +71,14 @@ pub enum CoreError {
     #[error("runtime error: {0}")]
     RuntimeTimedOut(String),
 
+    /// The external binary does not meet the supported version contract.
+    #[error("unsupported runtime version: {0}")]
+    RuntimeUnsupportedVersion(String),
+
+    /// The external runtime exceeded its model context capacity.
+    #[error("runtime context exceeded: {0}")]
+    RuntimeContextExceeded(String),
+
     /// External runtime reported missing or expired authentication.
     #[error("runtime '{runtime}' requires authentication: {detail}")]
     RuntimeAuthRequired {

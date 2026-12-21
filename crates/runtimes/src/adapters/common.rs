@@ -48,6 +48,9 @@ pub(crate) async fn probe_binary_version(
         return Err(match report.failure {
             Some(DiscoveryFailureKind::NotInstalled) => CoreError::RuntimeNotInstalled(detail),
             Some(DiscoveryFailureKind::TimedOut) => CoreError::RuntimeTimedOut(detail),
+            Some(DiscoveryFailureKind::UnsupportedVersion) => {
+                CoreError::RuntimeUnsupportedVersion(detail)
+            }
             _ => CoreError::Runtime(detail),
         });
     }

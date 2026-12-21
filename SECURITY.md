@@ -50,6 +50,8 @@ Release verification requires `SHA256SUMS.txt` to list each expected archive exa
 
 ## Explicit limits and residual risks
 
+- The Claude Code development adapter uses a closed built-in tool list with a wildcard deny rule, denies host tool requests, and passes an empty owner-only MCP configuration. It opts out of user, project, and local setting sources and requests that hooks, auto memory, and slash commands be disabled. Claude Code can still apply organization-managed settings. The launch flags rely on the official CLI for enforcement.
+
 - `kat0-nexus` relies on the operating system sandbox and the runtime's native restrictions for operations the runtime performs independently. Confirmation for agent control files applies to writes mediated by `kat0-nexus`.
 - Turns in the `uncertain` state whose external effects have not been confirmed are never retried automatically and never advance checkpoints.
 - MCP tool outputs and prior agent narratives are explicitly framed as untrusted data to mitigate prompt injection.

@@ -30,6 +30,8 @@ pub(crate) fn core_to_rpc(err: &CoreError, redactor: &SharedRedactor) -> JsonRpc
         | CoreError::Runtime(_)
         | CoreError::RuntimeNotInstalled(_)
         | CoreError::RuntimeTimedOut(_)
+        | CoreError::RuntimeUnsupportedVersion(_)
+        | CoreError::RuntimeContextExceeded(_)
         | CoreError::RuntimeAuthRequired { .. }
         | CoreError::RuntimeQuotaExhausted { .. }
         | CoreError::NativeSessionLost(_) => JsonRpcError::new(ERR_INTERNAL, safe_message),

@@ -93,7 +93,7 @@ where
 
 /// Owns the read side of a transport and its background diagnostics.
 #[derive(Debug)]
-pub(super) struct ChildReader {
+pub(crate) struct ChildReader {
     stdout: BufReader<ChildStdout>,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
     stderr_task: Option<JoinHandle<()>>,
@@ -103,7 +103,7 @@ pub(super) struct ChildReader {
 
 impl ChildReader {
     /// Attaches the child output pipes and starts capturing bounded stderr.
-    pub(super) fn new(
+    pub(crate) fn new(
         stdout: ChildStdout,
         stderr: Option<ChildStderr>,
         channel: &str,
@@ -152,12 +152,12 @@ impl ChildReader {
     }
 
     /// Reads a single frame under the caller's timeout.
-    pub(super) async fn read_line(&mut self) -> Result<Option<String>, CoreError> {
+    pub(crate) async fn read_line(&mut self) -> Result<Option<String>, CoreError> {
         read_bounded_line(&mut self.stdout, self.limits).await
     }
 
     /// Emits a redacted inbound trace for a received frame when enabled.
-    pub(super) fn trace_frame(&self, channel: &str, line: &str) {
+    pub(crate) fn trace_frame(&self, channel: &str, line: &str) {
         if let Some(trace_line) = self
             .tracer
             .format_frame(channel, WireDirection::Inbound, line)
@@ -167,7 +167,7 @@ impl ChildReader {
     }
 
     /// Returns a bounded, redacted stderr tail for EOF diagnostics.
-    pub(super) async fn redacted_stderr_summary(&mut self) -> Option<String> {
+    pub(crate) async fn redacted_stderr_summary(&mut self) -> Option<String> {
         if let Some(handle) = self.stderr_task.as_mut()
             && tokio::time::timeout(Duration::from_millis(50), handle)
                 .await

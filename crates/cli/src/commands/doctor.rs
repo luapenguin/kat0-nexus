@@ -110,7 +110,19 @@ async fn run_doctor(paths: &AppPaths, trace_wire: bool) -> Result<bool, CoreErro
 
     let reports = probe_configured_runtimes(&config).await;
     let any_enabled_available = print_runtime_reports(&reports);
-    let official = [RuntimeType::CodexAppServer, RuntimeType::Acp];
+    if from_file
+        && !config
+            .agents
+            .values()
+            .any(|agent| agent.runtime_type == RuntimeType::ClaudeCode)
+    {
+        println!("       [info] Explicit [agents] has no Claude Code ('claude-code') entry.");
+    }
+    let official = [
+        RuntimeType::CodexAppServer,
+        RuntimeType::Acp,
+        RuntimeType::ClaudeCode,
+    ];
     let commands = quoted_list(official.map(|runtime| runtime.official_command().to_owned()));
     let logins =
         quoted_list(official.map(|runtime| runtime.login_command(runtime.official_command())));

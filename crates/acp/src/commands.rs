@@ -261,8 +261,17 @@ async fn render_status(
             .real_output_tokens
             .map(|v| v.to_string())
             .unwrap_or_else(|| "unavailable".to_owned());
+        let cache = last.cache_tokens.map_or_else(String::new, |cache| {
+            let creation = cache
+                .creation
+                .map_or_else(|| "n/a".to_owned(), |v| v.to_string());
+            let read = cache
+                .read
+                .map_or_else(|| "n/a".to_owned(), |v| v.to_string());
+            format!(", cache_creation={creation}, cache_read={read}")
+        });
         out.push_str(&format!(
-            "- latest metrics (turn {}): real_tokens(in={real_in}, out={real_out}); estimated_handoff({} -> {} tokens, backend={})\n",
+            "- latest metrics (turn {}): real_tokens(in={real_in}, out={real_out}{cache}); estimated_handoff({} -> {} tokens, backend={})\n",
             last.turn_id.as_str(),
             last.estimated_original_tokens,
             last.estimated_final_tokens,

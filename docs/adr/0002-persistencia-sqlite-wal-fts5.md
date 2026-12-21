@@ -20,6 +20,7 @@
 
 9. Establecer `journal_size_limit = 67108864` por conexión en disco para limitar el espacio retenido tras un reinicio del WAL. Las transacciones y los lectores activos pueden hacer que el WAL supere temporalmente ese tamaño. Se conserva el comportamiento de checkpoint de SQLite.
 10. Añadir en la migración transaccional v10 el índice `idx_sessions_updated` para paginar por `(updated_at_ms DESC, session_id DESC)` sin ordenar toda la tabla. La CLI incluye sesiones sin directorio de trabajo. ACP conserva el requisito de directorio al paginar.
+11. Añadir en la migración transaccional v11 dos columnas anulables de caché de entrada a `token_metrics`. Cada contador refleja exclusivamente lo reportado por el runtime. Las filas anteriores conservan sus métricas y reciben `NULL` para ambos contadores.
 
 ## Consecuencias
 

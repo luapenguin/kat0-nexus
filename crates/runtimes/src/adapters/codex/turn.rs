@@ -250,6 +250,7 @@ impl<'a> TurnNotifications<'a> {
             final_text,
             real_input_tokens: counts.input,
             real_output_tokens: counts.output,
+            cache_tokens: None,
             context_used_tokens,
             context_window_tokens,
             error,

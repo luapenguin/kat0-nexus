@@ -18,6 +18,7 @@ use kat0_nexus_core::traits::CatalogCache;
 use tokio::task::JoinSet;
 
 use crate::adapters::antigravity::AntigravityAcpAdapter;
+use crate::adapters::claude::ClaudeCodeAdapter;
 use crate::adapters::codex::CodexAppServerAdapter;
 use crate::jsonrpc::TurnTimeouts;
 use crate::tasks::{describe_join_error, join_keyed};
@@ -42,6 +43,8 @@ pub enum DiscoveryFailureKind {
     AuthRequired,
     /// The runtime did not answer within its time budget.
     TimedOut,
+    /// The runtime version does not meet the protocol contract.
+    UnsupportedVersion,
     /// Any other failure, described only by its diagnostic text.
     Other,
 }
@@ -52,6 +55,7 @@ impl From<&CoreError> for DiscoveryFailureKind {
             CoreError::RuntimeNotInstalled(_) => Self::NotInstalled,
             CoreError::RuntimeAuthRequired { .. } => Self::AuthRequired,
             CoreError::RuntimeTimedOut(_) => Self::TimedOut,
+            CoreError::RuntimeUnsupportedVersion(_) => Self::UnsupportedVersion,
             _ => Self::Other,
         }
     }
@@ -149,6 +153,14 @@ impl AgentRegistry {
                     .with_turn_timeouts(turn_timeouts)
                     .with_blocked_env_vars(blocked_env_vars.clone()),
                 ),
+                RuntimeType::ClaudeCode => Arc::new(ClaudeCodeAdapter::new(
+                    runtime_id.clone(),
+                    agent_cfg.clone(),
+                    config.limits,
+                    tracer.clone(),
+                    turn_timeouts,
+                    blocked_env_vars.clone(),
+                )),
                 RuntimeType::Acp => Arc::new(
                     AntigravityAcpAdapter::new(
                         runtime_id.clone(),
@@ -370,6 +382,10 @@ mod tests {
             (
                 CoreError::RuntimeTimedOut(text()),
                 DiscoveryFailureKind::TimedOut,
+            ),
+            (
+                CoreError::RuntimeUnsupportedVersion(text()),
+                DiscoveryFailureKind::UnsupportedVersion,
             ),
             (CoreError::Runtime(text()), DiscoveryFailureKind::Other),
         ] {

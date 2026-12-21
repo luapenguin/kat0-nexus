@@ -895,6 +895,8 @@ pub struct TurnOutcome {
     pub real_input_tokens: Option<u64>,
     /// Real output token count reported by the runtime (never estimated).
     pub real_output_tokens: Option<u64>,
+    /// Independent cache creation and read counters reported by the runtime.
+    pub cache_tokens: Option<crate::session::CacheTokenUsage>,
     /// Occupied context tokens reported for the latest model invocation.
     pub context_used_tokens: Option<u64>,
     /// Effective context window reported by the runtime for this turn.

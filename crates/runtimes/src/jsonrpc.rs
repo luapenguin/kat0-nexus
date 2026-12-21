@@ -9,6 +9,7 @@ mod tests;
 mod writer;
 
 pub(crate) use correlation::TurnTimeouts;
+pub(crate) use reader::ChildReader;
 pub use reader::read_bounded_line;
 pub(crate) use writer::ChildStdinHandle;
 pub use writer::write_bounded_frame;
@@ -22,8 +23,6 @@ use kat0_nexus_core::redaction::WireTracer;
 use serde_json::Value;
 
 use crate::supervisor::{ChildEnvPolicy, ManagedProcess, ProcessSpawnSpec, ShutdownStage};
-
-use reader::ChildReader;
 
 /// Supervised child-process JSON-RPC 2.0 client over STDIO pipes.
 #[derive(Debug)]

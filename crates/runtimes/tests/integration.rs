@@ -4,6 +4,8 @@
 
 mod integration {
     pub(crate) mod adapters;
+    #[cfg(unix)]
+    pub(crate) mod claude;
     pub(crate) mod modes;
     pub(crate) mod sandbox_worktree;
     #[cfg(unix)]

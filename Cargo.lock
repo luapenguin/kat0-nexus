@@ -1577,6 +1577,7 @@ version = "0.1.8"
 dependencies = [
  "agent-client-protocol",
  "cap-std",
+ "getrandom 0.4.4",
  "kat0-nexus-core",
  "rustix",
  "secrecy",

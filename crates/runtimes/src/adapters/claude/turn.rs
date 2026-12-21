@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Claude prompt encoding and the bounded, cancelable turn loop.
+
+use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::runtime::{PromptInput, TurnEventSink, TurnOutcome};
+use kat0_nexus_core::session::TurnState;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use super::{ClaudeCodeAdapter, NativeSession, events, launch, wire};
+use crate::adapters::common::{extract_context_window, restrict_session_retry};
+use crate::supervisor::DEFAULT_SHUTDOWN_GRACE;
+
+fn prompt(input: &PromptInput) -> Value {
+    let effective = input.effective_prompt();
+    let include_text =
+        !effective.is_empty() || (input.images.is_empty() && input.embedded_resources.is_empty());
+    let mut content = Vec::with_capacity(
+        usize::from(include_text) + input.embedded_resources.len() + input.images.len(),
+    );
+    if include_text {
+        content.push(json!({"type":"text", "text":effective}));
+    }
+    content.extend(
+        input
+            .embedded_resources
+            .iter()
+            .map(|resource| json!({"type":"text", "text":resource.format_untrusted_block()})),
+    );
+    content.extend(input.images.iter().map(|image| json!({
+        "type":"image",
+        "source":{"type":"base64", "media_type":if image.mime_type() == "image/jpg" { "image/jpeg" } else { image.mime_type() },
+            "data":image.data()}
+    })));
+    json!({"type":"user", "session_id":input.native_session.native_session_id,
+        "parent_tool_use_id":null, "message":{"role":"user", "content":content}})
+}
+
+pub(super) fn permission_mode(mode: Option<&str>) -> Result<wire::PermissionMode, CoreError> {
+    match mode {
+        None | Some("manual") => Ok(wire::PermissionMode::Manual),
+        Some("plan") => Ok(wire::PermissionMode::Plan),
+        _ => Err(CoreError::InvalidConfig(
+            "unsupported Claude mode".to_owned(),
+        )),
+    }
+}
+
+pub(super) async fn run(
+    adapter: &ClaudeCodeAdapter,
+    native: &mut NativeSession,
+    input: PromptInput,
+    mut sink: TurnEventSink,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<TurnOutcome, CoreError> {
+    let mode = permission_mode(input.mode_id.as_deref())?;
+    let total_deadline = Instant::now() + adapter.timeouts.max_total;
+    let workspace = std::path::Path::new(native.cwd.as_str());
+    let canonical = tokio::fs::canonicalize(workspace)
+        .await
+        .map_err(|e| CoreError::InvalidPath(format!("cannot open Claude workspace: {e}")))?;
+    if canonical != workspace {
+        return Err(CoreError::InvalidPath(
+            "Claude workspace root changed".to_owned(),
+        ));
+    }
+    let selection = launch::Selection {
+        model: &input.model_id,
+        effort: input.reasoning_effort.as_deref(),
+        native_id: &native.id,
+        resume: native.confirmed,
+        sandbox: &native.sandbox,
+    };
+    let mut child = launch::Child::spawn(adapter, Some(workspace), Some(selection)).await?;
+    let mut events = events::Events::new(adapter);
+    let mut submitted = false;
+    let result = tokio::select! {
+        biased;
+        _ = cancel.wait_for(|value| *value) => None,
+        result = async {
+            let deadline = || total_deadline.min(Instant::now() + adapter.timeouts.idle);
+            child.control("init", wire::Request::Initialize, deadline()).await
+                .map_err(|e| match e {
+                    CoreError::Runtime(detail) => events::classify_error(adapter, "", vec![detail], None),
+                    typed => typed,
+                })?;
+            if !input.model_id.is_empty() {
+                child.control("model", wire::Request::SetModel { model: &input.model_id }, deadline()).await?;
+            }
+            if matches!(mode, wire::PermissionMode::Plan) {
+                child.control("mode", wire::Request::SetPermissionMode { mode }, deadline()).await?;
+            }
+            let frame = prompt(&input);
+            // Once a write starts, even a failed write can leave an ambiguous turn.
+            submitted = true;
+            child.send(&frame, deadline()).await?;
+            loop {
+                match child.receive(deadline()).await? {
+                    wire::Frame::System { subtype, session_id } if subtype == "init" => {
+                        if session_id.as_deref().is_some_and(|id| id != native.id) {
+                            return Err(CoreError::Runtime("Claude reported a different session ID".to_owned()));
+                        }
+                    }
+                    wire::Frame::StreamEvent { event, parent_tool_use_id: None } => {
+                        events.stream(&event, adapter, &mut sink);
+                    }
+                    wire::Frame::Assistant { message, parent_tool_use_id: None, error } => {
+                        if let Some(error) = error {
+                            return Err(events::classify_error(adapter, &error, Vec::new(), None));
+                        }
+                        events.assistant(message, adapter, &mut sink)?;
+                    }
+                    wire::Frame::User { message, parent_tool_use_id: None } => {
+                        events.tool_results(message, adapter, &mut sink);
+                    }
+                    wire::Frame::ControlRequest { request_id, request } => {
+                        child.send(&wire::deny(&request_id, &request), deadline()).await?;
+                    }
+                    wire::Frame::Result { subtype, is_error, usage, errors, result, session_id, model_usage } => {
+                        if is_error || subtype != "success" {
+                            return Err(events::classify_error(adapter, &subtype, errors, result));
+                        }
+                        if session_id != native.id {
+                            return Err(CoreError::Runtime("Claude result did not confirm the expected session".to_owned()));
+                        }
+                        events.finish_text(result.as_deref(), adapter.limits.max_message_bytes, &mut sink);
+                        let window = events.model.as_deref().and_then(|model| model_usage.get(model))
+                            .or_else(|| (model_usage.len() == 1).then(|| model_usage.values().next()).flatten())
+                            .and_then(extract_context_window);
+                        return Ok((usage.output_tokens, window));
+                    }
+                    _ => {}
+                }
+            }
+        } => Some(result),
+    };
+
+    if result.is_none() {
+        let _ = child
+            .control(
+                "cancel",
+                wire::Request::Interrupt,
+                Instant::now() + DEFAULT_SHUTDOWN_GRACE,
+            )
+            .await;
+    }
+    if matches!(result, Some(Ok(_))) {
+        child.finish().await;
+    } else {
+        child.shutdown().await;
+    }
+    let (state, error, output, window) = match result {
+        Some(Ok((output, window))) => {
+            native.confirmed = true;
+            (TurnState::Completed, None, output, window)
+        }
+        Some(Err(error)) if !submitted => {
+            native.invalid = matches!(error, CoreError::NativeSessionLost(_));
+            return Err(error);
+        }
+        Some(Err(error)) => (
+            TurnState::Uncertain,
+            Some(restrict_session_retry(error, false)),
+            None,
+            None,
+        ),
+        None => (TurnState::Cancelled, None, None, None),
+    };
+    native.invalid = submitted && state != TurnState::Completed;
+    events.finish_text(None, adapter.limits.max_message_bytes, &mut sink);
+    let (input, cache, used) = events.reported_usage();
+    Ok(TurnOutcome {
+        state,
+        final_text: adapter.tracer.redact(&events.text),
+        real_input_tokens: input,
+        cache_tokens: cache,
+        real_output_tokens: output,
+        context_used_tokens: used,
+        context_window_tokens: window,
+        error,
+        confirmed_model_id: events.model.map(|model| adapter.tracer.redact(&model)),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+    use kat0_nexus_core::runtime::{NativeSessionHandle, PromptImage};
+    use kat0_nexus_core::session::{RuntimeId, SessionId, TurnId};
+
+    use super::*;
+
+    #[test]
+    fn image_only_prompt_omits_empty_text_block() -> Result<(), CoreError> {
+        let input = PromptInput {
+            session_id: SessionId::new("s1")?,
+            workspace_root: CanonicalWorkspaceRoot::new("/tmp")?,
+            turn_id: TurnId::new("t1")?,
+            native_session: NativeSessionHandle {
+                runtime_id: RuntimeId::new("claude")?,
+                native_session_id: "native-1".to_owned(),
+            },
+            model_id: "sonnet".to_owned(),
+            reasoning_effort: None,
+            mode_id: None,
+            handoff_context: None,
+            prompt: String::new(),
+            host_mediator: None,
+            traceparent: None,
+            images: vec![PromptImage::new("aGVsbG8=", "image/jpg", None)?].into(),
+            embedded_resources: Vec::new().into(),
+        };
+        let encoded = prompt(&input);
+        let blocks = encoded["message"]["content"]
+            .as_array()
+            .ok_or_else(|| CoreError::Runtime("missing content array".to_owned()))?;
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "image");
+        assert_eq!(blocks[0]["source"]["media_type"], "image/jpeg");
+        Ok(())
+    }
+}

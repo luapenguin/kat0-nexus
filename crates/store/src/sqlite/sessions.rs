@@ -9,9 +9,10 @@ use kat0_nexus_core::permissions::{
 };
 use kat0_nexus_core::runtime::{CachedCatalogRecord, NativeSessionHandle, PlanStep};
 use kat0_nexus_core::session::{
-    Checkpoint, ContentHash, EventId, MAX_LIST_PAGE_SIZE, OpaqueListCursor, PayloadBlob, RuntimeId,
-    RuntimeSessionStatus, SessionEvent, SessionId, SessionListPage, SessionSummary, SessionTitle,
-    TaskItem, TokenMetricRecord, TokenSavingsBreakdown, TurnId, WorkspaceSnapshot,
+    CacheTokenUsage, Checkpoint, ContentHash, EventId, MAX_LIST_PAGE_SIZE, OpaqueListCursor,
+    PayloadBlob, RuntimeId, RuntimeSessionStatus, SessionEvent, SessionId, SessionListPage,
+    SessionSummary, SessionTitle, TaskItem, TokenMetricRecord, TokenSavingsBreakdown, TurnId,
+    WorkspaceSnapshot,
 };
 use kat0_nexus_core::traits::{NewSessionEvent, SessionStore};
 use rusqlite::{OptionalExtension, params};
@@ -29,7 +30,8 @@ macro_rules! select_token_metrics {
                     mcp_progressive_saved_tokens, compression_saved_tokens,
                     real_input_tokens, real_output_tokens,
                     compression_ms, peak_rss_kb, used_fallback,
-                    compressor_backend, recorded_at_ms, model_id
+                    compressor_backend, recorded_at_ms, model_id,
+                    real_cache_creation_input_tokens, real_cache_read_input_tokens
              FROM token_metrics
              WHERE session_id = ?1
              ORDER BY metric_id ",
@@ -937,10 +939,11 @@ impl SessionStore for SqliteStore {
                 mcp_progressive_saved_tokens, compression_saved_tokens,
                 real_input_tokens, real_output_tokens,
                 compression_ms, peak_rss_kb, used_fallback,
-                compressor_backend, recorded_at_ms, model_id
+                compressor_backend, recorded_at_ms, model_id,
+                    real_cache_creation_input_tokens, real_cache_read_input_tokens
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+                ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23
              )",
             params![
                 metric.session_id.as_str(),
@@ -982,6 +985,14 @@ impl SessionStore for SqliteStore {
                 &metric.compressor_backend,
                 metric.recorded_at_ms,
                 metric.model_id.as_deref(),
+                to_opt_i64(
+                    metric.cache_tokens.and_then(|cache| cache.creation),
+                    "real_cache_creation_input_tokens"
+                )?,
+                to_opt_i64(
+                    metric.cache_tokens.and_then(|cache| cache.read),
+                    "real_cache_read_input_tokens"
+                )?,
             ],
         )
         .map_err(|err| CoreError::Storage(format!("failed to record token_metric: {err}")))?;
@@ -1105,6 +1116,10 @@ fn parse_token_metric_row(
         },
         real_input_tokens: get_opt_u64(13, "real_input_tokens")?,
         real_output_tokens: get_opt_u64(14, "real_output_tokens")?,
+        cache_tokens: CacheTokenUsage::from_counts(
+            get_opt_u64(21, "real_cache_creation_input_tokens")?,
+            get_opt_u64(22, "real_cache_read_input_tokens")?,
+        ),
         compression_ms,
         peak_rss_kb: get_opt_u64(16, "peak_rss_kb")?,
         used_fallback: used_fallback_raw != 0,

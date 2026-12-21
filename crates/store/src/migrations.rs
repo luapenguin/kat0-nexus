@@ -7,7 +7,7 @@ use kat0_nexus_core::time::now_epoch_ms;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 /// Latest SQLite schema version supported by this build.
-pub(crate) const LATEST_SCHEMA_VERSION: u32 = 10;
+pub(crate) const LATEST_SCHEMA_VERSION: u32 = 11;
 
 /// DDL creating the `schema_migrations` ledger table.
 const SCHEMA_MIGRATIONS_DDL: &str = r#"
@@ -315,6 +315,11 @@ const MIGRATION_V10: &str = r#"
 CREATE INDEX idx_sessions_updated ON sessions(updated_at_ms DESC, session_id DESC);
 "#;
 
+const MIGRATION_V11: &str = r#"
+ALTER TABLE token_metrics ADD COLUMN real_cache_creation_input_tokens INTEGER;
+ALTER TABLE token_metrics ADD COLUMN real_cache_read_input_tokens INTEGER;
+"#;
+
 const MIGRATIONS: &[(u32, &str)] = &[
     (1, MIGRATION_V1),
     (2, MIGRATION_V2),
@@ -326,6 +331,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (8, MIGRATION_V8),
     (9, MIGRATION_V9),
     (10, MIGRATION_V10),
+    (11, MIGRATION_V11),
 ];
 
 /// Applies pending SQLite schema migrations atomically up to [`LATEST_SCHEMA_VERSION`]
@@ -404,6 +410,47 @@ mod tests {
             params![session, content],
         )?;
         Ok(conn.last_insert_rowid())
+    }
+
+    #[test]
+    fn v11_preserves_old_metrics_and_independent_cache_counters() -> TestResult {
+        for initial in [9, 10] {
+            let mut conn = database_at(initial)?;
+            conn.execute_batch(
+                "INSERT INTO sessions (session_id, created_at_ms, updated_at_ms)
+                 VALUES ('s', 1, 1);
+                 INSERT INTO token_metrics (session_id, runtime_id, turn_id,
+                    estimated_original_tokens, estimated_final_tokens, real_input_tokens,
+                    compression_ms, used_fallback, recorded_at_ms)
+                 VALUES ('s', 'codex', 't', 20, 10, 42, 1, 0, 1);",
+            )?;
+            apply_migrations(&mut conn)?;
+            conn.execute(
+                "UPDATE token_metrics SET real_cache_read_input_tokens = 0",
+                [],
+            )?;
+            apply_migrations(&mut conn)?;
+            let counts = conn.query_row(
+                "SELECT real_input_tokens, real_cache_creation_input_tokens,
+                   real_cache_read_input_tokens FROM token_metrics",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                    ))
+                },
+            )?;
+            assert_eq!(counts, (42, None, Some(0)));
+            let migrations: u32 = conn.query_row(
+                "SELECT count(*) FROM schema_migrations WHERE version = 11",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(migrations, 1);
+        }
+        Ok(())
     }
 
     #[test]
