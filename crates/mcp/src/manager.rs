@@ -57,6 +57,8 @@ pub struct LocalMcpStartOptions<'a> {
     pub config: &'a NexusConfig,
     /// Resolved Codex config to inspect for duplicate MCP registrations.
     pub codex_config: Option<&'a std::path::Path>,
+    /// Resolved Claude config to inspect for duplicate MCP registrations.
+    pub claude_config: Option<&'a std::path::Path>,
     /// Optional grant/recall persistence store.
     pub store: Option<Arc<dyn McpBrokerStore>>,
     /// Live shared secret redactor populated with resolved upstream credentials.
@@ -126,6 +128,7 @@ impl LocalMcpManager {
         let LocalMcpStartOptions {
             config,
             codex_config,
+            claude_config,
             store,
             redactor,
             credential_resolver,
@@ -173,8 +176,13 @@ impl LocalMcpManager {
 
         report.enabled_servers = enabled_servers.len();
         let codex_config = codex_config.map(std::path::Path::to_path_buf);
+        let claude_config = claude_config.map(std::path::Path::to_path_buf);
         let (enabled_servers, warnings) = tokio::task::spawn_blocking(move || {
-            let warnings = detect_duplicate_mcp_configs(&enabled_servers, codex_config.as_deref());
+            let warnings = detect_duplicate_mcp_configs(
+                &enabled_servers,
+                codex_config.as_deref(),
+                claude_config.as_deref(),
+            );
             (enabled_servers, warnings)
         })
         .await

@@ -365,7 +365,11 @@ mod tests {
             PayloadLimits::default(),
             WireTracer::new(false, 512, SecretRedactor::default())?,
             TurnTimeouts::new(Duration::from_secs(5), Duration::from_secs(10)),
-            Vec::new(),
+            super::super::ClaudeLaunchOptions {
+                blocked_env_vars: Vec::new(),
+                config_override: None,
+                mcp_mode: kat0_nexus_core::config::McpAccessMode::LocalBroker,
+            },
         ))
     }
 

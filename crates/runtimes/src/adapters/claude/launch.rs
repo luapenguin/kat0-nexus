@@ -8,22 +8,22 @@ use std::path::Path;
 use std::process::Stdio;
 
 use kat0_nexus_core::{error::CoreError, permissions::NativeSandboxPolicy};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::process::ChildStdin;
 use tokio::time::{Instant, timeout_at};
 
-use super::{ClaudeCodeAdapter, tools, wire};
+use super::{ClaudeCodeAdapter, mcp::SessionMcp, tools, wire};
 use crate::jsonrpc::{ChildReader, write_bounded_frame};
 use crate::supervisor::{ChildEnvPolicy, DEFAULT_SHUTDOWN_GRACE, ManagedProcess, ProcessSpawnSpec};
 
 pub(super) const CHANNEL: &str = "claude";
-const EMPTY_MCP: &str = r#"{"mcpServers":{}}"#;
 
 pub(super) struct Selection<'a> {
     pub(super) model: &'a str,
     pub(super) effort: Option<&'a str>,
     pub(super) native_id: &'a str,
     pub(super) resume: bool,
+    pub(super) host_mediation: bool,
     pub(super) sandbox: &'a NativeSandboxPolicy,
 }
 
@@ -52,10 +52,23 @@ pub(super) fn validate_effort(effort: Option<&str>) -> Result<(), CoreError> {
 pub(super) fn args(
     selection: Option<Selection<'_>>,
     mcp_path: &str,
+    mcp: &SessionMcp,
 ) -> Result<Vec<String>, CoreError> {
     let read_only = selection
         .as_ref()
         .is_none_or(|s| !s.sandbox.workspace_trusted || s.sandbox.profile != "workspace-write");
+    let tools = tools::names(read_only);
+    let mediated = selection
+        .as_ref()
+        .is_some_and(|selection| selection.host_mediation);
+    let settings = json!({
+        "disableAllHooks": true,
+        "autoMemoryEnabled": false,
+        "permissions": {"ask": tools.iter().map(|name| (*name).to_owned())
+            .chain(mcp.ask_rules()).collect::<Vec<_>>()},
+        "sandbox": {"enabled": mediated && !mcp.has_token(),
+            "autoAllowBashIfSandboxed": false, "allowUnsandboxedCommands": false}
+    });
     let mut args = [
         "-p",
         "--input-format",
@@ -73,14 +86,17 @@ pub(super) fn args(
         "",
         "--disable-slash-commands",
         "--settings",
-        r#"{"disableAllHooks":true,"autoMemoryEnabled":false}"#,
-        "--disallowed-tools",
-        "*",
-        "--tools",
     ]
     .map(str::to_owned)
     .to_vec();
-    args.push(tools::cli_list(read_only));
+    args.push(settings.to_string());
+    if !mediated || mcp.has_token() {
+        args.extend([
+            "--disallowed-tools".to_owned(),
+            if mediated { "Bash" } else { "*" }.to_owned(),
+        ]);
+    }
+    args.extend(["--tools".to_owned(), tools.join(",")]);
     args.extend([
         "--strict-mcp-config".to_owned(),
         "--mcp-config".to_owned(),
@@ -111,6 +127,7 @@ pub(super) struct Child<'a> {
     input: ChildStdin,
     output: ChildReader,
     _launch_dir: tempfile::TempDir,
+    redactions: Vec<kat0_nexus_core::redaction::EphemeralRedaction>,
 }
 
 impl<'a> Child<'a> {
@@ -118,9 +135,10 @@ impl<'a> Child<'a> {
         adapter: &'a ClaudeCodeAdapter,
         cwd: Option<&Path>,
         selection: Option<Selection<'_>>,
+        mcp: &SessionMcp,
     ) -> Result<Self, CoreError> {
-        // Separate launch metadata from the workspace, with no broker credentials in 7A.
-        let launch_dir = tokio::task::spawn_blocking(|| {
+        let config = mcp.config().to_string();
+        let launch_dir = tokio::task::spawn_blocking(move || {
             let dir = tempfile::Builder::new()
                 .prefix("kat0-nexus-claude-")
                 .permissions(std::fs::Permissions::from_mode(0o700))
@@ -132,7 +150,7 @@ impl<'a> Child<'a> {
                 .create_new(true)
                 .mode(0o600)
                 .open(path)?
-                .write_all(EMPTY_MCP.as_bytes())?;
+                .write_all(config.as_bytes())?;
             Ok::<_, std::io::Error>(dir)
         })
         .await
@@ -142,13 +160,17 @@ impl<'a> Child<'a> {
         let mcp_path = mcp_path
             .to_str()
             .ok_or_else(|| CoreError::InvalidPath("Claude MCP path is not UTF-8".to_owned()))?;
-        let args = args(selection, mcp_path)?;
+        let args = args(selection, mcp_path, mcp)?;
+        let (mut extra_env, redactions) = mcp.credentials(&adapter.tracer.shared_redactor())?;
+        if let Some(path) = &adapter.launch.config_override {
+            extra_env.push(("CLAUDE_CONFIG_DIR".into(), path.clone()));
+        }
         let mut process = ManagedProcess::spawn_with_policy(ProcessSpawnSpec {
             program: &adapter.config.command,
             args: &args,
             current_dir: Some(cwd.unwrap_or_else(|| launch_dir.path())),
-            env_policy: ChildEnvPolicy::InheritExcluding(&adapter.blocked_env_vars),
-            extra_env: &[],
+            env_policy: ChildEnvPolicy::InheritExcluding(&adapter.launch.blocked_env_vars),
+            extra_env: &extra_env,
             stdin: Stdio::piped(),
             stdout: Stdio::piped(),
             stderr: Stdio::piped(),
@@ -163,12 +185,22 @@ impl<'a> Child<'a> {
         })?;
         let missing_pipe = || CoreError::Runtime("Claude process pipe missing".to_owned());
         let input = process.take_stdin().ok_or_else(missing_pipe)?;
+        // Never log raw stderr from a process carrying a broker bearer.
+        let diagnostics = if mcp.has_token() {
+            kat0_nexus_core::redaction::WireTracer::new(
+                false,
+                adapter.limits.max_trace_line_bytes,
+                adapter.tracer.shared_redactor().snapshot().as_ref().clone(),
+            )?
+        } else {
+            adapter.tracer.clone()
+        };
         let output = ChildReader::new(
             process.take_stdout().ok_or_else(missing_pipe)?,
             process.take_stderr(),
             CHANNEL,
             adapter.limits,
-            adapter.tracer.clone(),
+            diagnostics,
         );
         Ok(Self {
             adapter,
@@ -176,6 +208,7 @@ impl<'a> Child<'a> {
             input,
             output,
             _launch_dir: launch_dir,
+            redactions,
         })
     }
 
@@ -203,6 +236,9 @@ impl<'a> Child<'a> {
             .await
             .map_err(|_| Self::timed_out())??;
         let Some(line) = line else {
+            if !self.redactions.is_empty() {
+                return Err(CoreError::Runtime("Claude closed stdout".into()));
+            }
             return Err(CoreError::Runtime(
                 self.output.redacted_stderr_summary().await.map_or_else(
                     || "Claude closed stdout".to_owned(),
@@ -306,6 +342,7 @@ mod tests {
                     effort: None,
                     native_id: "session-new",
                     resume: false,
+                    host_mediation: false,
                     sandbox: &ro_policy,
                 }),
                 "Bash,Read,Glob,Grep",
@@ -319,6 +356,7 @@ mod tests {
                     effort: Some("xhigh"),
                     native_id: "test-id",
                     resume: true,
+                    host_mediation: false,
                     sandbox: &rw_policy,
                 }),
                 "Bash,Read,Glob,Grep,Edit,Write,NotebookEdit,WebFetch,WebSearch",
@@ -329,7 +367,11 @@ mod tests {
         ];
         for (selection, expected_tools, has_selection, has_effort, is_resume) in cases {
             let is_read_only = expected_tools == "Bash,Read,Glob,Grep";
-            let args = args(selection, "/tmp/mcp with spaces.json")?;
+            let args = args(
+                selection,
+                "/tmp/mcp with spaces.json",
+                &SessionMcp::default(),
+            )?;
             let mut remaining = args.iter().map(String::as_str);
             while let Some(flag) = remaining.next() {
                 match flag {
@@ -434,6 +476,71 @@ mod tests {
             }
             if !has_effort {
                 assert!(!args.iter().any(|arg| arg == "--effort"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mediated_arguments_configure_sandbox_and_isolate_bash_when_mcp_has_token()
+    -> Result<(), CoreError> {
+        use kat0_nexus_core::config::McpAccessMode;
+        use kat0_nexus_core::mcp::McpServerInjection;
+
+        let rw_policy = NativeSandboxPolicy::from_config(&PermissionsConfig::default(), true);
+        let empty_mcp = SessionMcp::default();
+        let broker_mcp = SessionMcp::new(
+            &[McpServerInjection::LoopbackHttp {
+                name: "scoped".into(),
+                url: "http://127.0.0.1:32101/mcp".into(),
+                ephemeral_session_token: Some("synthetic-bearer".into()),
+            }],
+            McpAccessMode::LocalBroker,
+        )?;
+
+        for (mcp, expect_disallowed_bash, expect_sandbox) in
+            [(&empty_mcp, false, true), (&broker_mcp, true, false)]
+        {
+            let selection = Selection {
+                model: "sonnet",
+                effort: Some("high"),
+                native_id: "mediated-session",
+                resume: false,
+                host_mediation: true,
+                sandbox: &rw_policy,
+            };
+            let args = args(Some(selection), "/tmp/mcp.json", mcp)?;
+            let settings_idx = args
+                .iter()
+                .position(|arg| arg == "--settings")
+                .ok_or_else(|| CoreError::InvalidConfig("missing --settings".into()))?;
+            let settings: Value = serde_json::from_str(&args[settings_idx + 1])
+                .map_err(|e| CoreError::InvalidConfig(e.to_string()))?;
+            assert_eq!(settings["sandbox"]["enabled"], expect_sandbox);
+            assert_eq!(settings["sandbox"]["autoAllowBashIfSandboxed"], false);
+            assert_eq!(settings["sandbox"]["allowUnsandboxedCommands"], false);
+            let ask = settings["permissions"]["ask"]
+                .as_array()
+                .ok_or_else(|| CoreError::InvalidConfig("missing permissions.ask".into()))?;
+            assert!(ask.iter().any(|v| v == "Read"));
+            if expect_disallowed_bash {
+                assert!(ask.iter().any(|v| v == "mcp__scoped"));
+                let idx = args
+                    .iter()
+                    .position(|arg| arg == "--disallowed-tools")
+                    .ok_or_else(|| CoreError::InvalidConfig("missing --disallowed-tools".into()))?;
+                assert_eq!(args.get(idx + 1).map(String::as_str), Some("Bash"));
+                assert!(args.get(idx + 2).is_none_or(|next| next.starts_with("--")));
+            } else {
+                assert!(!args.iter().any(|arg| arg == "--disallowed-tools"));
+            }
+            for variadic in ["--tools", "--mcp-config"] {
+                let idx = args
+                    .iter()
+                    .position(|arg| arg == variadic)
+                    .ok_or_else(|| CoreError::InvalidConfig(format!("missing {variadic}")))?;
+                assert!(args.get(idx + 1).is_some());
+                assert!(args.get(idx + 2).is_none_or(|next| next.starts_with("--")));
             }
         }
         Ok(())

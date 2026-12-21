@@ -273,6 +273,61 @@ async fn build_post_session_notifications(
     post_notifs
 }
 
+async fn append_claude_session_notices(
+    state: &ServerState,
+    session_id: &SessionId,
+    cwd: &CanonicalWorkspaceRoot,
+    caps: NegotiatedClientCapabilities,
+    notices: &mut Vec<Value>,
+) {
+    let claude_enabled = state.config.agents.values().any(|agent| {
+        agent.enabled && agent.runtime_type == kat0_nexus_core::config::RuntimeType::ClaudeCode
+    });
+    if claude_enabled && let Some(path) = state.claude_settings.clone() {
+        let warning = match tokio::task::spawn_blocking(move || {
+            kat0_nexus_runtimes::audit_claude_settings(&path)
+        })
+        .await
+        {
+            Ok(Ok(audit)) => audit.warning(),
+            _ => Some("Claude user settings could not be inspected."),
+        };
+        if let Some(warning) = warning {
+            notices.push(build_ephemeral_notice(
+                caps,
+                session_id,
+                "warning",
+                "Claude user settings",
+                warning,
+                &state.redactor.snapshot(),
+            ));
+        }
+    }
+    if !state.config.mcp.servers.is_empty() {
+        let servers = state.config.mcp.servers.clone();
+        let path = std::path::PathBuf::from(cwd.as_str());
+        if let Ok(duplicates) = tokio::task::spawn_blocking(move || {
+            kat0_nexus_mcp::detect_workspace_mcp_duplicates(&servers, &path)
+        })
+        .await
+            && !duplicates.is_empty()
+        {
+            let detail = format!(
+                "Found {} workspace MCP registrations that match locally managed servers.",
+                duplicates.len()
+            );
+            notices.push(build_ephemeral_notice(
+                caps,
+                session_id,
+                "warning",
+                "Duplicate workspace MCP registrations",
+                &detail,
+                &state.redactor.snapshot(),
+            ));
+        }
+    }
+}
+
 pub(super) async fn handle_session_new(
     state: &Arc<ServerState>,
     params: Value,
@@ -323,6 +378,7 @@ pub(super) async fn handle_session_new(
     let negotiated_caps = *state.client_capabilities.read().await;
     let config_options = build_config_options_json(&catalog, &selection, negotiated_caps);
     bind_session_services(state, &session_id, &root_set).await;
+    let notice_cwd = cwd.clone();
 
     {
         let mut sessions = state.sessions.lock().await;
@@ -331,8 +387,16 @@ pub(super) async fn handle_session_new(
         sessions.insert(session_id.clone(), session_state);
     }
 
-    let post_notifs =
+    let mut post_notifs =
         build_post_session_notifications(state, &session_id, &forwarded_mcp_names).await;
+    append_claude_session_notices(
+        state,
+        &session_id,
+        &notice_cwd,
+        negotiated_caps,
+        &mut post_notifs,
+    )
+    .await;
     let body = attach_config_options(json!({ "sessionId": session_id.as_str() }), config_options);
     Ok((body, post_notifs))
 }
@@ -445,7 +509,7 @@ pub(super) async fn handle_session_load(
     bind_session_services(state, &session_id, &root_set).await;
 
     let negotiated_caps = *state.client_capabilities.read().await;
-    let (config_options, active_model) = {
+    let (config_options, active_model, notice_cwd) = {
         let mut sessions = state.sessions.lock().await;
         let entry = sessions.entry(session_id.clone()).or_insert_with(|| {
             LogicalSessionState::new(
@@ -458,6 +522,7 @@ pub(super) async fn handle_session_load(
                 has_existing_title,
             )
         });
+        let notice_cwd = cwd.clone();
         entry.cwd = cwd;
         entry.additional_roots = root_set.additional().to_vec();
         for (handle, status) in persisted_runtime_sessions {
@@ -471,12 +536,21 @@ pub(super) async fn handle_session_load(
         (
             build_config_options_json(&catalog, &entry.selection, negotiated_caps),
             entry.selection.model.clone(),
+            notice_cwd,
         )
     };
 
     emit_latest_real_usage_if_known(state, out_tx, &session_id, active_model.as_ref()).await;
-    let post_notifs =
+    let mut post_notifs =
         build_post_session_notifications(state, &session_id, &forwarded_mcp_names).await;
+    append_claude_session_notices(
+        state,
+        &session_id,
+        &notice_cwd,
+        negotiated_caps,
+        &mut post_notifs,
+    )
+    .await;
     let body = attach_config_options(json!({}), config_options);
     Ok((body, post_notifs))
 }

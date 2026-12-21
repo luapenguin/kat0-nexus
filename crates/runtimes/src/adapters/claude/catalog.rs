@@ -29,7 +29,12 @@ pub(crate) fn supported_version(version: &str) -> bool {
 }
 
 pub(super) async fn binary_version(adapter: &ClaudeCodeAdapter) -> Result<String, CoreError> {
-    probe_binary_version(&adapter.id, &adapter.config, &adapter.blocked_env_vars).await
+    probe_binary_version(
+        &adapter.id,
+        &adapter.config,
+        &adapter.launch.blocked_env_vars,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -44,7 +49,8 @@ struct Model {
 
 pub(super) async fn discover(adapter: &ClaudeCodeAdapter) -> Result<RuntimeCatalog, CoreError> {
     let version = binary_version(adapter).await?;
-    let mut child = launch::Child::spawn(adapter, None, None).await?;
+    let mut child =
+        launch::Child::spawn(adapter, None, None, &super::mcp::SessionMcp::default()).await?;
     let response = child
         .control(
             "init",
@@ -116,6 +122,7 @@ pub(super) async fn discover(adapter: &ClaudeCodeAdapter) -> Result<RuntimeCatal
         binary_version: version,
         capabilities: RuntimeCapabilities {
             resume_session: true,
+            mcp_injection: true,
             reasoning_options: models
                 .iter()
                 .any(|model| !model.reasoning_options.is_empty()),

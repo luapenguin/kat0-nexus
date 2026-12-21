@@ -34,6 +34,7 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
     let redactor = SharedRedactor::default();
     let (none_mgr, none_report) = LocalMcpManager::start(LocalMcpStartOptions {
         codex_config: None,
+        claude_config: None,
         config: &default_cfg,
         store: None,
         redactor: &redactor,
@@ -87,8 +88,13 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
             token_command: None,
         },
     );
+    let external = TempDir::new()?;
+    let claude_config = external.path().join(".claude.json");
+    let original = r#"{"projects":{"fixture":{"mcpServers":{"local_http":{"url":"http://127.0.0.1:40999/mcp"}}}}}"#;
+    std::fs::write(&claude_config, original)?;
     let (indiv_mgr, indiv_report) = LocalMcpManager::start(LocalMcpStartOptions {
         codex_config: None,
+        claude_config: Some(&claude_config),
         config: &indiv_cfg,
         store: None,
         redactor: &redactor,
@@ -110,6 +116,14 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
         &indiv_mgr.injections()[1],
         McpServerInjection::Stdio { name, .. } if name == "local_stdio"
     ));
+    assert!(
+        indiv_report
+            .duplicate_warnings
+            .iter()
+            .any(|warning| warning.config_path == claude_config
+                && warning.runtime_or_editor == "claude")
+    );
+    assert_eq!(std::fs::read_to_string(claude_config)?, original);
     indiv_mgr.shutdown().await;
 
     // 3. Wiremock loopback simulating a local authenticated MCPHub broker:
@@ -164,6 +178,7 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
     let store = AsyncSqliteStore::open_in_memory().await?;
     let (broker_mgr, broker_report) = LocalMcpManager::start(LocalMcpStartOptions {
         codex_config: None,
+        claude_config: None,
         config: &broker_cfg,
         store: Some(Arc::new(store.clone())),
         redactor: &redactor,

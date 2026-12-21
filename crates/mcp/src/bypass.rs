@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use directories::BaseDirs;
 use kat0_nexus_core::config::McpServerConfig;
+use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
 /// Diagnostic warning describing a global MCP entry that overlaps with a local
@@ -36,17 +37,25 @@ pub struct DuplicateMcpWarning {
 pub fn detect_duplicate_mcp_configs(
     managed_servers: &BTreeMap<String, McpServerConfig>,
     codex_config: Option<&Path>,
+    claude_config: Option<&Path>,
 ) -> Vec<DuplicateMcpWarning> {
-    let Some(base) = BaseDirs::new() else {
+    if managed_servers.is_empty() {
         return Vec::new();
-    };
-    let home = base.home_dir();
-    let default_codex = home.join(".codex").join("config.toml");
-    let codex_path = codex_config.unwrap_or(&default_codex);
-    let gemini_path = home.join(".gemini").join("config").join("mcp_config.json");
-    let zed_path = base.config_dir().join("zed").join("settings.json");
-
-    detect_duplicate_mcp_configs_in_paths(managed_servers, codex_path, &gemini_path, &zed_path)
+    }
+    let mut warnings = BaseDirs::new().map_or_else(Vec::new, |base| {
+        let home = base.home_dir();
+        let default_codex = home.join(".codex/config.toml");
+        detect_duplicate_mcp_configs_in_paths(
+            managed_servers,
+            codex_config.unwrap_or(&default_codex),
+            &home.join(".gemini/config/mcp_config.json"),
+            &base.config_dir().join("zed/settings.json"),
+        )
+    });
+    if let Some(path) = claude_config {
+        scan_claude_mcp(managed_servers, path, "claude", &mut warnings);
+    }
+    warnings
 }
 
 /// Path-injectable version of [`detect_duplicate_mcp_configs`] for deterministic testing.
@@ -80,15 +89,117 @@ fn detect_duplicate_mcp_configs_in_paths(
     warnings
 }
 
+/// Inspects the active workspace's Claude MCP registrations without reading unrelated files.
+#[must_use]
+pub fn detect_workspace_mcp_duplicates(
+    managed_servers: &BTreeMap<String, McpServerConfig>,
+    workspace_root: &Path,
+) -> Vec<DuplicateMcpWarning> {
+    let mut warnings = Vec::new();
+    if !managed_servers.is_empty() {
+        scan_claude_mcp(
+            managed_servers,
+            &workspace_root.join(".mcp.json"),
+            "claude-workspace",
+            &mut warnings,
+        );
+    }
+    warnings
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ClaudeMcpMap {
+    mcp_servers: BTreeMap<String, ClaudeRegistration>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ClaudeRegistration {
+    url: Option<String>,
+    command: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ClaudeRegistrations {
+    mcp_servers: BTreeMap<String, ClaudeRegistration>,
+    projects: BTreeMap<String, ClaudeMcpMap>,
+}
+
+fn scan_claude_mcp(
+    managed_servers: &BTreeMap<String, McpServerConfig>,
+    path: &Path,
+    label: &'static str,
+    warnings: &mut Vec<DuplicateMcpWarning>,
+) {
+    let registrations: Option<ClaudeRegistrations> = if label == "claude-workspace" {
+        read_config_with_flags(path, true)
+            .ok()
+            .flatten()
+            .and_then(|raw| {
+                let workspace: ClaudeMcpMap = serde_json::from_str(&raw).ok()?;
+                Some(ClaudeRegistrations {
+                    mcp_servers: workspace.mcp_servers,
+                    ..Default::default()
+                })
+            })
+    } else {
+        scan_config(
+            path,
+            |raw| serde_json::from_str(raw).ok(),
+            "invalid Claude MCP JSON",
+        )
+    };
+    let Some(registrations) = registrations else {
+        return;
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for (name, entry) in registrations.mcp_servers.into_iter().chain(
+        registrations
+            .projects
+            .into_values()
+            .flat_map(|project| project.mcp_servers),
+    ) {
+        if let Some(managed) = find_matching_managed(
+            managed_servers,
+            &name,
+            entry.url.as_deref(),
+            entry.command.as_deref(),
+        ) && seen.insert((name.clone(), managed.clone()))
+        {
+            warnings.push(DuplicateMcpWarning {
+                runtime_or_editor: label,
+                config_path: path.to_path_buf(),
+                entry_name: name,
+                managed_server: managed,
+                detail: "matching Claude MCP registration is excluded by strict MCP configuration"
+                    .into(),
+            });
+        }
+    }
+}
+
 const MAX_EXTERNAL_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 
 fn read_external_config(path: &Path) -> io::Result<Option<zeroize::Zeroizing<String>>> {
+    read_config_with_flags(path, false)
+}
+
+fn read_config_with_flags(
+    path: &Path,
+    no_follow: bool,
+) -> io::Result<Option<zeroize::Zeroizing<String>>> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        let mut flags = rustix::fs::OFlags::NONBLOCK;
+        if no_follow {
+            flags |= rustix::fs::OFlags::NOFOLLOW;
+        }
+        options.custom_flags(flags.bits() as i32);
     }
     let file = match options.open(path) {
         Ok(file) => file,
@@ -246,6 +357,44 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn claude_reads_root_and_project_mcp_maps_without_exposing_other_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let config = dir.path().join(".claude.json");
+        let input = r#"{
+            "oauthAccount":{"secret":"not-for-diagnostics"},
+            "mcpServers":{"root":{"url":"http://127.0.0.1:3000/mcp"}},
+            "projects":{"work":{"mcpServers":{"project":{"url":"http://127.0.0.1:3000/mcp"}}}}
+        }"#;
+        std::fs::write(&config, input)?;
+        let mut server: McpServerConfig = toml::from_str(
+            r#"
+            transport = "streamable-http"
+            url = "http://127.0.0.1:3000/mcp"
+        "#,
+        )?;
+        server.enabled = true;
+        let servers = BTreeMap::from([("managed".into(), server)]);
+        let mut warnings = Vec::new();
+        scan_claude_mcp(&servers, &config, "claude", &mut warnings);
+        assert_eq!(
+            warnings
+                .iter()
+                .map(|w| w.entry_name.as_str())
+                .collect::<Vec<_>>(),
+            ["root", "project"]
+        );
+        assert!(!format!("{warnings:?}").contains("not-for-diagnostics"));
+        assert_eq!(std::fs::read_to_string(config)?, input);
+        std::fs::write(dir.path().join(".mcp.json"), input)?;
+        assert_eq!(
+            detect_workspace_mcp_duplicates(&servers, dir.path()).len(),
+            1
+        );
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]

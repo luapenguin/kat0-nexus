@@ -22,6 +22,9 @@ pub(crate) struct AppPaths {
 pub(crate) struct ExternalAgentPaths {
     pub(crate) credential_roots: ProtectedCredentialRoots,
     pub(crate) codex_config: PathBuf,
+    pub(crate) claude_config: PathBuf,
+    pub(crate) claude_settings: PathBuf,
+    pub(crate) claude_override: Option<String>,
 }
 
 impl ExternalAgentPaths {
@@ -35,8 +38,12 @@ impl ExternalAgentPaths {
             .unwrap_or_else(|_| base.home_dir().to_path_buf());
         let mut roots = Vec::with_capacity(4);
         let mut codex_config = home.join(".codex/config.toml");
+        let mut claude_config = home.join(".claude.json");
+        let mut claude_settings = home.join(".claude/settings.json");
+        let mut claude_override = None;
         for (variable, default) in [("CODEX_HOME", ".codex"), ("CLAUDE_CONFIG_DIR", ".claude")] {
             let override_path = std::env::var_os(variable).filter(|path| !path.is_empty());
+            let overridden = override_path.is_some();
             let input = override_path.map_or_else(
                 || home.join(default),
                 |path| resolve_agent_override(&path, &home, &cwd),
@@ -47,6 +54,14 @@ impl ExternalAgentPaths {
             }
             if variable == "CODEX_HOME" {
                 codex_config = resolved.join("config.toml");
+            } else {
+                (claude_config, claude_settings) = claude_paths(&home, &resolved, overridden);
+                if overridden {
+                    let path = resolved.to_str().ok_or_else(|| {
+                        CoreError::InvalidPath("Claude config directory must be UTF-8".into())
+                    })?;
+                    claude_override = Some(path.to_owned());
+                }
             }
             if input != resolved {
                 roots.push(input);
@@ -56,8 +71,19 @@ impl ExternalAgentPaths {
         Ok(Self {
             credential_roots: ProtectedCredentialRoots::new(Some(home), roots),
             codex_config,
+            claude_config,
+            claude_settings,
+            claude_override,
         })
     }
+}
+
+fn claude_paths(home: &Path, config_dir: &Path, overridden: bool) -> (PathBuf, PathBuf) {
+    let json_home = if overridden { config_dir } else { home };
+    (
+        json_home.join(".claude.json"),
+        config_dir.join("settings.json"),
+    )
 }
 
 fn resolve_agent_override(override_path: &OsStr, home: &Path, cwd: &Path) -> PathBuf {
@@ -339,4 +365,25 @@ token_command = ["pass", "show", "hub/token"]
             PathBuf::from("/work/project/relative/codex")
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn claude_settings_and_global_mcp_paths_are_distinct() {
+    let home = Path::new("/home/developer");
+    assert_eq!(
+        claude_paths(home, &home.join(".claude"), false),
+        (
+            home.join(".claude.json"),
+            home.join(".claude/settings.json")
+        )
+    );
+    let override_dir = Path::new("/tmp/claude-config");
+    assert_eq!(
+        claude_paths(home, override_dir, true),
+        (
+            override_dir.join(".claude.json"),
+            override_dir.join("settings.json")
+        )
+    );
 }

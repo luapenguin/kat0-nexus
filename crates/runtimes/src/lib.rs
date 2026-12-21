@@ -18,6 +18,7 @@ mod supervisor;
 mod tasks;
 mod workspace;
 
+pub use adapters::claude::settings_audit::{ClaudeSettingsAudit, audit_claude_settings};
 pub use registry::{
     AgentRegistry, DiscoveryFailure, DiscoveryFailureKind, RuntimeCatalogEntry, UnifiedCatalog,
 };

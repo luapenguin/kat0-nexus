@@ -71,9 +71,17 @@ pub(super) async fn run(
         effort: input.reasoning_effort.as_deref(),
         native_id: &native.id,
         resume: native.confirmed,
+        host_mediation: input.host_mediator.is_some(),
         sandbox: &native.sandbox,
     };
-    let mut child = launch::Child::spawn(adapter, Some(workspace), Some(selection)).await?;
+    let empty_mcp = super::mcp::SessionMcp::default();
+    let active_mcp = if input.host_mediator.is_some() {
+        &native.mcp
+    } else {
+        &empty_mcp
+    };
+    let mut child =
+        launch::Child::spawn(adapter, Some(workspace), Some(selection), active_mcp).await?;
     let mut events = events::Events::new(adapter);
     let mut submitted = false;
     let result = tokio::select! {
@@ -81,11 +89,12 @@ pub(super) async fn run(
         _ = cancel.wait_for(|value| *value) => None,
         result = async {
             let deadline = || total_deadline.min(Instant::now() + adapter.timeouts.idle);
-            child.control("init", wire::Request::Initialize, deadline()).await
+            let initialization = child.control("init", wire::Request::Initialize, deadline()).await
                 .map_err(|e| match e {
                     CoreError::Runtime(detail) => events::classify_error(adapter, "", vec![detail], None),
                     typed => typed,
                 })?;
+            let bash_sandboxed = initialization.is_some_and(|value| value["sandbox_enabled"] == true);
             if !input.model_id.is_empty() {
                 child.control("model", wire::Request::SetModel { model: &input.model_id }, deadline()).await?;
             }
@@ -116,7 +125,10 @@ pub(super) async fn run(
                         events.tool_results(message, adapter, &mut sink);
                     }
                     wire::Frame::ControlRequest { request_id, request } => {
-                        child.send(&wire::deny(&request_id, &request), deadline()).await?;
+                        let decision = tokio::time::timeout_at(total_deadline,
+                            super::approvals::respond(adapter, native, &input, &request_id, &request, bash_sandboxed),
+                        ).await.map_err(|_| CoreError::RuntimeTimedOut("Claude tool approval timed out".into()))?;
+                        child.send(&decision, deadline()).await?;
                     }
                     wire::Frame::Result { subtype, is_error, usage, errors, result, session_id, model_usage } => {
                         if is_error || subtype != "success" {

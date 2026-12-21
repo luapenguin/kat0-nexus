@@ -193,7 +193,9 @@ impl StepOutputScope {
                 .read_only_query(command, args)
                 .map(|query| query.outputs)
                 .unwrap_or_default(),
-            OperationKind::FilesystemWrite { .. } | OperationKind::McpTool { .. } => Vec::new(),
+            OperationKind::FilesystemWrite { .. }
+            | OperationKind::McpTool { .. }
+            | OperationKind::NetworkAccess { .. } => Vec::new(),
         }
     }
 

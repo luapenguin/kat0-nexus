@@ -34,7 +34,9 @@ pub use broker::{
     McpBrokerServiceConfig, McpPermissionPrompter, NoopToolEventRecorder, ToolEventRecorder,
     serve_stdio_bridge,
 };
-pub use bypass::{DuplicateMcpWarning, detect_duplicate_mcp_configs};
+pub use bypass::{
+    DuplicateMcpWarning, detect_duplicate_mcp_configs, detect_workspace_mcp_duplicates,
+};
 pub use client::{McpToolInvocationResult, McpUpstreamClient, ToolRegistry};
 pub use credentials::{BrokerCredentialResolver, EnvCredentialProvider};
 pub use manager::{

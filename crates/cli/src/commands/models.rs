@@ -11,7 +11,7 @@ use kat0_nexus_mcp::EnvCredentialProvider;
 use kat0_nexus_runtimes::{AgentRegistry, DiscoveryFailure, RuntimeCatalogEntry};
 use kat0_nexus_store::AsyncSqliteStore;
 
-use crate::paths::{AppPaths, build_redactor_and_tracer, load_config};
+use crate::paths::{AppPaths, ExternalAgentPaths, build_redactor_and_tracer, load_config};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ModelsAction {
@@ -33,7 +33,13 @@ pub(crate) async fn run_models(
     let creds = EnvCredentialProvider;
     let (_redactor, tracer) = build_redactor_and_tracer(&config, trace_wire, &creds)?;
     let store = AsyncSqliteStore::open(&paths.db_path).await?;
-    let registry = AgentRegistry::from_config(&config, tracer, Some(Arc::new(store)))?;
+    let external = ExternalAgentPaths::resolve().await?;
+    let registry = AgentRegistry::from_config_with_claude_override(
+        &config,
+        tracer,
+        Some(Arc::new(store)),
+        external.claude_override,
+    )?;
     let catalog = registry.discover_all(refresh).await;
     print_unified_catalog(&catalog.runtimes, &catalog.failures);
     registry.shutdown_all().await;

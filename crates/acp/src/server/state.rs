@@ -144,6 +144,7 @@ impl LogicalSessionState {
 }
 
 pub(crate) struct ServerState {
+    pub(crate) claude_settings: Option<PathBuf>,
     pub(crate) credential_roots: kat0_nexus_core::permissions::ProtectedCredentialRoots,
     pub(crate) config: NexusConfig,
     pub(crate) store: AsyncSqliteStore,
@@ -185,6 +186,7 @@ impl ServerState {
     ) -> Self {
         let max_parallel_agents = config.orchestrator.max_parallel_agents;
         Self {
+            claude_settings: None,
             credential_roots: Default::default(),
             config,
             store,

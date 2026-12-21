@@ -188,6 +188,11 @@ pub enum OperationKind {
         /// Separated command arguments.
         args: Vec<String>,
     },
+    /// Accessing a public HTTP(S) target or submitting a web search.
+    NetworkAccess {
+        /// Target URL or search query. Keep it out of diagnostics.
+        target: String,
+    },
     /// Invoking a local MCP tool.
     McpTool {
         /// Logical local MCP server name.
@@ -202,6 +207,13 @@ pub enum OperationKind {
 }
 
 impl OperationKind {
+    /// Identifies a recognized read-only Git query for native read-only profiles.
+    #[must_use]
+    pub fn is_read_only_git_query(&self) -> bool {
+        matches!(self, Self::TerminalCommand { command, args }
+            if command == "git" && classifier::is_read_only_git_query(args))
+    }
+
     /// Builds a terminal command from an already tokenized `argv`.
     ///
     /// Returns `None` when `argv` is empty.
@@ -268,6 +280,8 @@ pub enum OperationCategory {
     GitCommit,
     /// Pushing to a Git remote.
     GitPush,
+    /// Public network access.
+    NetworkAccess,
     /// Local MCP tool invocation (evaluated independently of workspace trust).
     McpToolCall,
 }
@@ -292,7 +306,94 @@ impl OperationCategory {
             Self::GitRead => "git_read",
             Self::GitCommit => "git_commit",
             Self::GitPush => "git_push",
+            Self::NetworkAccess => "network_access",
             Self::McpToolCall => "mcp_tool_call",
         }
     }
+}
+
+fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || a == 0
+        || a >= 240
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 198 && (18..=19).contains(&b)))
+}
+
+/// Checks the initial HTTP(S) URL lexically, without DNS or redirect resolution.
+///
+/// Private, local, reserved, or ambiguous IP literals and URL credentials are denied.
+#[must_use]
+pub fn is_public_network_url(target: &str) -> bool {
+    use std::net::IpAddr;
+    use url::{Host, Url};
+
+    if target.trim() != target || target.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(url) = Url::parse(target) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !target.contains("://")
+    {
+        return false;
+    }
+    match url.host() {
+        Some(Host::Domain(domain)) => {
+            let domain = domain.trim_end_matches('.');
+            domain.contains('.')
+                && ![
+                    "localhost",
+                    "local",
+                    "internal",
+                    "localdomain",
+                    "lan",
+                    "home.arpa",
+                ]
+                .iter()
+                .any(|suffix| {
+                    domain == *suffix
+                        || domain
+                            .strip_suffix(suffix)
+                            .is_some_and(|s| s.ends_with('.'))
+                })
+        }
+        Some(Host::Ipv4(ip)) => is_public_ipv4(ip),
+        Some(Host::Ipv6(ip)) => {
+            if let IpAddr::V4(v4) = IpAddr::V6(ip).to_canonical() {
+                return is_public_ipv4(v4);
+            }
+            let [first, second, ..] = ip.segments();
+            // Global unicast (2000::/3), excluding IETF protocol assignments (2001:0000::/23),
+            // documentation (2001:0db8::/32), and 6to4 relay (2002::/16).
+            (first & 0xe000 == 0x2000)
+                && !(first == 0x2001 && (second <= 0x001f || second == 0x0db8) || first == 0x2002)
+        }
+        None => false,
+    }
+}
+
+/// Returns `scheme://host[:port]` for a validated public HTTP(S) URL, omitting
+/// credentials, path, query string, and fragment. Returns `None` for non-URL
+/// targets (such as search queries) or rejected URLs.
+#[must_use]
+pub fn redact_network_target(target: &str) -> Option<String> {
+    if !is_public_network_url(target) {
+        return None;
+    }
+    let url = url::Url::parse(target).ok()?;
+    let host = url.host_str()?;
+    Some(match url.port() {
+        Some(port) => format!("{}://{host}:{port}", url.scheme()),
+        None => format!("{}://{host}", url.scheme()),
+    })
 }

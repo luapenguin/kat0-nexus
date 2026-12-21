@@ -29,7 +29,7 @@ La prueba usa un workspace temporal vacío, SQLite en memoria y los adaptadores 
 Esto verifica el comportamiento observado con las versiones probadas; no certifica aislamiento a nivel del sistema operativo.
 
 
-## Contrato STDIO de Claude Code (PR 7A)
+## Contrato STDIO y mediación de Claude Code
 
 Con Claude Code 2.1.353 o posterior y una cuenta de prueba configurada con
 `claude auth login`, el siguiente test optativo comprueba la versión y el
@@ -43,4 +43,14 @@ Con 2.1.353, una sonda aislada sin cuenta confirmó que el CLI acepta
 `--setting-sources ""`, omite la configuración de usuario de la sonda y responde a `initialize`, `set_model`,
 `set_permission_mode` en `plan` e `interrupt`. La prueba determinista
 `claude_catalog_turn_resume_timeout_and_cancellation` cubre el ciclo del turno
-sin cuenta. La mediación y la inyección MCP por sesión corresponden al PR 7B.
+sin cuenta. Una sonda loopback sin cuenta confirmó que Claude expande el valor de prueba de `${VAR}` en el encabezado MCP. El contrato ACP determinista comprueba la mediación, el handoff de ida y vuelta y la telemetría.
+
+Con autorización para consumir cuota, el test optativo del contrato ACP con
+Claude Code real crea un workspace descartable e intenta leer un archivo
+bloqueado mediante la política del host. Comprueba que el hook y la regla
+`allow` de proyecto no evitan el control. Si el modelo no llama a `Read`, el
+resultado es inconcluso.
+
+```sh
+cargo test --locked -p kat0-nexus-acp --test contracts real_claude_project_permissions_do_not_bypass_host -- --ignored
+```

@@ -186,6 +186,22 @@ fn describe_base_operation(
             ToolKind::Execute,
             serde_json::json!({ "command": command, "args": args, "runtime": runtime_id.as_str(), "reason": reason }),
         ),
+        OperationKind::NetworkAccess { target } => {
+            if let Some(origin) = kat0_nexus_core::permissions::redact_network_target(target) {
+                let safe_origin = escape_for_prompt_title(&origin);
+                (
+                    format!("Fetch external URL: {safe_origin}"),
+                    ToolKind::Fetch,
+                    serde_json::json!({ "origin": origin, "runtime": runtime_id.as_str(), "reason": reason }),
+                )
+            } else {
+                (
+                    "External network access (target redacted)".to_owned(),
+                    ToolKind::Fetch,
+                    serde_json::json!({ "runtime": runtime_id.as_str(), "reason": reason }),
+                )
+            }
+        }
         OperationKind::McpTool {
             server_name,
             tool_name,
@@ -261,6 +277,7 @@ pub(super) fn short_op_label(operation: &OperationKind) -> String {
         OperationKind::FilesystemRead { .. } => "fs_read".to_owned(),
         OperationKind::FilesystemWrite { .. } => "fs_write".to_owned(),
         OperationKind::TerminalCommand { command, .. } => format!("cmd:{command}"),
+        OperationKind::NetworkAccess { .. } => "network_access".to_owned(),
         OperationKind::McpTool { tool_name, .. } => format!("mcp:{tool_name}"),
     }
 }
