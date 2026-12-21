@@ -58,13 +58,24 @@ const OUTBOUND_QUEUE_CAPACITY: usize = 128;
 const SERVICE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Caller-resolved external configuration paths used exclusively for read-only diagnostics.
+#[derive(Debug, Default)]
+pub struct ExternalAgentConfigPaths {
+    /// Global Codex configuration path.
+    pub codex_config: Option<PathBuf>,
+    /// Global Claude MCP and project registration path.
+    pub claude_config: Option<PathBuf>,
+    /// Claude user settings path.
+    pub claude_settings: Option<PathBuf>,
+}
+
 /// Frontend ACP v1 server bridging Zed (or any ACP client) to `kat0-nexus`'s
 /// shared session store, local MCP manager, and native runtime adapters.
 #[derive(Debug)]
 pub struct AcpServer {
     state: Arc<ServerState>,
     tracer: WireTracer,
-    codex_config: Option<PathBuf>,
+    external_configs: ExternalAgentConfigPaths,
     revocation: Mutex<()>,
     #[cfg(test)]
     prompt_task_peak: std::sync::atomic::AtomicUsize,
@@ -111,24 +122,25 @@ impl AcpServer {
                 db_path,
             )),
             tracer,
-            codex_config: None,
+            external_configs: ExternalAgentConfigPaths::default(),
             revocation: Mutex::new(()),
             #[cfg(test)]
             prompt_task_peak: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
-    /// Injects the resolved credential roots and external Codex config before serving ACP.
+    /// Injects the resolved credential roots and external configuration paths before serving ACP.
     pub fn with_external_agent_paths(
         mut self,
         credential_roots: kat0_nexus_core::permissions::ProtectedCredentialRoots,
-        codex_config: PathBuf,
+        external_configs: ExternalAgentConfigPaths,
     ) -> Result<Self, CoreError> {
         let state = Arc::get_mut(&mut self.state).ok_or_else(|| {
             CoreError::Runtime("credential roots must be set before serving ACP".into())
         })?;
         state.credential_roots = credential_roots;
-        self.codex_config = Some(codex_config);
+        state.claude_settings = external_configs.claude_settings.clone();
+        self.external_configs = external_configs;
         Ok(self)
     }
 
@@ -258,7 +270,8 @@ impl AcpServer {
         let cred_resolver = BrokerCredentialResolver::default();
         let mcp_manager = match LocalMcpManager::start(LocalMcpStartOptions {
             config: &self.state.config,
-            codex_config: self.codex_config.as_deref(),
+            codex_config: self.external_configs.codex_config.as_deref(),
+            claude_config: self.external_configs.claude_config.as_deref(),
             store: Some(Arc::new(self.state.store.clone())),
             redactor: &self.state.redactor,
             credential_resolver: &cred_resolver,
@@ -274,7 +287,7 @@ impl AcpServer {
                 for dup in &report.duplicate_warnings {
                     tracing::warn!(
                         "duplicate global MCP entry '{}' in {} ({}): {}",
-                        dup.entry_name,
+                        self.state.redactor.redact(&dup.entry_name),
                         dup.runtime_or_editor,
                         dup.config_path.display(),
                         dup.detail

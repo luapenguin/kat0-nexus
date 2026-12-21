@@ -362,7 +362,10 @@ async fn stage6_subagents_cap_privilege_intersection_and_cascading_cancel_close(
     .await?
     .with_external_agent_paths(
         kat0_nexus_core::permissions::ProtectedCredentialRoots::new(None, vec![relocated.clone()]),
-        relocated.join("config.toml"),
+        kat0_nexus_acp::ExternalAgentConfigPaths {
+            codex_config: Some(relocated.join("config.toml")),
+            ..Default::default()
+        },
     )?;
 
     let perm_prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));

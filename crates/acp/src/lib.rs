@@ -30,4 +30,4 @@ mod unstable_v2;
 mod updates;
 
 pub use debug_log::{DebugTraceRecord, TwoHopDebugLog, read_session_trace_records};
-pub use server::AcpServer;
+pub use server::{AcpServer, ExternalAgentConfigPaths};

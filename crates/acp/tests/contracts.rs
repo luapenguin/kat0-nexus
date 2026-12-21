@@ -5,6 +5,7 @@
 mod support;
 
 mod contracts {
+    pub(crate) mod claude;
     pub(crate) mod handoff;
     pub(crate) mod lifecycle;
     pub(crate) mod model_switch;

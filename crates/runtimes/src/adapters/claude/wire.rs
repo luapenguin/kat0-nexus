@@ -99,9 +99,14 @@ pub(super) fn request(id: &str, request: Request<'_>) -> Value {
 pub(super) fn deny(id: &str, request: &Value) -> Value {
     let response = if request["subtype"] == "can_use_tool" {
         json!({"subtype":"success", "request_id":id,
-            "response":{"behavior":"deny", "message":"Tool mediation is unavailable in this adapter."}})
+            "response":{"behavior":"deny", "message":"Operation denied by kat0-nexus policy."}})
     } else {
         json!({"subtype":"error", "request_id":id, "error":"Unsupported host request"})
     };
     json!({"type":"control_response", "response":response})
+}
+
+pub(super) fn allow(id: &str, input: &Value) -> Value {
+    json!({"type":"control_response", "response":{"subtype":"success", "request_id":id,
+        "response":{"behavior":"allow", "updatedInput":input}}})
 }

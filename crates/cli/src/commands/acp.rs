@@ -30,8 +30,12 @@ pub(crate) async fn run_acp(
         tracer = tracer.with_sink(Arc::new(sink));
     }
     let store = AsyncSqliteStore::open(&paths.db_path).await?;
-    let registry =
-        AgentRegistry::from_config(&config, tracer.clone(), Some(Arc::new(store.clone())))?;
+    let registry = AgentRegistry::from_config_with_claude_override(
+        &config,
+        tracer.clone(),
+        Some(Arc::new(store.clone())),
+        external.claude_override,
+    )?;
     let server = AcpServer::with_mcp_paths(
         config,
         store,
@@ -41,7 +45,14 @@ pub(crate) async fn run_acp(
         Some(paths.config_path),
         Some(paths.db_path),
     )
-    .with_external_agent_paths(external.credential_roots, external.codex_config)?;
+    .with_external_agent_paths(
+        external.credential_roots,
+        kat0_nexus_acp::ExternalAgentConfigPaths {
+            codex_config: Some(external.codex_config),
+            claude_config: Some(external.claude_config),
+            claude_settings: Some(external.claude_settings),
+        },
+    )?;
     server.serve_stdio().await?;
     Ok(ExitCode::SUCCESS)
 }

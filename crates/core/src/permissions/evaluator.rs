@@ -128,6 +128,32 @@ impl WorkspacePolicyEvaluator {
             OperationKind::TerminalCommand { command, args } => {
                 self.classify_command(workspace_root, command, args, step_outputs)
             }
+            OperationKind::NetworkAccess { target } => {
+                let looks_like_url = target.contains("://")
+                    || target
+                        .get(..5)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http:"))
+                    || target
+                        .get(..6)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https:"));
+                let allowed = !target.trim().is_empty()
+                    && !target.chars().any(char::is_control)
+                    && (!looks_like_url || super::is_public_network_url(target));
+                (
+                    OperationCategory::NetworkAccess,
+                    if allowed {
+                        PermissionDecision::Ask
+                    } else {
+                        PermissionDecision::Deny
+                    },
+                    if allowed {
+                        "external network access requires approval"
+                    } else {
+                        "network target rejected"
+                    }
+                    .to_owned(),
+                )
+            }
             OperationKind::McpTool {
                 server_name,
                 tool_name,
@@ -205,7 +231,7 @@ fn is_read_only_operation(operation: &OperationKind, category: OperationCategory
         OperationKind::TerminalCommand { args, .. } => {
             category == OperationCategory::GitRead && is_read_only_git_query(args)
         }
-        OperationKind::FilesystemWrite { .. } => false,
+        OperationKind::FilesystemWrite { .. } | OperationKind::NetworkAccess { .. } => false,
     }
 }
 

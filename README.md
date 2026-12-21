@@ -27,7 +27,7 @@ A session-centric, multi-provider agent orchestrator written in **Rust** (Editio
 - **Native runtimes:**
   - OpenAI Codex CLI (`codex app-server`)
   - Google Antigravity CLI (`agy acp --process-per-session`)
-  - Claude Code 2.1.353+ (`claude -p` over stream-JSON, available in the development build for text and image turns, with tools disabled pending host mediation)
+  - Claude Code 2.1.353+ (`claude -p` over stream-JSON, with text and image turns, host-mediated tools, and scoped local MCP in the development build)
   - OpenCode (`opencode acp`, planned for `v0.3.0`)
 - **Local MCP support (optional):** Individual local STDIO / loopback (`127.0.0.1`) Streamable HTTP MCP servers or a local centralized MCP broker.
 

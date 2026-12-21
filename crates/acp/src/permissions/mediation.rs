@@ -37,9 +37,11 @@ pub(super) fn requires_permission_audit(
     operation: &OperationKind,
     category: OperationCategory,
 ) -> bool {
-    matches!(operation, OperationKind::FilesystemWrite { .. })
-        || (matches!(operation, OperationKind::TerminalCommand { .. })
-            && category != OperationCategory::GitRead)
+    matches!(
+        operation,
+        OperationKind::FilesystemWrite { .. } | OperationKind::NetworkAccess { .. }
+    ) || (matches!(operation, OperationKind::TerminalCommand { .. })
+        && category != OperationCategory::GitRead)
 }
 
 impl RuntimeHostMediator for WorkspacePermissionManager {
@@ -807,6 +809,7 @@ fn audit_operation_for_confusables(operation: &OperationKind) -> UnicodeAuditRep
         OperationKind::TerminalCommand { command, args } => audit_segments_for_confusables(
             std::iter::once(command.as_str()).chain(args.iter().map(String::as_str)),
         ),
+        OperationKind::NetworkAccess { target } => audit_text_for_confusables(target),
         OperationKind::McpTool {
             server_name,
             tool_name,

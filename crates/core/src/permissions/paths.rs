@@ -413,7 +413,7 @@ pub(super) fn targets_agent_control_files(path: &str) -> bool {
         }
         if part == ".claude"
             && components.clone().next().is_none_or(|child| {
-                matches!(child, "hooks" | "commands" | "agents")
+                matches!(child, "hooks" | "commands" | "agents" | "skills")
                     || (child.starts_with("settings") && child.ends_with(".json"))
             })
         {

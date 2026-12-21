@@ -18,7 +18,7 @@ use kat0_nexus_core::traits::CatalogCache;
 use tokio::task::JoinSet;
 
 use crate::adapters::antigravity::AntigravityAcpAdapter;
-use crate::adapters::claude::ClaudeCodeAdapter;
+use crate::adapters::claude::{ClaudeCodeAdapter, ClaudeLaunchOptions};
 use crate::adapters::codex::CodexAppServerAdapter;
 use crate::jsonrpc::TurnTimeouts;
 use crate::tasks::{describe_join_error, join_keyed};
@@ -130,11 +130,26 @@ impl AgentRegistry {
         tracer: WireTracer,
         cache: Option<Arc<dyn CatalogCache>>,
     ) -> Result<Self, CoreError> {
+        Self::from_config_with_claude_override(config, tracer, cache, None)
+    }
+
+    /// Builds adapters with an explicitly resolved Claude configuration directory.
+    pub fn from_config_with_claude_override(
+        config: &NexusConfig,
+        tracer: WireTracer,
+        cache: Option<Arc<dyn CatalogCache>>,
+        claude_config_override: Option<String>,
+    ) -> Result<Self, CoreError> {
         let turn_timeouts = TurnTimeouts::new(
             Duration::from_secs(config.orchestrator.turn_idle_timeout_secs),
             Duration::from_secs(config.orchestrator.turn_max_timeout_secs),
         );
         let blocked_env_vars = config.configured_secret_env_vars();
+        let claude_config_override = claude_config_override.filter(|_| {
+            !blocked_env_vars
+                .iter()
+                .any(|key| key == "CLAUDE_CONFIG_DIR")
+        });
         let mut adapters: BTreeMap<RuntimeId, Arc<dyn RuntimeAdapter>> = BTreeMap::new();
         let mut skip_discovery = BTreeSet::new();
         for (name, agent_cfg) in &config.agents {
@@ -159,7 +174,11 @@ impl AgentRegistry {
                     config.limits,
                     tracer.clone(),
                     turn_timeouts,
-                    blocked_env_vars.clone(),
+                    ClaudeLaunchOptions {
+                        blocked_env_vars: blocked_env_vars.clone(),
+                        config_override: claude_config_override.clone(),
+                        mcp_mode: config.mcp.access_mode,
+                    },
                 )),
                 RuntimeType::Acp => Arc::new(
                     AntigravityAcpAdapter::new(

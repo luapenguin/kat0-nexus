@@ -240,6 +240,7 @@ fn control_files_require_specific_approval_and_respect_rule_precedence() -> Resu
         ".claude/settings.json",
         ".claude/settings.local.json",
         ".claude/hooks/run.sh",
+        ".claude/skills/workflow/SKILL.md",
         ".claude/commands/build.md",
         ".claude/agents/reviewer.md",
         "/workspace/sub/.mcp.json",
@@ -1010,5 +1011,75 @@ fn step_output_exception_never_widens_reads_or_allows_writes()
             "{operation:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn network_policy_rejects_nonpublic_urls_and_read_only_searches()
+-> Result<(), crate::error::CoreError> {
+    let root = CanonicalWorkspaceRoot::new("/workspace")?;
+    let decide = |target: &str, profile: &str| {
+        let config = PermissionsConfig {
+            profile: profile.to_owned(),
+            ..PermissionsConfig::default()
+        };
+        WorkspacePolicyEvaluator::new(config)
+            .evaluate(
+                &root,
+                Some(TrustScope::Persistent),
+                &OperationKind::NetworkAccess {
+                    target: target.to_owned(),
+                },
+                PermissionDecision::Allow,
+            )
+            .decision
+    };
+    for target in [
+        "http://localhost./",
+        "http://127.1",
+        "http://[::ffff:192.168.1.2]",
+        "http://10.1.2.3",
+        "http://169.254.169.254",
+        "https://user:secret@example.com/",
+        "https://",
+        "file:///etc/passwd",
+        "https:/example.com",
+        "HTTPS:/example.com",
+        "HTTP:127.0.0.1",
+        "https://[2001:db8::1]/",
+        "https://svc.internal/",
+    ] {
+        assert_eq!(
+            decide(target, "workspace-write"),
+            PermissionDecision::Deny,
+            "{target}"
+        );
+    }
+    assert_eq!(
+        decide("https://[2001:470::1]/", "workspace-write"),
+        PermissionDecision::Ask
+    );
+    assert_eq!(
+        super::redact_network_target("https://example.com:8443/secret/path?token=canary#frag")
+            .as_deref(),
+        Some("https://example.com:8443")
+    );
+    assert_eq!(super::redact_network_target("ordinary search"), None);
+    assert_eq!(
+        decide("https://example.com/", "workspace-write"),
+        PermissionDecision::Ask
+    );
+    assert_eq!(
+        decide("https://example.com/", "read-only"),
+        PermissionDecision::Deny
+    );
+    assert_eq!(
+        decide("ordinary search", "workspace-write"),
+        PermissionDecision::Ask
+    );
+    assert_eq!(
+        decide("ordinary search", "read-only"),
+        PermissionDecision::Deny
+    );
     Ok(())
 }

@@ -2,16 +2,19 @@
 
 //! Claude Code stream-JSON runtime adapter.
 
+mod approvals;
 pub(crate) mod catalog;
 mod events;
 mod launch;
+mod mcp;
+pub(crate) mod settings_audit;
 mod tools;
 mod turn;
 mod wire;
 
 use std::sync::PoisonError;
 
-use kat0_nexus_core::config::{AgentConfig, PayloadLimits};
+use kat0_nexus_core::config::{AgentConfig, McpAccessMode, PayloadLimits};
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::mcp::McpServerInjection;
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
@@ -33,14 +36,21 @@ pub(crate) struct ClaudeCodeAdapter {
     limits: PayloadLimits,
     tracer: WireTracer,
     timeouts: TurnTimeouts,
-    blocked_env_vars: Vec<String>,
+    launch: ClaudeLaunchOptions,
     sessions: SessionSlots<NativeSession, Option<ActiveTurn>>,
+}
+
+pub(crate) struct ClaudeLaunchOptions {
+    pub(crate) blocked_env_vars: Vec<String>,
+    pub(crate) config_override: Option<String>,
+    pub(crate) mcp_mode: McpAccessMode,
 }
 
 struct NativeSession {
     id: String,
     cwd: CanonicalWorkspaceRoot,
     sandbox: NativeSandboxPolicy,
+    mcp: std::sync::Arc<mcp::SessionMcp>,
     confirmed: bool,
     invalid: bool,
 }
@@ -58,7 +68,7 @@ impl ClaudeCodeAdapter {
         limits: PayloadLimits,
         tracer: WireTracer,
         timeouts: TurnTimeouts,
-        blocked_env_vars: Vec<String>,
+        launch: ClaudeLaunchOptions,
     ) -> Self {
         Self {
             id,
@@ -66,7 +76,7 @@ impl ClaudeCodeAdapter {
             limits,
             tracer,
             timeouts,
-            blocked_env_vars,
+            launch,
             sessions: SessionSlots::default(),
         }
     }
@@ -114,12 +124,13 @@ impl RuntimeAdapter for ClaudeCodeAdapter {
         cwd: &CanonicalWorkspaceRoot,
         _model_id: &str,
         _reasoning_effort: Option<&str>,
-        _mcp_servers: &[McpServerInjection],
+        mcp_servers: &[McpServerInjection],
         sandbox: &NativeSandboxPolicy,
     ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
         let logical_id = logical_session_id.clone();
         let cwd = cwd.clone();
         let sandbox = sandbox.clone();
+        let mcp = mcp::SessionMcp::new(mcp_servers, self.launch.mcp_mode);
         Box::pin(async move {
             catalog::binary_version(self).await?;
             if !self.config.args.is_empty() {
@@ -128,12 +139,14 @@ impl RuntimeAdapter for ClaudeCodeAdapter {
                 ));
             }
             let id = new_id()?;
+            let mcp = std::sync::Arc::new(mcp?);
             let slot = self.sessions.open(logical_id)?;
             slot.run(async {
                 *slot.state.lock().await = Some(NativeSession {
                     id: id.clone(),
                     cwd,
                     sandbox,
+                    mcp,
                     confirmed: false,
                     invalid: false,
                 });
@@ -211,6 +224,7 @@ impl RuntimeAdapter for ClaudeCodeAdapter {
                     id: native.id.clone(),
                     cwd: native.cwd.clone(),
                     sandbox: native.sandbox.clone(),
+                    mcp: native.mcp.clone(),
                     confirmed: native.confirmed,
                     invalid: false,
                 };

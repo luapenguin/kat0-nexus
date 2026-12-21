@@ -12,7 +12,7 @@ use kat0_nexus_core::permissions::PermissionDecision;
 use kat0_nexus_mcp::{
     BrokerBindTarget, BrokerCredentialResolver, EnvCredentialProvider, McpPolicyEvaluator,
     PROGRESSIVE_CALL_TOOL, PROGRESSIVE_DESCRIBE_TOOL, PROGRESSIVE_SEARCH_TOOL,
-    detect_duplicate_mcp_configs,
+    detect_duplicate_mcp_configs, detect_workspace_mcp_duplicates,
 };
 use kat0_nexus_runtimes::{RuntimeProbeReport, probe_configured_runtimes};
 use kat0_nexus_store::{AsyncSqliteStore, StoreHealth};
@@ -89,18 +89,39 @@ async fn run_doctor(paths: &AppPaths, trace_wire: bool) -> Result<bool, CoreErro
     );
 
     print_mcp_doctor_summary(&config);
+    let external = ExternalAgentPaths::resolve().await?;
+    let claude_settings = external.claude_settings;
+    let audit = tokio::task::spawn_blocking(move || {
+        kat0_nexus_runtimes::audit_claude_settings(&claude_settings)
+    })
+    .await;
+    match audit {
+        Ok(Ok(audit)) => {
+            if let Some(warning) = audit.warning() {
+                println!("       [warn] {warning}");
+            }
+        }
+        _ => println!("       [warn] Claude user settings could not be inspected."),
+    }
     if !config.mcp.servers.is_empty() {
-        let external = ExternalAgentPaths::resolve().await?;
         let servers = config.mcp.servers.clone();
         let duplicates = tokio::task::spawn_blocking(move || {
-            detect_duplicate_mcp_configs(&servers, Some(&external.codex_config))
+            let mut duplicates = detect_duplicate_mcp_configs(
+                &servers,
+                Some(&external.codex_config),
+                Some(&external.claude_config),
+            );
+            if let Ok(cwd) = std::env::current_dir() {
+                duplicates.extend(detect_workspace_mcp_duplicates(&servers, &cwd));
+            }
+            duplicates
         })
         .await
         .map_err(|error| CoreError::Runtime(format!("external MCP scan task failed: {error}")))?;
         for dup in duplicates {
             println!(
                 "       [warn] duplicate global MCP '{}' in {} ({}): {}",
-                dup.entry_name,
+                tracer.redact(&dup.entry_name),
                 dup.runtime_or_editor,
                 dup.config_path.display(),
                 dup.detail

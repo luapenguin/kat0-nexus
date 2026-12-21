@@ -535,7 +535,10 @@ mod tests {
         )
         .with_external_agent_paths(
             ProtectedCredentialRoots::new(Some("/home/dev".into()), Vec::new()),
-            "/home/dev/.codex/config.toml".into(),
+            crate::ExternalAgentConfigPaths {
+                codex_config: Some("/home/dev/.codex/config.toml".into()),
+                ..Default::default()
+            },
         )?;
         let state = &server.state;
         let (out_tx, _out_rx) = mpsc::channel::<Value>(16);

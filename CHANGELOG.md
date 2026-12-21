@@ -5,7 +5,8 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 ## [Unreleased]
 
 ### Added
-- Run Claude Code 2.1.353+ over STDIO with model and effort discovery, streamed text and thoughts, image and resource inputs, native resume, and cancellation. Claude tools and MCP remain disabled pending host mediation.
+- Run Claude Code 2.1.353+ over STDIO with model and effort discovery, streamed text and thoughts, image and resource inputs, native resume, and cancellation.
+- Mediate Claude Code tool requests through workspace policy, inject scoped local MCP endpoints, and report duplicate Claude MCP registrations and user settings that affect permissions.
 - Persist runtime-reported prompt cache creation and read counts independently in SQLite schema v11 and show them in session diagnostics.
 
 ### Changed
