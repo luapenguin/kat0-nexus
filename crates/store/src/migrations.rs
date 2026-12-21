@@ -7,7 +7,7 @@ use kat0_nexus_core::time::now_epoch_ms;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 /// Latest SQLite schema version supported by this build.
-pub(crate) const LATEST_SCHEMA_VERSION: u32 = 9;
+pub(crate) const LATEST_SCHEMA_VERSION: u32 = 10;
 
 /// DDL creating the `schema_migrations` ledger table.
 const SCHEMA_MIGRATIONS_DDL: &str = r#"
@@ -311,6 +311,10 @@ WHERE task_kind = 'plan';
 ALTER TABLE workspace_snapshots ADD COLUMN snapshot_truncated INTEGER NOT NULL DEFAULT 0;
 "#;
 
+const MIGRATION_V10: &str = r#"
+CREATE INDEX idx_sessions_updated ON sessions(updated_at_ms DESC, session_id DESC);
+"#;
+
 const MIGRATIONS: &[(u32, &str)] = &[
     (1, MIGRATION_V1),
     (2, MIGRATION_V2),
@@ -321,6 +325,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (7, MIGRATION_V7),
     (8, MIGRATION_V8),
     (9, MIGRATION_V9),
+    (10, MIGRATION_V10),
 ];
 
 /// Applies pending SQLite schema migrations atomically up to [`LATEST_SCHEMA_VERSION`]
@@ -376,12 +381,12 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    /// Builds a database exactly as a v8 release left it.
-    fn v8_database() -> Result<Connection, Box<dyn std::error::Error>> {
+    /// Builds a database at the requested historical version.
+    fn database_at(target: u32) -> Result<Connection, Box<dyn std::error::Error>> {
         let conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA_MIGRATIONS_DDL)?;
-        for &(version, sql) in MIGRATIONS.iter().filter(|(version, _)| *version <= 8) {
+        for &(version, sql) in MIGRATIONS.iter().filter(|(version, _)| *version <= target) {
             conn.execute_batch(sql)?;
             conn.execute(
                 "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 1)",
@@ -402,10 +407,60 @@ mod tests {
     }
 
     #[test]
+    fn v9_to_v10_indexes_existing_sessions_and_can_run_twice() -> TestResult {
+        let mut conn = database_at(9)?;
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+             INSERT INTO sessions (session_id, created_at_ms, updated_at_ms)
+             SELECT printf('s-%05d', i), i, i%100 FROM n;
+             ANALYZE;",
+        )?;
+        let sql =
+            "SELECT session_id FROM sessions ORDER BY updated_at_ms DESC, session_id DESC LIMIT 2";
+        let plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+            .query_map([], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(
+            plan.iter().any(|step| step.contains("USE TEMP B-TREE")),
+            "{plan:?}"
+        );
+
+        apply_migrations(&mut conn)?;
+        apply_migrations(&mut conn)?;
+
+        let recorded: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version = 10",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(recorded, 1);
+        let post_plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+            .query_map([], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(post_plan.len(), 1, "{post_plan:?}");
+        assert!(
+            post_plan[0].contains("USING COVERING INDEX idx_sessions_updated")
+                || post_plan[0].contains("USING INDEX idx_sessions_updated"),
+            "{post_plan:?}"
+        );
+        let sessions = conn
+            .prepare(sql)?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        assert_eq!(sessions, ["s-03999", "s-03899"]);
+        let preserved: i64 =
+            conn.query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))?;
+        assert_eq!(preserved, 4096);
+        Ok(())
+    }
+
+    #[test]
     fn v8_to_v9_preserves_legacy_payloads_without_inferring_ownership_from_text() -> TestResult {
         use kat0_nexus_core::session::PayloadBlob;
 
-        let mut conn = v8_database()?;
+        let mut conn = database_at(8)?;
         let blob = PayloadBlob::from_bytes(b"legacy payload".to_vec(), 1);
         let hash = blob.blob_hash.as_str();
         let reference = format!("[payload_ref:{hash}]");
@@ -450,7 +505,7 @@ mod tests {
 
     #[test]
     fn v8_to_v9_orders_plan_steps_and_separates_blocked_tasks() -> TestResult {
-        let mut conn = v8_database()?;
+        let mut conn = database_at(8)?;
         conn.execute(
             "INSERT INTO sessions (session_id, created_at_ms, updated_at_ms) VALUES ('s', 1, 1)",
             [],

@@ -139,6 +139,24 @@ fn insert_owned_blob(
     Ok(())
 }
 
+const EVENT_PAGE_SQL: &str = "SELECT event_id, session_id, turn_id, runtime_id, kind, criticality,
+        content_hash, content, created_at_ms, model_id
+ FROM session_events
+ WHERE session_id = ?1 AND event_id > ?2 AND event_id <= ?3
+ ORDER BY event_id ASC
+ LIMIT ?4";
+
+const EVENT_COUNT_SQL: &str = "SELECT COUNT(*) FROM session_events WHERE session_id = ?1";
+
+const LATEST_EVENT_ID_SQL: &str = "SELECT MAX(event_id) FROM session_events WHERE session_id = ?1";
+
+const HISTORY_BYTES_UP_TO_SQL: &str = "SELECT COALESCE(SUM(octet_length(content)), 0)
+ FROM session_events
+ WHERE session_id = ?1 AND event_id <= ?2 AND kind NOT IN (?3, ?4)";
+
+const OWNS_BLOB_SQL: &str =
+    "SELECT 1 FROM session_blob_links WHERE session_id = ?1 AND blob_hash = ?2";
+
 /// Reads one ascending page of events in `(after_event_id, max_event_id]`.
 pub(super) fn page(
     conn: &Connection,
@@ -153,14 +171,7 @@ pub(super) fn page(
         .map_err(|_| CoreError::Storage("event page limit overflow".to_owned()))?;
 
     let mut stmt = conn
-        .prepare_cached(
-            "SELECT event_id, session_id, turn_id, runtime_id, kind, criticality,
-                    content_hash, content, created_at_ms, model_id
-             FROM session_events
-             WHERE session_id = ?1 AND event_id > ?2 AND event_id <= ?3
-             ORDER BY event_id ASC
-             LIMIT ?4",
-        )
+        .prepare_cached(EVENT_PAGE_SQL)
         .map_err(|err| CoreError::storage("failed to prepare event page", err))?;
     let mut rows = stmt
         .query(params![session_id.as_str(), after, max, limit])
@@ -179,11 +190,9 @@ pub(super) fn page(
 /// Counts every event of the session.
 pub(super) fn count(conn: &Connection, session_id: &SessionId) -> Result<u64, CoreError> {
     let total: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM session_events WHERE session_id = ?1",
-            params![session_id.as_str()],
-            |row| row.get(0),
-        )
+        .query_row(EVENT_COUNT_SQL, params![session_id.as_str()], |row| {
+            row.get(0)
+        })
         .map_err(|err| CoreError::storage("failed to count events", err))?;
     u64::try_from(total).map_err(|_| CoreError::Storage("negative event count".to_owned()))
 }
@@ -194,11 +203,9 @@ pub(super) fn latest_id(
     session_id: &SessionId,
 ) -> Result<Option<EventId>, CoreError> {
     let raw: Option<i64> = conn
-        .query_row(
-            "SELECT MAX(event_id) FROM session_events WHERE session_id = ?1",
-            params![session_id.as_str()],
-            |row| row.get(0),
-        )
+        .query_row(LATEST_EVENT_ID_SQL, params![session_id.as_str()], |row| {
+            row.get(0)
+        })
         .map_err(|err| CoreError::storage("failed to query latest event", err))?;
     raw.map(event_id_from_sql).transpose()
 }
@@ -211,9 +218,7 @@ pub(super) fn history_bytes_up_to(
 ) -> Result<u64, CoreError> {
     let bytes: i64 = conn
         .query_row(
-            "SELECT COALESCE(SUM(octet_length(content)), 0)
-             FROM session_events
-             WHERE session_id = ?1 AND event_id <= ?2 AND kind NOT IN (?3, ?4)",
+            HISTORY_BYTES_UP_TO_SQL,
             params![
                 session_id.as_str(),
                 event_id_to_sql(max_event_id)?,
@@ -233,11 +238,59 @@ pub(super) fn owns_blob(
     blob_hash: &ContentHash,
 ) -> Result<bool, CoreError> {
     conn.query_row(
-        "SELECT 1 FROM session_blob_links WHERE session_id = ?1 AND blob_hash = ?2",
+        OWNS_BLOB_SQL,
         params![session_id.as_str(), blob_hash.as_str()],
         |_| Ok(()),
     )
     .optional()
     .map(|found| found.is_some())
     .map_err(|err| CoreError::storage("failed to check payload ownership", err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sqlite::SqliteStore;
+
+    #[test]
+    fn hot_event_and_blob_queries_use_indexes_without_table_scans()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = SqliteStore::open_in_memory()?;
+        let conn = store.lock_conn()?;
+        for (sql, bindings, expected) in [
+            (
+                EVENT_PAGE_SQL,
+                params!["sess-1", 0_i64, 100_i64, 50_i64],
+                "SEARCH session_events USING INDEX idx_session_events_session_id",
+            ),
+            (
+                EVENT_COUNT_SQL,
+                params!["sess-1"],
+                "SEARCH session_events USING COVERING INDEX idx_session_events_session_id",
+            ),
+            (
+                LATEST_EVENT_ID_SQL,
+                params!["sess-1"],
+                "SEARCH session_events USING COVERING INDEX idx_session_events_session_id",
+            ),
+            (
+                HISTORY_BYTES_UP_TO_SQL,
+                params!["sess-1", 100_i64, "handoff", "permission_decision"],
+                "SEARCH session_events USING INDEX idx_session_events_session_id",
+            ),
+            (
+                OWNS_BLOB_SQL,
+                params!["sess-1", "deadbeef"],
+                "SEARCH session_blob_links USING COVERING INDEX sqlite_autoindex_session_blob_links",
+            ),
+        ] {
+            let plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                .query_map(bindings, |row| row.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(plan.len(), 1, "{plan:?}");
+            assert!(plan[0].contains(expected), "{plan:?}");
+        }
+        Ok(())
+    }
 }

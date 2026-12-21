@@ -12,6 +12,19 @@ use rusqlite::{OptionalExtension, params};
 
 use super::SqliteStore;
 
+const WORKSPACE_PERMISSION_AUDIT_SQL: &str =
+    "SELECT audit_id, workspace_root, action, scope, recorded_at_ms
+     FROM permission_audit
+     WHERE workspace_root = ?1
+     ORDER BY audit_id DESC
+     LIMIT ?2";
+
+const GLOBAL_PERMISSION_AUDIT_SQL: &str =
+    "SELECT audit_id, workspace_root, action, scope, recorded_at_ms
+     FROM permission_audit
+     ORDER BY audit_id DESC
+     LIMIT ?1";
+
 impl SqliteStore {
     pub(super) fn set_workspace_trust(
         &self,
@@ -331,13 +344,7 @@ impl SqliteStore {
         let mut out = Vec::new();
         if let Some(root) = workspace_root {
             let mut stmt = conn
-                .prepare_cached(
-                    "SELECT audit_id, workspace_root, action, scope, recorded_at_ms
-                     FROM permission_audit
-                     WHERE workspace_root = ?1
-                     ORDER BY audit_id DESC
-                     LIMIT ?2",
-                )
+                .prepare_cached(WORKSPACE_PERMISSION_AUDIT_SQL)
                 .map_err(|err| CoreError::Storage(err.to_string()))?;
             let mut rows = stmt
                 .query(params![root.as_str(), cap])
@@ -350,12 +357,7 @@ impl SqliteStore {
             }
         } else {
             let mut stmt = conn
-                .prepare_cached(
-                    "SELECT audit_id, workspace_root, action, scope, recorded_at_ms
-                     FROM permission_audit
-                     ORDER BY audit_id DESC
-                     LIMIT ?1",
-                )
+                .prepare_cached(GLOBAL_PERMISSION_AUDIT_SQL)
                 .map_err(|err| CoreError::Storage(err.to_string()))?;
             let mut rows = stmt
                 .query(params![cap])
@@ -386,4 +388,41 @@ fn parse_audit_row(row: &rusqlite::Row<'_>) -> Result<PermissionAuditRecord, Cor
         scope,
         recorded_at_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_audit_queries_avoid_temporary_sorting() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let store = SqliteStore::open_in_memory()?;
+        let conn = store.lock_conn()?;
+        let ws_plan = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {WORKSPACE_PERMISSION_AUDIT_SQL}"
+            ))?
+            .query_map(params!["/workspace/demo", 50_i64], |row| {
+                row.get::<_, String>(3)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(ws_plan.len(), 1, "{ws_plan:?}");
+        assert!(
+            ws_plan[0]
+                .contains("SEARCH permission_audit USING INDEX idx_permission_audit_workspace"),
+            "{ws_plan:?}"
+        );
+
+        let global_plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {GLOBAL_PERMISSION_AUDIT_SQL}"))?
+            .query_map(params![50_i64], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(global_plan.len(), 1, "{global_plan:?}");
+        assert!(
+            !global_plan[0].contains("USE TEMP B-TREE"),
+            "{global_plan:?}"
+        );
+        Ok(())
+    }
 }

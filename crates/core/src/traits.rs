@@ -73,8 +73,8 @@ pub trait SessionStore {
     fn list_sessions(&self) -> Result<Vec<SessionId>, CoreError>;
 
     /// Lists paginated logical session summaries ordered by
-    /// `(updated_at_ms DESC, session_id DESC)`, strictly filtered to
-    /// `workspace_filter` when provided.
+    /// `(updated_at_ms DESC, session_id DESC)`. Includes sessions without a
+    /// workspace when no workspace filter is provided.
     fn list_session_summaries(
         &self,
         workspace_filter: Option<&CanonicalWorkspaceRoot>,
