@@ -17,6 +17,7 @@ use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, ProtectedCredentialRoots, git_read_subcommand, targets_git_metadata,
 };
+use kat0_nexus_core::redaction::SecretRedactor;
 use kat0_nexus_core::runtime::MediatedCommandOutput;
 use tokio::sync::mpsc;
 
@@ -26,6 +27,18 @@ use crate::supervisor::{
 
 /// Default timeout for sandboxed workspace terminal commands.
 pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Output retention and live forwarding for a mediated command.
+pub struct CommandCaptureOptions<'a> {
+    /// Shared byte budget for stdout and stderr.
+    pub max_bytes: usize,
+    /// Keep the latest output without an omission marker for ACP terminals.
+    pub suffix_only: bool,
+    /// Secrets to redact before retaining or forwarding output.
+    pub redactor: &'a SecretRedactor,
+    /// Optional bounded channel for redacted output chunks.
+    pub chunk_tx: Option<mpsc::Sender<String>>,
+}
 
 /// Capability-confined workspace handle backed by `cap-std::fs::Dir`.
 ///
@@ -400,8 +413,12 @@ impl WorkspaceSandbox {
             command,
             args,
             timeout,
-            max_output_bytes,
-            chunk_tx,
+            CommandCaptureOptions {
+                max_bytes: max_output_bytes,
+                suffix_only: false,
+                redactor: &SecretRedactor::new(),
+                chunk_tx,
+            },
             std::future::pending(),
         )
         .await
@@ -414,8 +431,7 @@ impl WorkspaceSandbox {
         command: &str,
         args: &[String],
         timeout: Duration,
-        max_output_bytes: usize,
-        chunk_tx: Option<mpsc::Sender<String>>,
+        capture: CommandCaptureOptions<'_>,
         cancelled: impl Future<Output = ()>,
     ) -> Result<MediatedCommandOutput, CoreError> {
         tokio::pin!(cancelled);
@@ -441,7 +457,7 @@ impl WorkspaceSandbox {
         } else {
             args
         };
-        let proc = ManagedProcess::spawn_with_policy(ProcessSpawnSpec {
+        let mut proc = ManagedProcess::spawn_with_policy(ProcessSpawnSpec {
             program: command,
             args,
             current_dir: Some(Path::new(root.as_str())),
@@ -458,39 +474,29 @@ impl WorkspaceSandbox {
             ))
         })?;
 
+        let stdout = proc
+            .take_stdout()
+            .ok_or_else(|| CoreError::Runtime("missing command stdout pipe".to_owned()))?;
+        let stderr = proc
+            .take_stderr()
+            .ok_or_else(|| CoreError::Runtime("missing command stderr pipe".to_owned()))?;
+        let capture = crate::command_capture::capture_command(
+            stdout,
+            stderr,
+            capture.max_bytes,
+            capture.suffix_only,
+            capture.redactor,
+            capture.chunk_tx,
+        );
         match proc
-            .wait_with_streaming_output_timeout(
-                timeout,
-                DEFAULT_SHUTDOWN_GRACE,
-                max_output_bytes,
-                chunk_tx,
-                cancelled,
-            )
+            .wait_with_capture(timeout, DEFAULT_SHUTDOWN_GRACE, capture, cancelled)
             .await
         {
-            Ok(captured) => {
-                let mut combined = String::from_utf8_lossy(&captured.stdout).into_owned();
-                let stderr_text = String::from_utf8_lossy(&captured.stderr);
-                if !stderr_text.is_empty() {
-                    if !combined.is_empty() && !combined.ends_with('\n') {
-                        combined.push('\n');
-                    }
-                    combined.push_str(&stderr_text);
-                }
-                let truncated = captured.stdout.len() >= max_output_bytes
-                    || captured.stderr.len() >= max_output_bytes
-                    || combined.len() > max_output_bytes;
-                if combined.len() > max_output_bytes {
-                    let end =
-                        kat0_nexus_core::text::truncate_utf8(&combined, max_output_bytes).len();
-                    combined.truncate(end);
-                }
-                Ok(MediatedCommandOutput {
-                    exit_code: captured.status.code(),
-                    output: combined,
-                    truncated,
-                })
-            }
+            Ok((status, (output, truncated))) => Ok(MediatedCommandOutput {
+                exit_code: status.code(),
+                output,
+                truncated,
+            }),
             Err(ProcessRunError::TimedOut { .. }) => Err(CoreError::Runtime(format!(
                 "command '{command}' timed out after {}s and was terminated",
                 timeout.as_secs()
@@ -674,61 +680,75 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn stage_0_h1_truncation_before_redaction_leaves_secret_fragment()
+    async fn command_redacts_before_retaining_head_and_tail()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
         let root = canonical_root(&dir)?;
-        let secret = "synthetic-h1-edge-secret-0123456789";
-        let payload = format!("{}{secret}", "x".repeat(48));
-        let mut redactor = kat0_nexus_core::redaction::SecretRedactor::new();
-        redactor.register(secret.to_owned().into());
-
-        let truncated = WorkspaceSandbox::run_command(
-            &root,
-            "echo",
-            std::slice::from_ref(&payload),
-            Duration::from_secs(5),
-            64,
-        )
-        .await?;
-        assert!(truncated.truncated);
-        let redacted_truncated = redactor.redact(&truncated.output);
-        // Stage 1 changes this baseline by redacting before final truncation so no fragment survives.
-        assert!(redacted_truncated.contains("synthetic-h1-edg"));
-
-        let untruncated =
-            WorkspaceSandbox::run_command(&root, "echo", &[payload], Duration::from_secs(5), 256)
-                .await?;
-        assert!(!untruncated.truncated);
-        let redacted_full = redactor.redact(&untruncated.output);
-        assert!(redacted_full.contains("[REDACTED]"));
-        assert!(!redacted_full.contains("synthetic-h1-edg"));
+        let long = "long-secret-".repeat(50);
+        let head_secret = "head-secret-0123456789";
+        let tail_secret = "tail-secret-0123456789";
+        let mut redactor = SecretRedactor::new();
+        for secret in [&*long, head_secret, tail_secret] {
+            redactor.register(secret.to_owned().into());
+        }
+        let payload = format!(
+            "begin{long}{}{head_secret}{}{tail_secret}{}end",
+            "x".repeat(42),
+            "y".repeat(4000),
+            "z".repeat(40)
+        );
+        for suffix_only in [false, true] {
+            let (tx, mut rx) = mpsc::channel(16);
+            let result = WorkspaceSandbox::run_command_until(
+                &root,
+                "echo",
+                std::slice::from_ref(&payload),
+                Duration::from_secs(5),
+                CommandCaptureOptions {
+                    max_bytes: 128,
+                    suffix_only,
+                    redactor: &redactor,
+                    chunk_tx: Some(tx),
+                },
+                std::future::pending(),
+            )
+            .await?;
+            assert!(result.truncated);
+            assert!(result.output.len() <= 128);
+            assert!(result.output.ends_with("end\n"));
+            assert!(!result.output.contains("secret"));
+            assert!(!result.output.contains("0123456789"));
+            if !suffix_only {
+                assert!(result.output.starts_with("begin[REDACTED]"));
+                assert!(result.output.contains("bytes omitted"));
+            }
+            while let Some(chunk) = rx.recv().await {
+                assert!(!chunk.contains("secret"));
+            }
+        }
         Ok(())
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn stage_0_h2_full_stdout_displaces_stderr() -> Result<(), Box<dyn std::error::Error>> {
+    async fn command_preserves_stderr_when_stdout_exceeds_three_budgets()
+    -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
         let root = canonical_root(&dir)?;
-        let mut args = vec!["-1".to_owned(), "missing-fixture".to_owned()];
-        for index in 0..16 {
-            let name = format!("stdout-fixture-{index:02}");
-            std::fs::write(dir.path().join(&name), "")?;
-            args.push(name);
-        }
+        let args = [
+            "-c".to_owned(),
+            format!(
+                "printf '%s' '{}'; printf 'diagnostic' >&2; exit 1",
+                format_args!("head{}tail", "x".repeat(384))
+            ),
+        ];
         let result =
-            WorkspaceSandbox::run_command(&root, "ls", &args, Duration::from_secs(5), 80).await?;
-        assert!(result.exit_code.is_some_and(|code| code != 0));
+            WorkspaceSandbox::run_command(&root, "sh", &args, Duration::from_secs(5), 128).await?;
+        assert_eq!(result.exit_code, Some(1));
         assert!(result.truncated);
-        assert!(result.output.contains("stdout-fixture-00"));
-        // Stage 1 changes this baseline to preserve the short diagnostic.
-        assert!(!result.output.contains("missing-fixture"));
-
-        let untruncated =
-            WorkspaceSandbox::run_command(&root, "ls", &args, Duration::from_secs(5), 1024).await?;
-        assert!(!untruncated.truncated);
-        assert!(untruncated.output.contains("missing-fixture"));
+        assert!(result.output.len() <= 128);
+        assert!(result.output.starts_with("head"));
+        assert!(result.output.ends_with("tail\ndiagnostic"));
         Ok(())
     }
 

@@ -125,6 +125,7 @@ async fn audit_storage_failure_blocks_mutations_and_redacts_the_warning()
                 runtime_id.clone(),
                 "cargo".to_owned(),
                 vec!["check".to_owned()],
+                None,
             )
             .await;
         assert!(matches!(cmd, Err(CoreError::PermissionDenied(_))));
@@ -601,6 +602,199 @@ async fn agy_reads_only_the_step_outputs_of_its_active_session()
 }
 
 #[tokio::test]
+async fn only_antigravity_can_read_lazy_mcp_schemas() -> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = StepOutputFixture::new().await?;
+    let directory = fixture.home_path(".gemini/antigravity-cli/mcp");
+    let server = format!("{directory}/example");
+    let schema = format!("{server}/lookup.json");
+    std::fs::create_dir_all(&server)?;
+    std::fs::write(&schema, "{}")?;
+    fixture.assert_asks(read_operation(&schema)).await?;
+    fixture
+        .assert_asks(command(&format!("ls -l --all {server}")))
+        .await?;
+    fixture
+        .assert_asks(command(&format!("ls -la {server}")))
+        .await?;
+    fixture
+        .assert_asks(command(&format!("cat {schema}")))
+        .await?;
+    fixture
+        .assert_asks(command(&format!("head -n 20 {schema}")))
+        .await?;
+    fixture
+        .assert_asks(command(&format!("wc -l {schema}")))
+        .await?;
+    fixture
+        .assert_asks(command("ls ~/.gemini/antigravity-cli/mcp/"))
+        .await?;
+
+    let scope = fixture
+        .manager
+        .step_output_scope(&fixture.session_id, &RuntimeId::new("antigravity")?)
+        .await
+        .ok_or("missing Antigravity scope")?;
+    let (root, relative) = scope.read_target(&schema).ok_or("missing schema scope")?;
+    assert_eq!(
+        fixture
+            .manager
+            .read_scoped_output(&scope, root, relative)
+            .await?,
+        "{}"
+    );
+
+    for (alias, target) in [
+        ("oauth.json", ".gemini/oauth_creds.json"),
+        ("config.json", ".gemini/config/mcp_config.json"),
+    ] {
+        let alias = format!("{server}/{alias}");
+        std::os::unix::fs::symlink(fixture.home_path(target), &alias)?;
+        fixture
+            .assert_blocked("antigravity", read_operation(&alias))
+            .await?;
+        fixture
+            .assert_blocked("antigravity", command(&format!("cat {alias}")))
+            .await?;
+    }
+
+    for operation in [
+        command(&format!("ls -L {server}")),
+        command(&format!("ls -lL {server}")),
+        command(&format!("ls --dereference {server}")),
+        command(&format!("tail -f {schema}")),
+        command(&format!("head -n /etc/passwd {schema}")),
+        command(&format!("touch {schema}")),
+        command(&format!("ls {server} > {schema}")),
+        read_operation(&directory),
+        read_operation(&format!("{directory}/../../oauth_creds.json")),
+        OperationKind::FilesystemWrite {
+            path: schema.clone(),
+        },
+    ] {
+        fixture.assert_blocked("antigravity", operation).await?;
+    }
+    for runtime in ["codex", "claude"] {
+        fixture
+            .assert_blocked(runtime, read_operation(&schema))
+            .await?;
+        fixture
+            .assert_blocked(runtime, command(&format!("ls {server}")))
+            .await?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_command_caps_output_byte_limit_to_host_limit() -> Result<(), Box<dyn std::error::Error>>
+{
+    let temp = tempfile::tempdir()?;
+    let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let redactor = SharedRedactor::default();
+    let mut permissions_cfg = PermissionsConfig::default();
+    permissions_cfg.rules.allow.push(PermissionRule::Exec {
+        id: Some("allow-echo".to_owned()),
+        program: "echo".to_owned(),
+        arg_patterns: vec!["**".to_owned()],
+    });
+    let host_limit = 64_usize;
+    let (out_tx, _out_rx) = mpsc::channel(16);
+    let rpc = Arc::new(OutboundClientRpc::new(out_tx.clone()));
+    let client_capabilities = Arc::new(RwLock::new(NegotiatedClientCapabilities::default()));
+    let elicitation_broker = Arc::new(ElicitationBroker::new(
+        Arc::clone(&rpc),
+        out_tx,
+        Arc::clone(&client_capabilities),
+        redactor.clone(),
+    ));
+    let manager = WorkspacePermissionManager::new(PermissionManagerInit {
+        credential_roots: ProtectedCredentialRoots::default(),
+        permissions_cfg,
+        workspace_cfg: WorkspaceConfig::default(),
+        limits: PayloadLimits {
+            max_tool_output_bytes: host_limit,
+            ..PayloadLimits::default()
+        },
+        store,
+        redactor,
+        rpc,
+        client_capabilities,
+        client_fs: None,
+        elicitation_broker,
+    });
+    let session_id = SessionId::new("limit-test")?;
+    let runtime_id = RuntimeId::new("antigravity")?;
+    manager
+        .session_trusts
+        .write()
+        .await
+        .insert((session_id.clone(), root.clone()), TrustScope::Session);
+
+    let payload = format!("start-{}é界", "a".repeat(host_limit * 2));
+    // Requested limit above host_limit is capped to host_limit (suffix preserved).
+    let capped = manager
+        .run_command(
+            session_id.clone(),
+            root.clone(),
+            runtime_id.clone(),
+            "echo".to_owned(),
+            vec!["-n".to_owned(), payload.clone()],
+            Some(host_limit * 2),
+        )
+        .await?;
+    assert!(capped.truncated);
+    assert!(capped.output.len() <= host_limit);
+    assert!(capped.output.ends_with("é界"));
+
+    // Smaller explicit limit keeps complete UTF-8 suffix.
+    let small = manager
+        .run_command(
+            session_id.clone(),
+            root.clone(),
+            runtime_id.clone(),
+            "echo".to_owned(),
+            vec!["-n".to_owned(), payload.clone()],
+            Some(4),
+        )
+        .await?;
+    assert!(small.truncated);
+    assert_eq!(small.output, "界");
+
+    // Zero limit returns empty output with truncated = true when output existed.
+    let zero = manager
+        .run_command(
+            session_id.clone(),
+            root.clone(),
+            runtime_id.clone(),
+            "echo".to_owned(),
+            vec!["-n".to_owned(), payload.clone()],
+            Some(0),
+        )
+        .await?;
+    assert!(zero.truncated);
+    assert!(zero.output.is_empty());
+
+    // Absent limit uses head + omission marker + tail within host_limit.
+    let unbounded = manager
+        .run_command(
+            session_id,
+            root,
+            runtime_id,
+            "echo".to_owned(),
+            vec!["-n".to_owned(), payload],
+            None,
+        )
+        .await?;
+    assert!(unbounded.truncated);
+    assert!(unbounded.output.len() <= host_limit);
+    assert!(unbounded.output.starts_with("start-"));
+    assert!(unbounded.output.contains("bytes omitted"));
+    assert!(unbounded.output.ends_with("é界"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn step_outputs_are_not_shared_and_end_with_the_native_session()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut fixture = StepOutputFixture::new().await?;
@@ -719,7 +913,7 @@ async fn step_output_reads_cannot_leave_their_directory() -> Result<(), Box<dyn 
     assert!(directory.join("26/alias.txt").is_file());
     assert!(
         manager
-            .read_step_output(&scope, "26/alias.txt")
+            .read_scoped_output(&scope, scope.directory(), "26/alias.txt")
             .await
             .is_err()
     );
@@ -729,7 +923,7 @@ async fn step_output_reads_cannot_leave_their_directory() -> Result<(), Box<dyn 
     std::os::unix::fs::symlink(&moved, &directory)?;
     assert!(
         manager
-            .read_step_output(&scope, "26/output.txt")
+            .read_scoped_output(&scope, scope.directory(), "26/output.txt")
             .await
             .is_err()
     );

@@ -224,6 +224,21 @@ async fn handle_terminal_create_callback(
                 .collect()
         })
         .unwrap_or_default();
+    let output_byte_limit = params
+        .get("outputByteLimit")
+        .filter(|limit| !limit.is_null())
+        .map(|limit| {
+            limit
+                .as_u64()
+                .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
+                .ok_or_else(|| {
+                    JsonRpcError::new(
+                        ERR_INVALID_PARAMS,
+                        "outputByteLimit must be a non-negative integer",
+                    )
+                })
+        })
+        .transpose()?;
     let output = mediator
         .run_command(
             ctx.session_id.clone(),
@@ -231,6 +246,7 @@ async fn handle_terminal_create_callback(
             ctx.runtime_id.clone(),
             command.to_owned(),
             args,
+            output_byte_limit,
         )
         .await
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
@@ -483,13 +499,19 @@ mod tests {
             _: RuntimeId,
             _: String,
             _: Vec<String>,
+            limit: Option<usize>,
         ) -> BoxFuture<'_, Result<MediatedCommandOutput, kat0_nexus_core::error::CoreError>>
         {
-            Box::pin(async {
+            Box::pin(async move {
+                let fixture = "terminal é界";
+                let mut start = fixture.len().saturating_sub(limit.unwrap_or(fixture.len()));
+                while !fixture.is_char_boundary(start) {
+                    start += 1;
+                }
                 Ok(MediatedCommandOutput {
                     exit_code: Some(0),
-                    output: "terminal fixture".to_owned(),
-                    truncated: false,
+                    output: fixture[start..].to_owned(),
+                    truncated: start != 0,
                 })
             })
         }
@@ -504,8 +526,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stage_0_h4_terminal_output_limit_is_ignored() -> Result<(), Box<dyn std::error::Error>>
-    {
+    async fn terminal_output_limit_is_validated_and_forwarded()
+    -> Result<(), Box<dyn std::error::Error>> {
         let context = AcpCallbackContext {
             session_id: SessionId::new("s-1")?,
             workspace_root: CanonicalWorkspaceRoot::new("/workspace/app")?,
@@ -514,19 +536,50 @@ mod tests {
             terminals: Arc::new(Mutex::new(HashMap::new())),
             next_term_seq: Arc::new(AtomicU64::new(1)),
         };
-        let terminal = handle_terminal_create_callback(
-            &context,
-            &AllowAllMediator,
-            &json!({ "command": "echo", "args": ["fixture"], "outputByteLimit": 4 }),
-        )
-        .await
-        .map_err(|error| error.message)?;
-        let output = handle_terminal_output_callback(&context, &terminal)
-            .await
-            .map_err(|error| error.message)?;
-        // Stage 1 changes this baseline to return only the requested suffix.
-        assert_eq!(output["output"], "terminal fixture");
-        assert_eq!(output["truncated"], false);
+        for (params, expected, truncated) in [
+            (json!({ "command": "echo" }), "terminal é界", false),
+            (
+                json!({ "command": "echo", "outputByteLimit": null }),
+                "terminal é界",
+                false,
+            ),
+            (
+                json!({ "command": "echo", "outputByteLimit": 4 }),
+                "界",
+                true,
+            ),
+            (json!({ "command": "echo", "outputByteLimit": 0 }), "", true),
+            (
+                json!({ "command": "echo", "outputByteLimit": 80 }),
+                "terminal é界",
+                false,
+            ),
+        ] {
+            let terminal = handle_terminal_create_callback(&context, &AllowAllMediator, &params)
+                .await
+                .map_err(|err| err.message)?;
+            let output = handle_terminal_output_callback(&context, &terminal)
+                .await
+                .map_err(|err| err.message)?;
+            assert_eq!(output["output"], expected);
+            assert_eq!(output["truncated"], truncated);
+        }
+        for invalid in [
+            json!(-1),
+            json!("4"),
+            json!(4.5),
+            json!(false),
+            json!([]),
+            json!({}),
+        ] {
+            let result = handle_terminal_create_callback(
+                &context,
+                &AllowAllMediator,
+                &json!({ "command": "echo", "outputByteLimit": invalid }),
+            )
+            .await;
+            assert!(matches!(result, Err(err) if err.code == ERR_INVALID_PARAMS));
+        }
         Ok(())
     }
 

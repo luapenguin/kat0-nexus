@@ -10,7 +10,6 @@ use std::time::Duration;
 use kat0_nexus_core::permissions::filter_allowlisted_env;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
 
 /// Explicit spawn specification for [`ManagedProcess::spawn_with_policy`].
 pub(crate) struct ProcessSpawnSpec<'a> {
@@ -202,44 +201,38 @@ impl ManagedProcess {
         grace: Duration,
         max_output_bytes: usize,
     ) -> Result<CapturedOutput, ProcessRunError> {
-        self.wait_with_streaming_output_timeout(
-            timeout,
-            grace,
-            max_output_bytes,
-            None,
-            std::future::pending(),
-        )
-        .await
+        let mut process = self;
+        let stdout = process.take_stdout();
+        let stderr = process.take_stderr();
+        let (status, (stdout, stderr)) = process
+            .wait_with_capture(
+                timeout,
+                grace,
+                async {
+                    tokio::try_join!(
+                        read_bounded(stdout, max_output_bytes),
+                        read_bounded(stderr, max_output_bytes),
+                    )
+                },
+                std::future::pending(),
+            )
+            .await?;
+        Ok(CapturedOutput {
+            status,
+            stdout,
+            stderr,
+        })
     }
 
-    /// Awaits process completion while streaming incremental stdout/stderr UTF-8
-    /// chunks to an optional bounded channel `chunk_tx`, enforcing
-    /// `max_output_bytes` and a hard timeout with `SIGTERM -> grace -> SIGKILL`.
-    pub(crate) async fn wait_with_streaming_output_timeout(
+    /// Waits for the child and drains its pipes under the same deadline.
+    pub(crate) async fn wait_with_capture<T>(
         mut self,
         timeout: Duration,
         grace: Duration,
-        max_output_bytes: usize,
-        chunk_tx: Option<mpsc::Sender<String>>,
+        capture: impl Future<Output = std::io::Result<T>>,
         cancelled: impl Future<Output = ()>,
-    ) -> Result<CapturedOutput, ProcessRunError> {
-        let stdout_pipe = self.child.stdout.take();
-        let stderr_pipe = self.child.stderr.take();
-        let stdout_tx = chunk_tx.clone();
-        let stderr_tx = chunk_tx;
-
-        let run_future = async {
-            let (status, stdout, stderr) = tokio::try_join!(
-                self.child.wait(),
-                read_bounded_streaming(stdout_pipe, max_output_bytes, stdout_tx),
-                read_bounded_streaming(stderr_pipe, max_output_bytes, stderr_tx),
-            )?;
-            Ok::<CapturedOutput, std::io::Error>(CapturedOutput {
-                status,
-                stdout,
-                stderr,
-            })
-        };
+    ) -> Result<(ExitStatus, T), ProcessRunError> {
+        let run_future = async { tokio::try_join!(self.child.wait(), capture) };
 
         let result = tokio::select! {
             biased;
@@ -330,11 +323,7 @@ impl Drop for ManagedProcess {
     }
 }
 
-async fn read_bounded_streaming<R>(
-    reader: Option<R>,
-    max_bytes: usize,
-    chunk_tx: Option<mpsc::Sender<String>>,
-) -> Result<Vec<u8>, std::io::Error>
+async fn read_bounded<R>(reader: Option<R>, max_bytes: usize) -> Result<Vec<u8>, std::io::Error>
 where
     R: AsyncRead + Unpin,
 {
@@ -342,27 +331,15 @@ where
         return Ok(Vec::new());
     };
     let mut collected = Vec::new();
-    let mut scratch = [0_u8; 4096];
-    let mut total_seen = 0_usize;
+    let mut scratch = vec![0_u8; 4096].into_boxed_slice();
 
     loop {
         let n = reader.read(&mut scratch).await?;
         if n == 0 {
             break;
         }
-        let remaining = max_bytes.saturating_sub(total_seen);
-        if remaining > 0 {
-            let take = n.min(remaining);
-            let slice = &scratch[..take];
-            collected.extend_from_slice(slice);
-            total_seen = total_seen.saturating_add(take);
-            if let Some(tx) = &chunk_tx {
-                let text = String::from_utf8_lossy(slice).into_owned();
-                if !text.is_empty() {
-                    let _ = tx.send(text).await;
-                }
-            }
-        }
+        let take = n.min(max_bytes.saturating_sub(collected.len()));
+        collected.extend_from_slice(&scratch[..take]);
         // Keep draining pipe after cap so the child process does not block on
         // a full OS pipe buffer before exiting cleanly.
     }

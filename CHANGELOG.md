@@ -4,6 +4,15 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+### Security
+- Redact registered secrets from mediated command output before truncating or forwarding it, including secrets split across pipe reads.
+- Reject ACP working directories that cannot be resolved safely, including dangling symlinks and parent-directory traversal.
+
+### Fixed
+- Preserve short command diagnostics from stderr under a shared output budget. Honor Antigravity terminal output byte limits and return the most recent complete UTF-8 characters.
+- Show the agent and model label at the first visible thought, tool call, or reply text.
+- Let Antigravity list and read its lazy MCP schemas under the usual permission checks.
+
 ### Changed
 - Extend `context bench` with fixed large MCP JSON, noisy terminal, and many-reference handoff workloads. Report model payload bytes, estimated tokens, and wall time for each workload, plus thread CPU time and process peak RSS where available.
 

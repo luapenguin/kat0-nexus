@@ -233,7 +233,8 @@ pub trait RuntimeHostMediator: Send + Sync {
         content: String,
     ) -> BoxFuture<'_, Result<(), CoreError>>;
 
-    /// Runs a command constrained to `workspace_root` after authorization.
+    /// Runs a command after authorization. An explicit output limit requests
+    /// the most recent output, capped further by the host policy.
     fn run_command(
         &self,
         session_id: SessionId,
@@ -241,6 +242,7 @@ pub trait RuntimeHostMediator: Send + Sync {
         runtime_id: RuntimeId,
         command: String,
         args: Vec<String>,
+        output_byte_limit: Option<usize>,
     ) -> BoxFuture<'_, Result<MediatedCommandOutput, CoreError>>;
 
     /// Mediates an `elicitation/create` (`form` or `url`) request originated by

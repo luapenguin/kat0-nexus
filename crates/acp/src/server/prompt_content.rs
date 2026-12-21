@@ -198,16 +198,27 @@ pub(crate) async fn canonicalize_cwd(path: &Path) -> Result<CanonicalWorkspaceRo
             "ACP cwd must be an absolute path",
         ));
     }
-    let resolved = if tokio::fs::try_exists(path).await.unwrap_or(false) {
-        tokio::fs::canonicalize(path).await.map_err(|err| {
-            JsonRpcError::new(
-                ERR_INVALID_PARAMS,
-                format!("failed to canonicalize cwd '{}': {err}", path.display()),
-            )
-        })?
-    } else {
-        path.to_path_buf()
+    if path
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            "ACP cwd contains forbidden '..' traversal",
+        ));
+    }
+    let invalid_cwd = |err| {
+        JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            format!("failed to canonicalize cwd '{}': {err}", path.display()),
+        )
     };
+    let resolved = if tokio::fs::try_exists(path).await.map_err(invalid_cwd)? {
+        tokio::fs::canonicalize(path).await
+    } else {
+        resolve_resource_path(path).await
+    }
+    .map_err(invalid_cwd)?;
     let as_str = resolved
         .to_str()
         .ok_or_else(|| JsonRpcError::new(ERR_INVALID_PARAMS, "ACP cwd is not valid UTF-8"))?;
@@ -300,7 +311,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stage_0_h5_canonicalize_cwd_is_fail_open_and_skips_ancestor_resolution()
+    async fn cwd_resolves_existing_ancestors_and_rejects_inaccessible_paths()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -320,8 +331,21 @@ mod tests {
         let resolved_missing = canonicalize_cwd(&missing_via_alias)
             .await
             .map_err(|err| err.message)?;
-        // Stage 1 changes this baseline to canonicalize the existing ancestor.
-        assert_eq!(Path::new(resolved_missing.as_str()), missing_via_alias);
+        assert_eq!(
+            Path::new(resolved_missing.as_str()),
+            real.join("missing-workspace")
+        );
+        let broken = alias_parent.path().join("broken");
+        std::os::unix::fs::symlink(real.join("absent"), &broken)?;
+        for invalid in [
+            broken.clone(),
+            broken.join("child"),
+            real.join("../outside"),
+        ] {
+            assert!(
+                matches!(canonicalize_cwd(&invalid).await, Err(err) if err.code == ERR_INVALID_PARAMS)
+            );
+        }
 
         let locked_parent = tempfile::tempdir()?;
         let locked = locked_parent.path().join("locked");
@@ -331,11 +355,9 @@ mod tests {
         let _restore = RestoreMode(&locked);
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
         if tokio::fs::try_exists(&unreachable_child).await.is_err() {
-            let resolved_locked = canonicalize_cwd(&unreachable_child)
-                .await
-                .map_err(|err| err.message)?;
-            // Stage 1 changes this baseline to fail closed on try_exists EACCES.
-            assert_eq!(Path::new(resolved_locked.as_str()), unreachable_child);
+            assert!(
+                matches!(canonicalize_cwd(&unreachable_child).await, Err(err) if err.code == ERR_INVALID_PARAMS)
+            );
         }
         Ok(())
     }

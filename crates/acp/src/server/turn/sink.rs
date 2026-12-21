@@ -316,7 +316,7 @@ impl TurnEventForwarder {
                 {
                     tc = tc.content(vec![content_item]);
                 }
-                if self.outbox.push_update(SessionUpdate::ToolCall(tc)) {
+                if self.outbox.push_tool_start(tc) {
                     self.tools.insert(call_id.clone(), is_final(status));
                     self.tracker
                         .record_tool_started(call_id, safe_title, status);

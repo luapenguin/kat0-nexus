@@ -244,8 +244,8 @@ impl WorkspacePolicyEvaluator {
                 "invalid empty or NUL filesystem path".to_owned(),
             ));
         }
-        let reads_step_output = !is_write
-            && step_outputs.is_some_and(|scope| scope.relative_output(raw_path).is_some());
+        let reads_step_output =
+            !is_write && step_outputs.is_some_and(|scope| scope.read_target(raw_path).is_some());
         if !reads_step_output
             && self
                 .credential_roots

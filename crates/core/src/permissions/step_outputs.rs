@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Read-only exception for the step outputs of one native `agy` session.
+//! Read-only scopes for native `agy` step outputs and lazy MCP schemas.
 //!
 //! `agy` stores truncated tool outputs under its own configuration directory,
 //! which is otherwise blocked as a credential location. The exception names a
@@ -10,6 +10,11 @@
 use std::path::{Path, PathBuf};
 
 use super::{OperationKind, ProtectedCredentialRoots, targets_personal_credentials};
+
+const MCP_SCHEMA_DIRECTORY: &str = "/.gemini/antigravity-cli/mcp";
+const MCP_LIST_LONG_OPTIONS: &[&str] = &["--all", "--almost-all"];
+const MCP_LIST_SHORT_FLAGS: &[u8] = b"laA1";
+const MCP_FILE_READERS: &[&str] = &["cat", "head", "tail", "wc"];
 
 const MAX_NATIVE_SESSION_ID_LEN: usize = 128;
 const READ_ONLY_PROGRAMS: &[&str] = &["rg", "grep", "cat", "head", "tail", "wc"];
@@ -53,7 +58,7 @@ const READ_ONLY_LONG_OPTIONS: &[&str] = &[
     "--words",
 ];
 
-/// Directory holding the step outputs of one native `agy` session.
+/// Read-only scopes for one native `agy` session and its lazy MCP schemas.
 ///
 /// Purely lexical: callers must also verify that a path still resolves inside
 /// the directory before using it.
@@ -75,6 +80,7 @@ const READ_ONLY_LONG_OPTIONS: &[&str] = &[
 pub struct StepOutputScope {
     home: String,
     directory: String,
+    mcp_directory: String,
 }
 
 impl StepOutputScope {
@@ -92,6 +98,7 @@ impl StepOutputScope {
                 "{}/.gemini/antigravity-cli/brain/{native_session_id}/.system_generated/steps",
                 home.trim_end_matches('/')
             ),
+            mcp_directory: format!("{}{MCP_SCHEMA_DIRECTORY}", home.trim_end_matches('/')),
             home: home.trim_end_matches('/').to_owned(),
         })
     }
@@ -116,11 +123,41 @@ impl StepOutputScope {
     /// not a plain path strictly inside that directory.
     #[must_use]
     pub fn relative_output<'a>(&self, raw: &'a str) -> Option<&'a str> {
-        let output = match raw.strip_prefix('~') {
-            Some(rest) => rest.strip_prefix(self.directory.strip_prefix(&self.home)?)?,
-            None => raw.strip_prefix(&self.directory)?,
-        }
-        .strip_prefix('/')?;
+        self.relative_read(raw, &self.directory)
+            .filter(|output| !output.is_empty())
+    }
+
+    /// Resolves a lexically scoped file read to its directory and relative path.
+    /// Callers must verify containment on disk before granting access.
+    #[must_use]
+    pub fn read_target<'a>(&self, raw: &'a str) -> Option<(&str, &'a str)> {
+        self.scope_target(raw)
+            .filter(|(_, output)| !output.is_empty())
+    }
+
+    /// Resolves a lexically scoped file or directory target to its root
+    /// directory and relative path (empty when naming the MCP schema root).
+    /// Callers must verify containment on disk before granting access.
+    #[must_use]
+    pub fn scope_target<'a>(&self, raw: &'a str) -> Option<(&str, &'a str)> {
+        self.relative_output(raw)
+            .map(|output| (self.directory.as_str(), output))
+            .or_else(|| {
+                self.relative_read(raw, &self.mcp_directory)
+                    .map(|output| (self.mcp_directory.as_str(), output))
+            })
+    }
+
+    fn relative_read<'a>(&self, raw: &'a str, directory: &str) -> Option<&'a str> {
+        let rest = match raw.strip_prefix('~') {
+            Some(rest) => rest.strip_prefix(directory.strip_prefix(&self.home)?)?,
+            None => raw.strip_prefix(directory)?,
+        };
+        let output = if rest.is_empty() {
+            rest
+        } else {
+            rest.strip_prefix('/')?
+        };
         let is_plain = !output.contains(|c: char| {
             c.is_control()
                 || matches!(
@@ -128,20 +165,30 @@ impl StepOutputScope {
                     '\\' | '\'' | '"' | '*' | '?' | '[' | ']' | '{' | '}' | '$' | '`'
                 )
         });
-        let names_a_child = output
+        let has_traversal = output.split('/').any(|segment| segment == "..");
+        if !is_plain || has_traversal || targets_personal_credentials(output) {
+            return None;
+        }
+        let names_child = output
             .split('/')
             .any(|segment| !matches!(segment, "" | "."));
-        let has_traversal = output.split('/').any(|segment| segment == "..");
-        (is_plain && names_a_child && !has_traversal && !targets_personal_credentials(output))
-            .then_some(output)
+        Some(if names_child {
+            output.trim_start_matches('/')
+        } else {
+            ""
+        })
     }
 
-    /// Returns the absolute step output paths that `operation` reads under this
+    /// Returns the absolute paths that `operation` reads under this
     /// exception. Writes and commands that are not plain reads yield none.
     #[must_use]
     pub fn referenced_paths(&self, operation: &OperationKind) -> Vec<String> {
         match operation {
-            OperationKind::FilesystemRead { path } => self.absolute(path).into_iter().collect(),
+            OperationKind::FilesystemRead { path } => self
+                .read_target(path)
+                .map(|(directory, path)| absolute(directory, path))
+                .into_iter()
+                .collect(),
             OperationKind::TerminalCommand { command, args } => self
                 .read_only_query(command, args)
                 .map(|query| query.outputs)
@@ -153,8 +200,14 @@ impl StepOutputScope {
     /// Splits a read-only command into the step outputs it names and the words
     /// that remain subject to the credential checks.
     pub(super) fn read_only_query(&self, command: &str, args: &[String]) -> Option<StepQuery> {
+        let stages = command_stages(command, args)?;
+        if let [stage] = stages.as_slice()
+            && let Some(query) = self.mcp_query(stage, command, args)
+        {
+            return Some(query);
+        }
         let mut query = StepQuery::default();
-        for stage in command_stages(command, args)? {
+        for stage in stages {
             let (program, words) = stage.split_first()?;
             if !READ_ONLY_PROGRAMS.contains(&program.as_str())
                 || !words.iter().all(|word| is_read_only_word(word))
@@ -162,7 +215,10 @@ impl StepOutputScope {
                 return None;
             }
             for word in words {
-                match self.absolute(word) {
+                match self
+                    .relative_output(word)
+                    .map(|path| absolute(&self.directory, path))
+                {
                     // Whether a shell or an exact argv runs the command, the path must be the
                     // one written: escapes could make the checked path differ from the read one.
                     Some(_) if !is_written_literally(word, command, args) => return None,
@@ -174,9 +230,109 @@ impl StepOutputScope {
         (!query.outputs.is_empty()).then_some(query)
     }
 
-    fn absolute(&self, raw: &str) -> Option<String> {
-        self.relative_output(raw)
-            .map(|output| format!("{}/{output}", self.directory))
+    fn mcp_query(&self, stage: &[String], command: &str, args: &[String]) -> Option<StepQuery> {
+        let (program, words) = stage.split_first()?;
+        let listing = program == "ls";
+        if !listing && !MCP_FILE_READERS.contains(&program.as_str()) {
+            return None;
+        }
+        let mut query = StepQuery::default();
+        let mut parse_options = true;
+        let mut expect_count = false;
+        for word in words {
+            if expect_count {
+                if !is_numeric_count(word) {
+                    return None;
+                }
+                expect_count = false;
+                continue;
+            }
+            if parse_options && word == "--" {
+                parse_options = false;
+                continue;
+            }
+            if parse_options && listing && is_safe_mcp_list_option(word) {
+                continue;
+            }
+            if parse_options && !listing && word.starts_with('-') {
+                let (valid, needs_count) = parse_safe_mcp_reader_option(program, word);
+                if !valid {
+                    return None;
+                }
+                expect_count = needs_count;
+                continue;
+            }
+            let path = self.relative_read(word, &self.mcp_directory)?;
+            if (!listing && path.is_empty()) || !is_written_literally(word, command, args) {
+                return None;
+            }
+            query.outputs.push(absolute(&self.mcp_directory, path));
+        }
+        (!expect_count && !query.outputs.is_empty()).then_some(query)
+    }
+}
+
+fn is_safe_mcp_list_option(word: &str) -> bool {
+    if word.starts_with("--") {
+        return MCP_LIST_LONG_OPTIONS.contains(&word);
+    }
+    word.strip_prefix('-').is_some_and(|flags| {
+        !flags.is_empty()
+            && flags
+                .bytes()
+                .all(|flag| MCP_LIST_SHORT_FLAGS.contains(&flag))
+    })
+}
+
+fn is_numeric_count(word: &str) -> bool {
+    let digits = word.strip_prefix('+').unwrap_or(word);
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn parse_safe_mcp_reader_option(program: &str, word: &str) -> (bool, bool) {
+    match program {
+        "head" | "tail" => {
+            if matches!(word, "-n" | "-c" | "--lines" | "--bytes") {
+                return (true, true);
+            }
+            let count = word
+                .strip_prefix("-n")
+                .or_else(|| word.strip_prefix("-c"))
+                .or_else(|| word.strip_prefix("--lines="))
+                .or_else(|| word.strip_prefix("--bytes="))
+                .or_else(|| word.strip_prefix('-'));
+            (count.is_some_and(is_numeric_count), false)
+        }
+        "wc" => {
+            if matches!(word, "--lines" | "--words" | "--bytes" | "--chars") {
+                return (true, false);
+            }
+            let valid = word.strip_prefix('-').is_some_and(|flags| {
+                !flags.is_empty()
+                    && flags
+                        .bytes()
+                        .all(|flag| matches!(flag, b'l' | b'w' | b'c' | b'm'))
+            });
+            (valid, false)
+        }
+        "cat" => {
+            if word == "--number" {
+                return (true, false);
+            }
+            let valid = word.strip_prefix('-').is_some_and(|flags| {
+                !flags.is_empty() && flags.bytes().all(|flag| matches!(flag, b'n' | b'b' | b's'))
+            });
+            (valid, false)
+        }
+        _ => (false, false),
+    }
+}
+
+fn absolute(directory: &str, path: &str) -> String {
+    if path.is_empty() {
+        directory.to_owned()
+    } else {
+        format!("{directory}/{path}")
     }
 }
 

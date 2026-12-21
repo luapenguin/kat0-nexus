@@ -107,9 +107,9 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
             }
 
             if let Some(scope) = step_outputs
-                && let Some(output) = scope.relative_output(&path)
+                && let Some((directory, output)) = scope.read_target(&path)
             {
-                return self.read_step_output(&scope, output).await;
+                return self.read_scoped_output(&scope, directory, output).await;
             }
 
             if let Some(content) = self
@@ -191,6 +191,7 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
         runtime_id: RuntimeId,
         command: String,
         args: Vec<String>,
+        output_byte_limit: Option<usize>,
     ) -> BoxFuture<'_, Result<MediatedCommandOutput, CoreError>> {
         Box::pin(async move {
             let decision = self
@@ -217,7 +218,8 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
             let caps = *self.client_capabilities.read().await;
             let redactor = self.redactor.snapshot();
 
-            let mut out = run_sandbox_command_with_live_terminal(LiveTerminalRunParams {
+            let host_limit = self.limits.max_tool_output_bytes;
+            run_sandbox_command_with_live_terminal(LiveTerminalRunParams {
                 caps,
                 workspace_root: &workspace_root,
                 call_id: &call_id,
@@ -225,11 +227,11 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                 command: &command,
                 args: &args,
                 timeout: DEFAULT_COMMAND_TIMEOUT,
-                max_output_bytes: self.limits.max_tool_output_bytes,
+                max_output_bytes: output_byte_limit.unwrap_or(host_limit).min(host_limit),
+                suffix_only: output_byte_limit.is_some(),
+                redactor: &redactor,
             })
-            .await?;
-            out.output = redactor.redact(&out.output);
-            Ok(out)
+            .await
         })
     }
 
