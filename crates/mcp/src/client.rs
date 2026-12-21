@@ -22,7 +22,7 @@ use kat0_nexus_core::runtime::BoxFuture;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientConfig, ContentBlock, Implementation, Tool,
 };
-use rmcp::service::{RoleClient, RunningService, ServiceExt};
+use rmcp::service::{Peer, RoleClient, RunningService, ServiceError, ServiceExt};
 use rmcp::transport::child_process::TokioChildProcess;
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
@@ -30,11 +30,12 @@ use rmcp::transport::streamable_http_client::{
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, Semaphore, SemaphorePermit};
 use zeroize::Zeroizing;
 
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_STDIO_IN_FLIGHT: usize = 16;
 const MAX_MCP_DESCRIPTION_BYTES: usize = 2_048;
 const MAX_MCP_SCHEMA_BYTES: usize = 16 * 1024;
 const MAX_MCP_SCHEMA_STRING_BYTES: usize = 1_024;
@@ -283,7 +284,19 @@ pub(crate) struct StdioMcpClient {
     env: BTreeMap<String, String>,
     max_line_bytes: usize,
     redactor: SharedRedactor,
-    session: Mutex<Option<RunningService<RoleClient, ClientConfig>>>,
+    session: Mutex<StdioConnection>,
+    in_flight: Semaphore,
+}
+
+#[derive(Default)]
+struct StdioConnection {
+    last_generation: u64,
+    session: Option<StdioSession>,
+}
+
+struct StdioSession {
+    generation: u64,
+    service: RunningService<RoleClient, ClientConfig>,
 }
 
 impl fmt::Debug for StdioMcpClient {
@@ -327,63 +340,106 @@ impl StdioMcpClient {
             env,
             max_line_bytes,
             redactor: redactor.into(),
-            session: Mutex::new(None),
+            session: Mutex::new(StdioConnection::default()),
+            in_flight: Semaphore::new(MAX_STDIO_IN_FLIGHT),
         })
     }
 
-    async fn ensure_connected<'a>(
-        &'a self,
-        guard: &'a mut Option<RunningService<RoleClient, ClientConfig>>,
-    ) -> Result<&'a RunningService<RoleClient, ClientConfig>, CoreError> {
-        if guard.is_none() {
-            let mut cmd = Command::new(&self.command);
-            cmd.args(&self.args)
-                .env_clear()
-                .envs(filter_allowlisted_env(std::env::vars(), &[]))
-                .envs(&self.env)
-                .kill_on_drop(true);
-            #[cfg(unix)]
-            cmd.process_group(0);
-
-            let (transport, _stderr) = TokioChildProcess::builder(cmd)
-                .stderr(Stdio::null())
-                .max_line_length(self.max_line_bytes)
-                .spawn()
-                .map_err(|err| {
-                    CoreError::Runtime(format!(
-                        "failed to spawn local STDIO MCP server '{}' ('{}'): {err}",
-                        self.server_name, self.command
-                    ))
-                })?;
-
-            let service = tokio::time::timeout(
-                UPSTREAM_REQUEST_TIMEOUT,
-                build_client_info().serve(transport),
-            )
-            .await
-            .map_err(|_| {
-                CoreError::Runtime(format!(
-                    "local STDIO MCP server '{}' timed out during initialize",
-                    self.server_name
-                ))
-            })?
-            .map_err(|err| {
-                CoreError::Runtime(self.redactor.redact(&format!(
-                    "local STDIO MCP server '{}' initialize failed: {err}",
-                    self.server_name
-                )))
-            })?;
-
-            *guard = Some(service);
-        }
-
-        guard.as_ref().ok_or_else(|| {
+    fn request_permit(&self) -> Result<SemaphorePermit<'_>, CoreError> {
+        self.in_flight.try_acquire().map_err(|_| {
             CoreError::Runtime(format!(
-                "local STDIO MCP server '{}' session unavailable",
+                "local STDIO MCP server '{}' reached its concurrent request limit",
                 self.server_name
             ))
         })
     }
+
+    async fn ensure_connected(&self) -> Result<(Peer<RoleClient>, u64), CoreError> {
+        let mut connection = self.session.lock().await;
+        if let Some(session) = &connection.session {
+            if !session.service.peer().is_transport_closed() {
+                return Ok((session.service.peer().clone(), session.generation));
+            }
+            if let Some(stale) = connection.session.take() {
+                let _ = stale.service.cancel().await;
+            }
+        }
+
+        let generation = connection.last_generation.checked_add(1).ok_or_else(|| {
+            CoreError::Runtime("local STDIO MCP session generation exhausted".to_owned())
+        })?;
+        let service = self.connect().await?;
+        let peer = service.peer().clone();
+        connection.last_generation = generation;
+        connection.session = Some(StdioSession {
+            generation,
+            service,
+        });
+        Ok((peer, generation))
+    }
+
+    async fn connect(&self) -> Result<RunningService<RoleClient, ClientConfig>, CoreError> {
+        let mut cmd = Command::new(&self.command);
+        cmd.args(&self.args)
+            .env_clear()
+            .envs(filter_allowlisted_env(std::env::vars(), &[]))
+            .envs(&self.env)
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let (transport, _stderr) = TokioChildProcess::builder(cmd)
+            .stderr(Stdio::null())
+            .max_line_length(self.max_line_bytes)
+            .spawn()
+            .map_err(|err| {
+                CoreError::Runtime(format!(
+                    "failed to spawn local STDIO MCP server '{}' ('{}'): {err}",
+                    self.server_name, self.command
+                ))
+            })?;
+
+        tokio::time::timeout(
+            UPSTREAM_REQUEST_TIMEOUT,
+            build_client_info().serve(transport),
+        )
+        .await
+        .map_err(|_| {
+            CoreError::Runtime(format!(
+                "local STDIO MCP server '{}' timed out during initialize",
+                self.server_name
+            ))
+        })?
+        .map_err(|err| {
+            CoreError::Runtime(self.redactor.redact(&format!(
+                "local STDIO MCP server '{}' initialize failed: {err}",
+                self.server_name
+            )))
+        })
+    }
+
+    async fn invalidate(&self, generation: u64) {
+        let mut connection = self.session.lock().await;
+        if connection
+            .session
+            .as_ref()
+            .is_some_and(|session| session.generation == generation)
+            && let Some(old) = connection.session.take()
+        {
+            // Finish closing this child before allowing a new connection to start.
+            let _ = old.service.cancel().await;
+        }
+    }
+}
+
+fn invalidates_stdio_session(error: &ServiceError) -> bool {
+    matches!(
+        error,
+        ServiceError::TransportSend(_)
+            | ServiceError::TransportClosed
+            | ServiceError::ResponseTooLarge { .. }
+            | ServiceError::Timeout { .. }
+    )
 }
 
 impl McpUpstreamClient for StdioMcpClient {
@@ -393,11 +449,10 @@ impl McpUpstreamClient for StdioMcpClient {
 
     fn list_tools(&self) -> BoxFuture<'_, Result<Vec<McpToolDescriptor>, CoreError>> {
         Box::pin(async move {
-            let mut guard = self.session.lock().await;
-            let service = self.ensure_connected(&mut guard).await?;
+            let _permit = self.request_permit()?;
+            let (peer, generation) = self.ensure_connected().await?;
             let result =
-                tokio::time::timeout(UPSTREAM_REQUEST_TIMEOUT, service.peer().list_all_tools())
-                    .await;
+                tokio::time::timeout(UPSTREAM_REQUEST_TIMEOUT, peer.list_all_tools()).await;
 
             match result {
                 Ok(Ok(tools)) => Ok(tools
@@ -414,8 +469,8 @@ impl McpUpstreamClient for StdioMcpClient {
                     })
                     .collect()),
                 Ok(Err(err)) => {
-                    if let Some(old) = guard.take() {
-                        let _ = old.cancel().await;
+                    if invalidates_stdio_session(&err) {
+                        self.invalidate(generation).await;
                     }
                     Err(CoreError::Runtime(self.redactor.redact(&format!(
                         "local STDIO MCP server '{}' list_tools failed: {err}",
@@ -423,9 +478,7 @@ impl McpUpstreamClient for StdioMcpClient {
                     ))))
                 }
                 Err(_) => {
-                    if let Some(old) = guard.take() {
-                        let _ = old.cancel().await;
-                    }
+                    self.invalidate(generation).await;
                     Err(CoreError::Runtime(format!(
                         "local STDIO MCP server '{}' timed out listing tools",
                         self.server_name
@@ -442,22 +495,21 @@ impl McpUpstreamClient for StdioMcpClient {
     ) -> BoxFuture<'_, Result<McpToolInvocationResult, CoreError>> {
         let tool_name = tool_name.to_owned();
         Box::pin(async move {
-            let mut guard = self.session.lock().await;
-            let service = self.ensure_connected(&mut guard).await?;
+            let _permit = self.request_permit()?;
+            let (peer, generation) = self.ensure_connected().await?;
             let mut params = CallToolRequestParams::new(tool_name.clone());
             if let Some(args) = arguments {
                 params = params.with_arguments(args);
             }
 
             let result =
-                tokio::time::timeout(UPSTREAM_REQUEST_TIMEOUT, service.peer().call_tool(params))
-                    .await;
+                tokio::time::timeout(UPSTREAM_REQUEST_TIMEOUT, peer.call_tool(params)).await;
 
             match result {
                 Ok(Ok(call_res)) => Ok(convert_call_result(call_res)),
                 Ok(Err(err)) => {
-                    if let Some(old) = guard.take() {
-                        let _ = old.cancel().await;
+                    if invalidates_stdio_session(&err) {
+                        self.invalidate(generation).await;
                     }
                     Err(CoreError::Runtime(self.redactor.redact(&format!(
                         "local STDIO MCP tool '{}' on '{}' failed: {err}",
@@ -465,9 +517,7 @@ impl McpUpstreamClient for StdioMcpClient {
                     ))))
                 }
                 Err(_) => {
-                    if let Some(old) = guard.take() {
-                        let _ = old.cancel().await;
-                    }
+                    self.invalidate(generation).await;
                     Err(CoreError::Runtime(format!(
                         "local STDIO MCP tool '{}' on '{}' timed out",
                         tool_name, self.server_name
@@ -479,9 +529,9 @@ impl McpUpstreamClient for StdioMcpClient {
 
     fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>> {
         Box::pin(async move {
-            let mut guard = self.session.lock().await;
-            if let Some(service) = guard.take() {
-                let _ = service.cancel().await;
+            let mut connection = self.session.lock().await;
+            if let Some(session) = connection.session.take() {
+                let _ = session.service.cancel().await;
             }
             Ok(())
         })
@@ -504,7 +554,32 @@ pub struct McpDiscoveryWarning {
 pub struct ToolRegistry {
     clients: Arc<Vec<Arc<dyn McpUpstreamClient>>>,
     client_map: Arc<HashMap<String, Arc<dyn McpUpstreamClient>>>,
-    tools: Arc<RwLock<BTreeMap<String, McpToolDescriptor>>>,
+    catalog: Arc<RwLock<ToolCatalog>>,
+}
+
+#[derive(Default)]
+struct ToolCatalog {
+    tools: BTreeMap<String, IndexedTool>,
+    qualified_names: BTreeMap<String, String>,
+}
+
+struct IndexedTool {
+    descriptor: McpToolDescriptor,
+    lowercase_name: String,
+    lowercase_server: String,
+    lowercase_description: Option<String>,
+}
+
+impl IndexedTool {
+    fn matches(&self, needle: &str) -> bool {
+        needle.is_empty()
+            || self.lowercase_name.contains(needle)
+            || self.lowercase_server.contains(needle)
+            || self
+                .lowercase_description
+                .as_ref()
+                .is_some_and(|description| description.contains(needle))
+    }
 }
 
 impl fmt::Debug for ToolRegistry {
@@ -527,7 +602,7 @@ impl ToolRegistry {
         Self {
             clients: Arc::new(clients),
             client_map: Arc::new(map),
-            tools: Arc::new(RwLock::new(BTreeMap::new())),
+            catalog: Arc::new(RwLock::new(ToolCatalog::default())),
         }
     }
 
@@ -576,61 +651,71 @@ impl ToolRegistry {
             *name_counts.entry(tool.upstream_name.clone()).or_insert(0) += 1;
         }
 
-        let mut catalog = BTreeMap::new();
+        let mut catalog = ToolCatalog::default();
         for mut tool in raw_tools {
+            let qualified_name = format!("{}/{}", tool.server_name, tool.upstream_name);
             let collides = name_counts.get(&tool.upstream_name).copied().unwrap_or(0) > 1;
-            if collides {
-                tool.name = format!("{}/{}", tool.server_name, tool.upstream_name);
+            tool.name = if collides {
+                qualified_name.clone()
             } else {
-                tool.name = tool.upstream_name.clone();
-            }
-            catalog.insert(tool.name.clone(), tool);
+                tool.upstream_name.clone()
+            };
+            catalog
+                .qualified_names
+                .insert(qualified_name, tool.name.clone());
+            catalog.tools.insert(
+                tool.name.clone(),
+                IndexedTool {
+                    lowercase_name: tool.name.to_ascii_lowercase(),
+                    lowercase_server: tool.server_name.to_ascii_lowercase(),
+                    lowercase_description: tool
+                        .description
+                        .as_ref()
+                        .map(|description| description.to_ascii_lowercase()),
+                    descriptor: tool,
+                },
+            );
         }
 
-        let mut guard = self.tools.write().await;
-        *guard = catalog;
+        *self.catalog.write().await = catalog;
         warnings
     }
 
     /// Returns all currently cached tool descriptors sorted deterministically.
     pub async fn list_all(&self) -> Vec<McpToolDescriptor> {
-        let guard = self.tools.read().await;
-        guard.values().cloned().collect()
+        let catalog = self.catalog.read().await;
+        catalog
+            .tools
+            .values()
+            .map(|tool| tool.descriptor.clone())
+            .collect()
     }
 
     /// Searches cached tools by case-insensitive substring across name, server,
     /// and description. Empty query returns all discovered tools up to `limit`.
     pub async fn search(&self, query: &str, limit: usize) -> Vec<McpToolDescriptor> {
         let needle = query.trim().to_ascii_lowercase();
-        let guard = self.tools.read().await;
-        guard
+        let catalog = self.catalog.read().await;
+        catalog
+            .tools
             .values()
-            .filter(|tool| {
-                if needle.is_empty() {
-                    return true;
-                }
-                tool.name.to_ascii_lowercase().contains(&needle)
-                    || tool.server_name.to_ascii_lowercase().contains(&needle)
-                    || tool
-                        .description
-                        .as_deref()
-                        .is_some_and(|d| d.to_ascii_lowercase().contains(&needle))
-            })
+            .filter(|tool| tool.matches(&needle))
             .take(limit.max(1))
-            .cloned()
+            .map(|tool| tool.descriptor.clone())
             .collect()
     }
 
     /// Looks up a single tool descriptor by exposed name or `<server>/<upstream_name>`.
     pub async fn describe(&self, tool_name: &str) -> Option<McpToolDescriptor> {
-        let guard = self.tools.read().await;
-        if let Some(exact) = guard.get(tool_name) {
-            return Some(exact.clone());
+        let catalog = self.catalog.read().await;
+        if let Some(tool) = catalog.tools.get(tool_name) {
+            return Some(tool.descriptor.clone());
         }
-        guard
-            .values()
-            .find(|t| format!("{}/{}", t.server_name, t.upstream_name) == tool_name)
-            .cloned()
+        let exposed_name = catalog.qualified_names.get(tool_name)?;
+        catalog
+            .tools
+            .get(exposed_name)
+            .map(|tool| tool.descriptor.clone())
     }
 
     /// Invokes a discovered tool on its owning local upstream MCP server.
@@ -750,6 +835,117 @@ mod tests {
     use rmcp::model::ToolAnnotations;
 
     use super::*;
+
+    #[tokio::test]
+    async fn stale_stdio_invalidation_preserves_replacement_session()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct TestServer;
+        impl rmcp::ServerHandler for TestServer {}
+
+        let client = StdioMcpClient::new(
+            "local",
+            "/bin/false",
+            Vec::new(),
+            BTreeMap::new(),
+            65_536,
+            SharedRedactor::default(),
+        )?;
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        let (server, service) = tokio::join!(
+            TestServer.serve(server_io),
+            build_client_info().serve(client_io)
+        );
+        let server = server?;
+        *client.session.lock().await = StdioConnection {
+            last_generation: 2,
+            session: Some(StdioSession {
+                generation: 2,
+                service: service?,
+            }),
+        };
+
+        client.invalidate(1).await;
+        let (peer, generation) = client.ensure_connected().await?;
+        assert_eq!(generation, 2);
+        assert!(!peer.is_transport_closed());
+        tokio::join!(client.invalidate(2), client.invalidate(2));
+        assert!(client.session.lock().await.session.is_none());
+        server.cancel().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn stdio_request_permits_enforce_concurrency_cap() -> Result<(), Box<dyn std::error::Error>> {
+        let client = StdioMcpClient::new(
+            "local",
+            "/bin/false",
+            Vec::new(),
+            BTreeMap::new(),
+            65_536,
+            SharedRedactor::default(),
+        )?;
+        let mut permits = Vec::with_capacity(MAX_STDIO_IN_FLIGHT);
+        for _ in 0..MAX_STDIO_IN_FLIGHT {
+            permits.push(client.request_permit()?);
+        }
+        let err = client
+            .request_permit()
+            .err()
+            .ok_or("expected concurrent request limit error")?;
+        assert!(err.to_string().contains("concurrent request limit"));
+
+        drop(permits.pop());
+        let _reacquired = client.request_permit()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ensure_connected_discards_closed_idle_session()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct TestServer;
+        impl rmcp::ServerHandler for TestServer {}
+
+        let client = StdioMcpClient::new(
+            "local",
+            "/bin/false",
+            Vec::new(),
+            BTreeMap::new(),
+            65_536,
+            SharedRedactor::default(),
+        )?;
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        let (server, service) = tokio::join!(
+            TestServer.serve(server_io),
+            build_client_info().serve(client_io)
+        );
+        let server = server?;
+        let service = service?;
+        let peer = service.peer().clone();
+        *client.session.lock().await = StdioConnection {
+            last_generation: 1,
+            session: Some(StdioSession {
+                generation: 1,
+                service,
+            }),
+        };
+
+        server.cancel().await?;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !peer.is_transport_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+
+        let reconnect_err = client
+            .ensure_connected()
+            .await
+            .err()
+            .ok_or("expected reconnect attempt to fail with /bin/false")?;
+        assert!(reconnect_err.to_string().contains("initialize failed"));
+        assert!(client.session.lock().await.session.is_none());
+        Ok(())
+    }
 
     #[test]
     fn schema_sanitization_truncates_deep_metadata() {
