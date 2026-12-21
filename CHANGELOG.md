@@ -4,6 +4,8 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-21
+
 ### Security
 - Redact registered secrets from mediated command output before truncating or forwarding it, including secrets split across pipe reads.
 - Reject ACP working directories that cannot be resolved safely, including dangling symlinks and parent-directory traversal.
