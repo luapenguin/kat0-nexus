@@ -3,6 +3,9 @@
 //! Shared Session Engine domain types: identifiers, append-only events,
 //! conservative checkpoints, turn states, and handoff envelopes.
 
+/// File activity and handoff pointers.
+pub mod files;
+
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
