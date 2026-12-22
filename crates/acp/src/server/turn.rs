@@ -5,6 +5,7 @@
 //! (with conservative single reconstruction) → outcome & metrics persistence.
 
 mod delivery;
+mod file_verify;
 mod handoff;
 mod native;
 mod notices;
@@ -225,6 +226,7 @@ async fn execute_reserved_prompt(
         state,
         out_tx,
         HandoffBuildRequest {
+            roots: Some(&plan.workspace_roots),
             session_id: &session_id,
             runtime_id: &plan.model.runtime_id,
             prompt_text: &payload.text,
@@ -513,6 +515,7 @@ mod tests {
             &server.state,
             &out_tx,
             HandoffBuildRequest {
+                roots: None,
                 session_id: &sid,
                 runtime_id: &rt,
                 prompt_text: "continue",

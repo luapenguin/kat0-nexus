@@ -15,6 +15,7 @@ use kat0_nexus_core::traits::PromptCompressor;
 
 mod critical;
 mod envelope;
+mod files;
 mod narrative;
 mod refs;
 
@@ -29,6 +30,11 @@ use crate::count_tokens;
 /// cross-runtime handoff package.
 #[derive(Debug)]
 pub struct HandoffInput<'a> {
+    /// Recent session activity, newest first, paired with trusted disk observations.
+    pub active_files: &'a [(
+        kat0_nexus_core::session::files::SessionFileTouch,
+        kat0_nexus_core::session::files::FileDiskState,
+    )],
     /// Logical session being transferred.
     pub session_id: SessionId,
     /// Target runtime receiving the handoff.
@@ -183,7 +189,15 @@ impl HandoffBuilder {
             failures = Section::ToolFailures.render(nonce, delta.failures.lines());
             failure_tokens = count_tokens(&failures);
         }
-        let fixed_tokens = verbatim_tokens + workspace_tokens + failure_tokens;
+        let critical_tokens = verbatim_tokens + workspace_tokens + failure_tokens;
+        let mut active_files = files::render(
+            &input,
+            nonce,
+            (max_tokens / 10)
+                .min(320)
+                .min(max_tokens.saturating_sub(critical_tokens)),
+        );
+        let fixed_tokens = critical_tokens + count_tokens(&active_files);
         let remaining = max_tokens.saturating_sub(fixed_tokens);
 
         // Reserve a retrieval quota (~20%, at least 128 tokens) so the narrative
@@ -233,7 +247,7 @@ impl HandoffBuilder {
         // references from the end before reducing the narrative, and verify the
         // rendered document once against `max_tokens`.
         let normal_root_tokens = root.envelope_tokens(false);
-        let fixed_body_tokens = fixed_tokens.saturating_sub(omitted_root_tokens);
+        let mut fixed_body_tokens = fixed_tokens.saturating_sub(omitted_root_tokens);
         let ref_delimiter_tokens = Section::ToolOutputRefs.reference_delimiter_tokens(nonce);
         let (rendered, estimated_final_tokens) = loop {
             let omitted = !delta.narrative.is_empty() && narrative.is_empty();
@@ -264,6 +278,7 @@ impl HandoffBuilder {
                     &tasks,
                     &workspace,
                     &failures,
+                    &active_files,
                     &narrative,
                     &refs,
                 ],
@@ -275,6 +290,11 @@ impl HandoffBuilder {
                 break (rendered, actual_tokens);
             }
             if ref_lines.pop() {
+                continue;
+            }
+            if !active_files.is_empty() {
+                fixed_body_tokens = fixed_body_tokens.saturating_sub(count_tokens(&active_files));
+                active_files.clear();
                 continue;
             }
             if narrative.is_empty() {

@@ -29,6 +29,7 @@ kat0-nexus-core.workspace = true
 kat0-nexus-mcp.workspace = true
 kat0-nexus-runtimes.workspace = true
 kat0-nexus-store.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

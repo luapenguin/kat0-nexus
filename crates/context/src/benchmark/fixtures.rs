@@ -9,7 +9,12 @@ use kat0_nexus_core::config::PayloadLimits;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::mcp::format_untrusted_mcp_output;
 use kat0_nexus_core::redaction::SecretRedactor;
-use kat0_nexus_core::session::{ContentHash, RuntimeId, SessionId, TokenBudget, ToolOutputRef};
+use kat0_nexus_core::session::files::{
+    FileDiskState, FileTouchKind, FileTouchOutcome, SessionFileTouch, WorkspaceRelPath,
+};
+use kat0_nexus_core::session::{
+    ContentHash, EventId, RuntimeId, SessionId, TokenBudget, ToolOutputRef, TurnId,
+};
 use kat0_nexus_core::text::truncate_utf8;
 use serde::{Deserialize, Serialize};
 
@@ -56,7 +61,7 @@ pub(super) fn measure_workloads(iterations: usize) -> Result<Vec<WorkloadMeasure
     let limit = PayloadLimits::default().max_tool_output_bytes;
     let mut redactor = SecretRedactor::new();
     redactor.register(FIXTURE_SECRET.to_owned().into());
-    let mut measurements = Vec::with_capacity(4);
+    let mut measurements = Vec::with_capacity(5);
     for (name, size) in [
         ("MCP JSON 256 KiB", 256 * 1024),
         ("MCP JSON 1 MiB", 1024 * 1024),
@@ -96,14 +101,30 @@ pub(super) fn measure_workloads(iterations: usize) -> Result<Vec<WorkloadMeasure
     let session = SessionId::new("bench-many-refs")?;
     let runtime = RuntimeId::new("codex")?;
     let builder = HandoffBuilder::new(TokenBudget::new(2048)?, true);
-    measurements.push(measure(
-        "Handoff with 72 payload refs",
-        input_bytes,
-        iterations,
-        || {
+    let files = active_files(&session, &runtime)?;
+    let file_bytes = files
+        .iter()
+        .map(|(touch, _)| touch.rel_path.as_str().len())
+        .sum();
+    for (name, bytes, active_files, tool_output_refs) in [
+        (
+            "Handoff with 72 payload refs",
+            input_bytes,
+            &[][..],
+            refs.as_slice(),
+        ),
+        (
+            "Handoff with 128 verified file touches",
+            file_bytes,
+            files.as_slice(),
+            &[][..],
+        ),
+    ] {
+        measurements.push(measure(name, bytes, iterations, || {
             builder
                 .build_with_nonce(
                     HandoffInput {
+                        active_files,
                         session_id: session.clone(),
                         target_runtime: runtime.clone(),
                         checkpoint: None,
@@ -111,7 +132,7 @@ pub(super) fn measure_workloads(iterations: usize) -> Result<Vec<WorkloadMeasure
                         tasks: &[],
                         latest_workspace: None,
                         retrieved_events: &[],
-                        tool_output_refs: &refs,
+                        tool_output_refs,
                         confirmed_history_tokens: 0,
                         spilled_payload_saved_tokens: 0,
                         mcp_progressive_saved_tokens: 0,
@@ -120,9 +141,38 @@ pub(super) fn measure_workloads(iterations: usize) -> Result<Vec<WorkloadMeasure
                     BENCHMARK_NONCE,
                 )
                 .rendered
-        },
-    ));
+        }));
+    }
     Ok(measurements)
+}
+
+fn active_files(
+    session: &SessionId,
+    runtime: &RuntimeId,
+) -> Result<Vec<(SessionFileTouch, FileDiskState)>, CoreError> {
+    (0..128)
+        .rev()
+        .map(|i| {
+            Ok((
+                SessionFileTouch {
+                    session_id: session.clone(),
+                    event_id: Some(EventId(i)),
+                    turn_id: TurnId::new(format!("turn-{}", i / 8))?,
+                    runtime_id: runtime.clone(),
+                    rel_path: WorkspaceRelPath::new(format!("src/module_{}.rs", i % 64))?,
+                    line: None,
+                    touch_kind: if i % 4 == 0 {
+                        FileTouchKind::Edit
+                    } else {
+                        FileTouchKind::Read
+                    },
+                    status: FileTouchOutcome::Completed,
+                    created_at_ms: 0,
+                },
+                FileDiskState::Exists,
+            ))
+        })
+        .collect()
 }
 
 fn frame_mcp_fixture(payload: &str) -> String {
@@ -250,7 +300,7 @@ mod tests {
         }
         let first = measure_workloads(1)?;
         let second = measure_workloads(2)?;
-        assert_eq!(first.len(), 4);
+        assert_eq!(first.len(), 5);
         for (first, second) in first.iter().zip(&second) {
             assert_eq!(first.input_bytes, second.input_bytes);
             assert_eq!(first.model_bytes, second.model_bytes);

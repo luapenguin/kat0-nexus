@@ -4,7 +4,7 @@
 
 A session-centric, multi-provider agent orchestrator written in **Rust** (Edition 2024) for **Zed Editor** and any **ACP (Agent Client Protocol)**-compatible client.
 
-> **Status:** `v0.3.0` release — all four pillars are implemented, verified with `kat0-pipeline` and security/resilience contract tests, and packaged as a single native Rust binary with no Node.js, Python, or Go runtime dependencies in the core. Includes session permission modes and scoped session grants, Antigravity context usage forwarding, and capability-gated Fast Mode and Context Window controls.
+> **Status:** `v0.4.0` release — all four pillars are implemented, verified with `kat0-pipeline` and security/resilience contract tests, and packaged as a single native Rust binary with no Node.js, Python, or Go runtime dependencies in the core. Includes session permission modes and scoped session grants, Antigravity context usage forwarding, capability-gated Fast Mode and Context Window controls, and disk-verified `<active_files>` handoff maps.
 
 ## What problem does it solve?
 
@@ -16,7 +16,7 @@ A session-centric, multi-provider agent orchestrator written in **Rust** (Editio
 
 | Pillar | Responsibility |
 |---|---|
-| **Shared Session Engine** | Maintains a shared logical session in SQLite WAL + FTS5 (`schema v11`, external-content `porter unicode61`), *append-only* history with per-turn `(runtime_id, model_id)` attribution, session titles and native ACP thread lifecycle (`session/list`, `session/resume`, `session/set_title`, `session/close`, `session/fork`), bounded parent-child subagent tracking (`subagent_update` + `ToolCallContent::Session`), stable `messageId` streaming, conservative per-runtime checkpoints, Git drift snapshots, `payload_blobs` spilling, and delimited incremental handoffs mapped to each agent's native sessions. |
+| **Shared Session Engine** | Maintains a shared logical session in SQLite WAL + FTS5 (`schema v12`, external-content `porter unicode61`), *append-only* history with per-turn `(runtime_id, model_id)` attribution, session titles and native ACP thread lifecycle (`session/list`, `session/resume`, `session/set_title`, `session/close`, `session/fork`), bounded parent-child subagent tracking (`subagent_update` + `ToolCallContent::Session`), stable `messageId` streaming, conservative per-runtime checkpoints, Git drift snapshots, `payload_blobs` spilling, and delimited incremental handoffs mapped to each agent's native sessions. |
 | **Centralized Local MCP Manager** | Manages zero, one, or many strictly local MCP servers — either **individual local servers** (STDIO or loopback Streamable HTTP) or a **local centralized MCP broker** (such as a local MCPHub instance) — without making MCPHub mandatory, keeping credentials isolated inside `kat0-nexus`, enforcing progressive/direct discovery, and injecting ephemeral endpoints per runtime. |
 | **Context Optimization Engine** | Reduces handoff size through mechanical compaction, including incremental checkpoints, `blake3` deduplication, selective SQLite FTS5 retrieval, `payload_ref` spilling, and progressive MCP discovery. These reductions apply with the default `"noop"` compression backend. The opt-in `"lexical"` backend uses deterministic local heuristics to compress narrative with no model inference, with verbatim span shielding and automatic fallback. `token_metrics` reports local estimates separately from runtime-reported usage. |
 | **Workspace Permission Manager** | Authorizes each project directory explicitly (including multi-root `additionalDirectories` up to 8 roots with zero implicit inheritance from `cwd` and selective per-root revocation), enforces `child_policy ⊆ parent_policy` for subagents, evaluates immutable declarative `[permissions.rules]` (`deny > confirm > allow` on tokenized `argv`, workspace-relative globs, and `mcp:<server>:<tool>`), uses descriptor-based `cap-std` confinement for host filesystem operations and mediates approvals bidirectionally for Codex, Antigravity, and Claude Code, blocks `sudo`, `AF_UNIX` Unix domain sockets, symlink escapes, `..` traversal, and personal credentials by default, and always computes effective permissions as the intersection `kat0-nexus ∩ runtime ∩ OS ∩ MCP`. |
@@ -30,6 +30,19 @@ A session-centric, multi-provider agent orchestrator written in **Rust** (Editio
   - Claude Code 2.1.353+ (`claude -p` over stream-JSON, with text and image turns, host-mediated tools, and scoped local MCP)
   - OpenCode (`opencode acp`, planned)
 - **Local MCP support (optional):** Individual local STDIO / loopback (`127.0.0.1`) Streamable HTTP MCP servers or a local centralized MCP broker.
+
+## Upgrading to v0.4.0
+
+**Back up your database manually before upgrading.** Stop all instances and
+save a consistent SQLite backup. Opening the database applies the irreversible
+v11 to v12 migration. To downgrade, restore the backup. Configuration schema
+versions 1 and 2 remain supported.
+
+When runtimes switch in a trusted workspace, `<active_files>` can carry up to
+20 verified primary-root file pointers even with a clean Git diff. The section
+uses at most 10% of the handoff budget or 320 tokens, whichever is smaller.
+It omits ambiguous paths, symlinks and missing exploratory files. Earlier
+sessions gain file activity as tools report new locations.
 
 ## Upgrading to v0.3.0
 
@@ -161,7 +174,7 @@ kat0-pipeline export-release --github --force
 kat0-pipeline export-release --github --check
 ```
 
-The [release workflow](.github/workflows/release.yml) (exported from `release.toml` and `workflows/`) publishes when a pushed tag matches the workspace version in `Cargo.toml` (for example, `v0.3.0`). Before pushing the tag, run the workflow manually on the intended release ref. It verifies and packages that ref without publishing and uploads `release-bundle`, containing all four archives, `SHA256SUMS.txt`, and `release-notes.md`. After that run passes, review the bundle and obtain explicit approval before creating and pushing the matching tag from the same commit. Keep `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md` (under a version heading such as `## [0.3.0] - YYYY-MM-DD`), `registry/kat0-nexus/agent.json`, `registry/registry.json`, and the tag in sync. The workflow runs verification before building locked binaries for Linux and macOS (x86-64 and ARM64). Every archive includes the binary, `LICENSE`, and `README.md`. Download the archives and `SHA256SUMS.txt` from the same release and run `sha256sum -c SHA256SUMS.txt --ignore-missing` to verify the archives you downloaded.
+The [release workflow](.github/workflows/release.yml) (exported from `release.toml` and `workflows/`) publishes when a pushed tag matches the workspace version in `Cargo.toml` (for example, `v0.4.0`). Before pushing the tag, run the workflow manually on the intended release ref. It verifies and packages that ref without publishing and uploads `release-bundle`, containing all four archives, `SHA256SUMS.txt`, and `release-notes.md`. After that run passes, review the bundle and obtain explicit approval before creating and pushing the matching tag from the same commit. Keep `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md` (under a version heading such as `## [0.4.0] - YYYY-MM-DD`), `registry/kat0-nexus/agent.json`, `registry/registry.json`, and the tag in sync. The workflow runs verification before building locked binaries for Linux and macOS (x86-64 and ARM64). Every archive includes the binary, `LICENSE`, and `README.md`. Download the archives and `SHA256SUMS.txt` from the same release and run `sha256sum -c SHA256SUMS.txt --ignore-missing` to verify the archives you downloaded.
 
 Tests against real runtimes require installed and authenticated `codex`, `agy`, or `claude` binaries, may consume account quota, and are marked `#[ignore]`. See [real-runtime validation](docs/real-runtime-validation.md) (in Spanish) for the commands and safety precautions.
 

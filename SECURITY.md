@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-`kat0-nexus` (`v0.3.0`) enforces strict security invariants across its modular Rust workspace (`kat0-nexus-core`, `kat0-nexus-context`, `kat0-nexus-store`, `kat0-nexus-mcp`, `kat0-nexus-runtimes`, `kat0-nexus-acp`, and the `kat0-nexus` CLI). This document defines those non-negotiable invariants and explains how to report vulnerabilities responsibly.
+`kat0-nexus` (`v0.4.0`) enforces strict security invariants across its modular Rust workspace (`kat0-nexus-core`, `kat0-nexus-context`, `kat0-nexus-store`, `kat0-nexus-mcp`, `kat0-nexus-runtimes`, `kat0-nexus-acp`, and the `kat0-nexus` CLI). This document defines those non-negotiable invariants and explains how to report vulnerabilities responsibly.
 
 ## Non-negotiable security invariants
 
@@ -19,6 +19,7 @@
    - Local HTTP brokers bind exclusively to ephemeral loopback addresses (`127.0.0.1:0`) with mandatory constant-time per-session Bearer authentication (`require_session_auth = false` is rejected), per-session `(session_id, workspace_root)` isolation, `Host`/`Origin` validation, and bounded body/concurrency/timeout middleware (or isolated per-session STDIO bridges). Unannotated upstream MCP tools fail closed as sensitive and external-resource, grants are scoped by qualified `<server>/<upstream>` keys, and all MCP outputs/metadata are sanitized and framed with per-invocation nonces and neutralized closing tags.
    - `kat0-nexus` **never** modifies `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json`, `~/.claude.json`, `~/.claude/settings.json`, or Zed's `context_servers` settings (read-only duplicate detection and settings diagnostics only).
 4. **Workspace authorization, `cap-std` confinement, and defense in depth:**
+   - SQLite schema v12 retains session file activity, including relative paths and optional line numbers. Handoffs verify file metadata only after the primary workspace root has session or persistent trust. Descriptor-relative checks reject symlinks, special files, protected credentials and paths owned by additional roots. The nonce-bound `<active_files>` section contains untrusted JSON pointers with escaped angle brackets. Disk observations can become stale and never authorize later access.
    - The `cwd` received over ACP provides context only. It **never** grants trust or acts as a sandbox. Resolution fails closed on filesystem errors, dangling symlinks, and parent-directory traversal. For a missing path, the existing ancestor is canonicalized before appending the missing components.
    - Filesystem mediation uses descriptor-based `cap-std` confinement inside `CanonicalWorkspaceRoot`, blocking `..` traversal, sibling-prefix bypasses, symlink escapes (including internal `.git` symlinks and dangling symlinks under `fs_backend = "client"`), and special filesystem nodes (Unix sockets, FIFOs, and device files).
    - Effective permissions are always the intersection `kat0-nexus ∩ runtime ∩ OS ∩ MCP`. A declarative `allow` rule can authorize an operation whose policy default is `Ask`, subject to hard denials, workspace trust, and the other permission layers. Persisted `TrustScope::Denied` always overrides active in-memory session trust.
