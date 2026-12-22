@@ -141,15 +141,17 @@ async fn full_acp_lifecycle_unified_catalog_switch_replay_and_eof_shutdown()
     let config_options = new_resp["result"]["configOptions"]
         .as_array()
         .ok_or("missing configOptions")?;
-    assert_eq!(config_options.len(), 4);
+    assert_eq!(config_options.len(), 5);
     assert_eq!(config_options[0]["id"], "model");
     assert_eq!(config_options[0]["currentValue"], "codex:gpt-5.3-codex");
     assert_eq!(config_options[1]["id"], "reasoning");
     assert_eq!(config_options[1]["currentValue"], "low");
-    assert_eq!(config_options[2]["id"], "nexus_compression");
-    assert_eq!(config_options[2]["type"], "select");
-    assert_eq!(config_options[3]["id"], "nexus_fresh_handoff");
+    assert_eq!(config_options[2]["id"], "nexus_permissions");
+    assert_eq!(config_options[2]["currentValue"], "auto");
+    assert_eq!(config_options[3]["id"], "nexus_compression");
     assert_eq!(config_options[3]["type"], "select");
+    assert_eq!(config_options[4]["id"], "nexus_fresh_handoff");
+    assert_eq!(config_options[4]["type"], "select");
 
     // 3. session/prompt on Codex (with secret redaction)
     send_json(

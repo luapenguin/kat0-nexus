@@ -10,9 +10,12 @@ use kat0_nexus_core::config::FsBackend;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, OperationCategory, OperationKind, PermissionAuditRecord,
-    PermissionDecision, PolicyEvaluation, StepOutputScope, TrustScope, targets_git_metadata,
+    PermissionDecision, PolicyEvaluation, SessionPermissionMode, StepOutputScope, TrustScope,
+    targets_git_metadata,
 };
-use kat0_nexus_core::runtime::{BoxFuture, MediatedCommandOutput, RuntimeHostMediator};
+use kat0_nexus_core::runtime::{
+    BoxFuture, MediatedCommandOutput, RuntimeHostMediator, RuntimePermissionDenial,
+};
 use kat0_nexus_core::session::{RuntimeId, SessionId};
 use kat0_nexus_core::time::now_epoch_ms;
 use kat0_nexus_core::unicode::{
@@ -29,6 +32,7 @@ use crate::terminal_stream::{LiveTerminalRunParams, run_sandbox_command_with_liv
 use super::WorkspacePermissionManager;
 use super::denial::{AuthorizationHalt, PolicyDenial};
 use super::prompts::{OperationEscalation, short_op_label};
+use super::session_grants::GrantKey;
 use super::step_outputs::resolve_inside;
 
 const CREDENTIAL_ACCESS_CATEGORY: &str = "personal_credential_access";
@@ -46,6 +50,65 @@ pub(super) fn requires_permission_audit(
 }
 
 impl RuntimeHostMediator for WorkspacePermissionManager {
+    fn broker_message(
+        &self,
+        session_id: SessionId,
+        workspace_root: CanonicalWorkspaceRoot,
+        message: Value,
+    ) -> BoxFuture<'_, Result<Value, CoreError>> {
+        Box::pin(async move {
+            let manager = self
+                .mcp_manager
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .ok_or_else(|| {
+                    CoreError::PermissionDenied("host MCP transport unavailable".into())
+                })?;
+            manager
+                .sdk_message(
+                    kat0_nexus_core::traits::McpSessionIdentity {
+                        session_id,
+                        workspace_root,
+                    },
+                    message,
+                )
+                .await
+        })
+    }
+
+    fn notify_runtime_denial(
+        &self,
+        session_id: SessionId,
+        category: RuntimePermissionDenial,
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(async move { self.notify_denial(&session_id, &category.into()).await })
+    }
+
+    fn session_permission_mode(
+        &self,
+        session_id: SessionId,
+    ) -> BoxFuture<'_, SessionPermissionMode> {
+        Box::pin(async move {
+            self.session_modes
+                .read()
+                .await
+                .get(&session_id)
+                .copied()
+                .unwrap_or_default()
+        })
+    }
+
+    fn additional_workspace_root(
+        &self,
+        session_id: SessionId,
+        path: String,
+    ) -> BoxFuture<'_, Option<CanonicalWorkspaceRoot>> {
+        Box::pin(async move {
+            let roots = self.session_roots.read().await;
+            roots.get(&session_id)?.resolve_owning_root(&path).cloned()
+        })
+    }
+
     fn authorize_operation(
         &self,
         session_id: SessionId,
@@ -306,10 +369,30 @@ impl WorkspacePermissionManager {
             .as_ref()
             .map(|scope| scope.referenced_paths(operation))
             .unwrap_or_default();
+        let mut external_alias = None;
         match operation {
             OperationKind::FilesystemWrite { path } => {
-                self.check_write_preconditions(&effective_root, runtime_id, path)
+                external_alias = self
+                    .check_write_preconditions(&effective_root, runtime_id, path)
                     .await?;
+                if let Some(canonical) = external_alias.as_ref().and_then(|path| path.to_str())
+                    && self
+                        .session_roots
+                        .read()
+                        .await
+                        .get(session_id)
+                        .is_some_and(|roots| roots.resolve_owning_root(canonical).is_some())
+                {
+                    return Err(self
+                        .block_operation(
+                            &effective_root,
+                            runtime_id,
+                            "symlink_write_blocked",
+                            "the external alias points into a registered workspace",
+                        )
+                        .await
+                        .into());
+                }
             }
             OperationKind::FilesystemRead { path } if step_reads.is_empty() => {
                 self.check_credential_access(&effective_root, runtime_id, path)
@@ -332,7 +415,11 @@ impl WorkspacePermissionManager {
             effective_root: &effective_root,
             runtime_id,
             operation,
-            runtime_decision,
+            runtime_decision: if external_alias.is_some() {
+                runtime_decision.intersect(PermissionDecision::Ask)
+            } else {
+                runtime_decision
+            },
             step_outputs: step_outputs.as_ref(),
         };
 
@@ -340,13 +427,15 @@ impl WorkspacePermissionManager {
         let is_subagent = !ancestors.is_empty();
         let (mut trust, parent_decision_cap) = self.resolve_trust_and_cap(&ctx, &ancestors).await?;
 
-        let mut eval = self.evaluate_with_warnings(
-            &ctx,
-            trust,
-            parent_decision_cap,
-            unicode_audit.has_warnings(),
-            unicode_warning.as_deref(),
-        );
+        let mut eval = self
+            .evaluate_with_warnings(
+                &ctx,
+                trust,
+                parent_decision_cap,
+                unicode_audit.has_warnings(),
+                unicode_warning.as_deref(),
+            )
+            .await;
 
         // Hard denials (sudo, personal credentials, `.git` writes, AF_UNIX, deny rules, denied workspace) are never escalated.
         if eval.decision == PermissionDecision::Deny {
@@ -371,13 +460,15 @@ impl WorkspacePermissionManager {
                 .await;
             }
             trust = answer?;
-            eval = self.evaluate_with_warnings(
-                &ctx,
-                trust,
-                None,
-                unicode_audit.has_warnings(),
-                unicode_warning.as_deref(),
-            );
+            eval = self
+                .evaluate_with_warnings(
+                    &ctx,
+                    trust,
+                    None,
+                    unicode_audit.has_warnings(),
+                    unicode_warning.as_deref(),
+                )
+                .await;
         }
 
         let mut outcome = self
@@ -398,6 +489,24 @@ impl WorkspacePermissionManager {
                 CREDENTIAL_ACCESS_CATEGORY,
                 CREDENTIAL_ACCESS_REASON,
             ));
+        }
+        if matches!(outcome, Ok(PermissionDecision::Allow))
+            && let (Some(approved), OperationKind::FilesystemWrite { path }) =
+                (external_alias, operation)
+        {
+            match self
+                .check_write_preconditions(&effective_root, runtime_id, path)
+                .await
+            {
+                Ok(Some(current)) if current == approved => {}
+                Ok(_) => {
+                    outcome = Err(PolicyDenial::new(
+                        "path_resolution_changed",
+                        "the canonical path changed during approval",
+                    ))
+                }
+                Err(denial) => outcome = Err(denial),
+            }
         }
         let recorded = *outcome.as_ref().unwrap_or(&PermissionDecision::Deny);
         let audited = self
@@ -556,13 +665,16 @@ impl WorkspacePermissionManager {
                 .into());
         }
 
-        let anc_eval = self.evaluator.evaluate_with_step_outputs(
+        let mut anc_eval = self.evaluator.evaluate_with_step_outputs(
             ctx.effective_root,
             anc_trust,
             ctx.operation,
             ctx.runtime_decision,
             ctx.step_outputs,
         );
+        if let Some(mode) = self.session_modes.read().await.get(anc_id) {
+            mode.apply(ctx.operation, &mut anc_eval, false);
+        }
         Ok((anc_trust, anc_eval.decision))
     }
 
@@ -577,7 +689,7 @@ impl WorkspacePermissionManager {
             .is_some_and(|roots| roots.resolve_owning_root(effective_root.as_str()).is_some())
     }
 
-    fn evaluate_with_warnings(
+    async fn evaluate_with_warnings(
         &self,
         ctx: &AuthContext<'_>,
         trust: Option<TrustScope>,
@@ -592,10 +704,91 @@ impl WorkspacePermissionManager {
             ctx.runtime_decision,
             ctx.step_outputs,
         );
+        // A raw shell expression cannot prove that its runtime expansion
+        // respects a declarative executable denial.
+        if ctx.runtime_decision == PermissionDecision::Ask
+            && eval.decision != PermissionDecision::Deny
+            && matches!(ctx.operation, OperationKind::TerminalCommand { args, .. } if args.is_empty())
+            && self
+                .permissions_cfg
+                .rules
+                .deny
+                .iter()
+                .any(|rule| matches!(rule, kat0_nexus_core::rules::PermissionRule::Exec { .. }))
+        {
+            eval.decision = PermissionDecision::Deny;
+            eval.reason =
+                "shell expression cannot be checked against executable deny rules".to_owned();
+        }
+        let mode = self
+            .session_modes
+            .read()
+            .await
+            .get(ctx.session_id)
+            .copied()
+            .unwrap_or_default();
+        let regular_profile_edit = if mode == SessionPermissionMode::AcceptEdits
+            && eval.decision == PermissionDecision::Ask
+            && parent_cap.is_none()
+            && self
+                .session_roots
+                .read()
+                .await
+                .get(ctx.session_id)
+                .is_some_and(|roots| roots.contains_root(ctx.effective_root))
+            && matches!(trust, Some(TrustScope::Session | TrustScope::Persistent))
+            && ctx.runtime_decision == PermissionDecision::Allow
+            && let OperationKind::FilesystemWrite { path } = ctx.operation
+        {
+            let path = Path::new(ctx.effective_root.as_str()).join(path);
+            match tokio::fs::symlink_metadata(path).await {
+                Ok(metadata) => metadata.is_file(),
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            }
+        } else {
+            false
+        };
+        if mode != SessionPermissionMode::DontAsk {
+            mode.apply(ctx.operation, &mut eval, regular_profile_edit);
+        }
+        if eval.decision != PermissionDecision::Deny
+            && eval.matched_rule.is_none()
+            && !has_unicode_warnings
+            && ctx.runtime_decision == PermissionDecision::Allow
+            && matches!(trust, Some(TrustScope::Session | TrustScope::Persistent))
+            && parent_cap.is_none()
+            && !self
+                .session_parents
+                .read()
+                .await
+                .contains_key(ctx.session_id)
+            && let Some(key) =
+                session_grant_key(ctx.effective_root, ctx.operation, eval.category).await
+            && let Some(grant) =
+                self.session_grants
+                    .read()
+                    .await
+                    .lookup(ctx.session_id, ctx.effective_root, &key)
+        {
+            match grant {
+                PermissionDecision::Deny => {
+                    eval.decision = PermissionDecision::Deny;
+                    eval.reason = "denied for this session".to_owned();
+                }
+                PermissionDecision::Allow if eval.decision == PermissionDecision::Ask => {
+                    eval.decision = PermissionDecision::Allow;
+                    eval.reason = "allowed for this session".to_owned();
+                }
+                PermissionDecision::Allow | PermissionDecision::Ask => {}
+            }
+        }
         if let Some(cap) = parent_cap {
             eval.decision = eval.decision.intersect(cap);
         }
         apply_unicode_warning(&mut eval, has_unicode_warnings, unicode_warning);
+        if mode == SessionPermissionMode::DontAsk {
+            mode.apply(ctx.operation, &mut eval, false);
+        }
         eval
     }
 
@@ -614,6 +807,21 @@ impl WorkspacePermissionManager {
                     // User cancelled or failed to grant workspace trust.
                     return Ok(PermissionDecision::Deny);
                 }
+                let grant_key =
+                    if matches!(trust, Some(TrustScope::Session | TrustScope::Persistent))
+                        && ctx.runtime_decision == PermissionDecision::Allow
+                        && unicode_warning.is_none()
+                        && eval.matched_rule.is_none()
+                        && !self
+                            .session_parents
+                            .read()
+                            .await
+                            .contains_key(ctx.session_id)
+                    {
+                        session_grant_key(ctx.effective_root, ctx.operation, eval.category).await
+                    } else {
+                        None
+                    };
                 self.prompt_operation_escalation(OperationEscalation {
                     session_id: ctx.session_id,
                     root: ctx.effective_root,
@@ -621,6 +829,7 @@ impl WorkspacePermissionManager {
                     operation: ctx.operation,
                     category: eval.category,
                     reason: &eval.reason,
+                    grant_key,
                     unicode_warning,
                 })
                 .await
@@ -656,23 +865,36 @@ impl WorkspacePermissionManager {
         .await
     }
 
-    async fn resolves_to_credentials(&self, root: &CanonicalWorkspaceRoot, path: &str) -> bool {
-        let candidate = Path::new(root.as_str()).join(path);
-        match crate::server::resolve_resource_path(&candidate).await {
-            Ok(resolved) => resolved
-                .to_str()
-                .is_none_or(|resolved| self.credential_roots.protects_path(root, resolved)),
-            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-        }
-    }
-
     async fn check_credential_access(
         &self,
         effective_root: &CanonicalWorkspaceRoot,
         runtime_id: &RuntimeId,
         path: &str,
     ) -> Result<(), PolicyDenial> {
-        if self.resolves_to_credentials(effective_root, path).await {
+        let candidate = Path::new(effective_root.as_str()).join(path);
+        let resolved = match crate::server::resolve_resource_path(&candidate).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                let (category, reason) = match error.kind() {
+                    std::io::ErrorKind::PermissionDenied => (
+                        "path_resolution_permission_denied",
+                        "permission denied while resolving the path",
+                    ),
+                    std::io::ErrorKind::NotFound => (
+                        "path_resolution_not_found",
+                        "a path component or symbolic link target could not be found",
+                    ),
+                    _ => ("path_resolution_failed", "the path could not be resolved"),
+                };
+                return Err(self
+                    .block_operation(effective_root, runtime_id, category, reason)
+                    .await);
+            }
+        };
+        if resolved
+            .to_str()
+            .is_none_or(|path| self.credential_roots.protects_path(effective_root, path))
+        {
             return Err(self
                 .block_credential_access(effective_root, runtime_id)
                 .await);
@@ -699,7 +921,7 @@ impl WorkspacePermissionManager {
         effective_root: &CanonicalWorkspaceRoot,
         runtime_id: &RuntimeId,
         path: &str,
-    ) -> Result<(), PolicyDenial> {
+    ) -> Result<Option<PathBuf>, PolicyDenial> {
         if targets_git_metadata(path) {
             return Err(self
                 .block_operation(
@@ -710,10 +932,26 @@ impl WorkspacePermissionManager {
                 )
                 .await);
         }
+        self.check_credential_access(effective_root, runtime_id, path)
+            .await?;
         // Reject intra-workspace symlinks before rule evaluation so an alias
         // (`x -> .git/hooks/post-checkout` or `x -> Cargo.lock`) cannot bypass
         // `.git` write protection or declarative `fs_write` deny globs.
-        if path_contains_symlink(effective_root, path).await {
+        let alias = if let Some((prefix, target)) =
+            external_system_alias(effective_root, Path::new(path))
+            && tokio::fs::symlink_metadata(prefix)
+                .await
+                .is_ok_and(|metadata| metadata.is_symlink())
+        {
+            Some(target)
+        } else {
+            None
+        };
+        let checked_path = alias
+            .as_ref()
+            .and_then(|path| path.to_str())
+            .unwrap_or(path);
+        if path_contains_symlink(effective_root, checked_path).await {
             return Err(self
                 .block_operation(
                     effective_root,
@@ -723,8 +961,39 @@ impl WorkspacePermissionManager {
                 )
                 .await);
         }
-        self.check_credential_access(effective_root, runtime_id, path)
-            .await
+        if let Some(expected) = &alias {
+            let resolved = crate::server::resolve_resource_path(Path::new(path)).await;
+            if !resolved.is_ok_and(|actual| actual == *expected)
+                || expected.starts_with(effective_root.as_str())
+                || targets_git_metadata(checked_path)
+                || self
+                    .credential_roots
+                    .protects_path(effective_root, checked_path)
+                || self
+                    .evaluator
+                    .evaluate(
+                        effective_root,
+                        Some(TrustScope::Session),
+                        &OperationKind::FilesystemWrite {
+                            path: checked_path.to_owned(),
+                        },
+                        PermissionDecision::Ask,
+                    )
+                    .decision
+                    == PermissionDecision::Deny
+            {
+                return Err(self
+                    .block_operation(
+                        effective_root,
+                        runtime_id,
+                        "external_alias_blocked",
+                        "the canonical external path failed permission checks",
+                    )
+                    .await);
+            }
+            return Ok(alias);
+        }
+        Ok(None)
     }
 
     async fn try_client_fs_read(
@@ -817,6 +1086,88 @@ fn audit_operation_for_confusables(operation: &OperationKind) -> UnicodeAuditRep
             ..
         } => audit_segments_for_confusables([server_name.as_str(), tool_name.as_str()]),
     }
+}
+
+async fn session_grant_key(
+    root: &CanonicalWorkspaceRoot,
+    operation: &OperationKind,
+    category: OperationCategory,
+) -> Option<GrantKey> {
+    match (category, operation) {
+        (
+            OperationCategory::TerminalBuild
+            | OperationCategory::TerminalTest
+            | OperationCategory::TerminalLint,
+            OperationKind::TerminalCommand { command, args },
+        ) if command
+            .len()
+            .saturating_add(args.iter().map(String::len).sum::<usize>())
+            <= 4096
+            && args.len() <= 64
+            && command
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+            && args.iter().all(|part| {
+                !part.starts_with('/')
+                    && !part.contains("..")
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_./".contains(&byte))
+            }) =>
+        {
+            if command == "cargo"
+                && let Some((subcommand, rest)) = args.split_first()
+                && matches!(subcommand.as_str(), "check" | "test" | "clippy")
+                && rest
+                    .iter()
+                    .all(|arg| !arg.is_empty() && !arg.starts_with('-') && !arg.contains('/'))
+            {
+                return Some(GrantKey::CommandPrefix(command.clone(), subcommand.clone()));
+            }
+            Some(GrantKey::ExactCommand(command.clone(), args.clone()))
+        }
+        (
+            OperationCategory::FilesystemWriteInsideWorkspace,
+            OperationKind::FilesystemWrite { path },
+        ) if path.len() <= 4096
+            && !kat0_nexus_core::permissions::targets_agent_control_files(path) =>
+        {
+            let root = Path::new(root.as_str());
+            let full = root.join(path);
+            match tokio::fs::symlink_metadata(&full).await {
+                Ok(metadata) if metadata.is_file() => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return None,
+            }
+            let parent = full.parent()?;
+            let canonical = tokio::fs::canonicalize(parent).await.ok()?;
+            if canonical != parent {
+                return None;
+            }
+            Some(GrantKey::WorkspaceWriteDir(
+                canonical.strip_prefix(root).ok()?.to_owned(),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn external_system_alias(
+    root: &CanonicalWorkspaceRoot,
+    path: &Path,
+) -> Option<(&'static str, PathBuf)> {
+    if !path.is_absolute() || path.starts_with(root.as_str()) {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    let aliases = [("/tmp", "/private/tmp"), ("/var", "/private/var")];
+    #[cfg(target_os = "linux")]
+    let aliases = [("/var/run", "/run")];
+    aliases.into_iter().find_map(|(prefix, canonical)| {
+        path.strip_prefix(prefix)
+            .ok()
+            .map(|suffix| (prefix, Path::new(canonical).join(suffix)))
+    })
 }
 
 async fn path_contains_symlink(root: &CanonicalWorkspaceRoot, raw_path: &str) -> bool {

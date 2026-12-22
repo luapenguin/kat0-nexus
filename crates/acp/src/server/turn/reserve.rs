@@ -235,6 +235,7 @@ mod tests {
                 }),
                 reasoning: None,
                 mode: None,
+                permission_mode: Default::default(),
                 compression_enabled: false,
                 force_fresh_handoff: false,
             },

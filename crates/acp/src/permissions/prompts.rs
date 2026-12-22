@@ -20,6 +20,7 @@ use serde_json::Value;
 
 use super::denial::PolicyDenial;
 use super::mediation::requires_permission_audit;
+use super::session_grants::GrantKey;
 use super::{PERMISSION_PROMPT_TIMEOUT, WorkspacePermissionManager};
 
 impl WorkspacePermissionManager {
@@ -30,6 +31,17 @@ impl WorkspacePermissionManager {
         &self,
         req: OperationEscalation<'_>,
     ) -> Result<PermissionDecision, PolicyDenial> {
+        let generation = {
+            let grants = self.session_grants.read().await;
+            if let Some(decision) = req
+                .grant_key
+                .as_ref()
+                .and_then(|key| grants.lookup(req.session_id, req.root, key))
+            {
+                return Ok(decision);
+            }
+            grants.generation
+        };
         let seq = self.prompt_seq.fetch_add(1, Ordering::Relaxed);
         let Ok(params) = serde_json::to_value(build_escalation_request(seq, &req)) else {
             return Err(PolicyDenial::approval_unavailable());
@@ -48,22 +60,37 @@ impl WorkspacePermissionManager {
             Err(_) => return Err(PolicyDenial::approval_unavailable()),
         };
 
-        let decision =
+        let (decision, for_session) =
             parse_escalation_decision(raw_resp).ok_or_else(PolicyDenial::approval_unavailable)?;
-        self.record_escalation_audit(&req, decision).await
+        if for_session && req.grant_key.is_none() {
+            return Ok(PermissionDecision::Deny);
+        }
+        let decision = self
+            .record_escalation_audit(&req, decision, for_session)
+            .await?;
+        if for_session && let Some(key) = req.grant_key {
+            let mut grants = self.session_grants.write().await;
+            if grants.generation != generation {
+                return Ok(PermissionDecision::Deny);
+            }
+            grants.insert(req.session_id.clone(), req.root.clone(), key, decision);
+        }
+        Ok(decision)
     }
 
     async fn record_escalation_audit(
         &self,
         req: &OperationEscalation<'_>,
         decision: PermissionDecision,
+        for_session: bool,
     ) -> Result<PermissionDecision, PolicyDenial> {
         let audited = self
             .record_audit(PermissionAuditRecord {
                 audit_id: None,
                 workspace_root: req.root.clone(),
                 action: format!(
-                    "escalation:{}:{}",
+                    "escalation{}:{}:{}",
+                    if for_session { "_session" } else { "" },
                     req.runtime_id.as_str(),
                     short_op_label(req.operation)
                 ),
@@ -72,9 +99,10 @@ impl WorkspacePermissionManager {
             })
             .await;
 
-        if decision == PermissionDecision::Allow
-            && !audited
-            && requires_permission_audit(req.operation, req.category)
+        if !audited
+            && (for_session
+                || decision == PermissionDecision::Allow
+                    && requires_permission_audit(req.operation, req.category))
         {
             Err(PolicyDenial::audit_unavailable())
         } else {
@@ -100,12 +128,12 @@ fn build_escalation_request(seq: u64, req: &OperationEscalation<'_>) -> RequestP
     RequestPermissionRequest::new(
         AcpSessionId::new(req.session_id.as_str()),
         tool_call,
-        escalation_options(),
+        escalation_options(req.grant_key.as_ref()),
     )
 }
 
-fn escalation_options() -> Vec<PermissionOption> {
-    vec![
+fn escalation_options(key: Option<&GrantKey>) -> Vec<PermissionOption> {
+    let mut options = vec![
         PermissionOption::new(
             PermissionOptionId::new("allow_once"),
             "Allow this operation once",
@@ -116,18 +144,45 @@ fn escalation_options() -> Vec<PermissionOption> {
             "Deny",
             PermissionOptionKind::RejectOnce,
         ),
-    ]
+    ];
+    if let Some(key) = key {
+        let scope = match key {
+            GrantKey::ExactCommand(..) => "this exact command".to_owned(),
+            GrantKey::CommandPrefix(program, subcommand) => format!("'{program} {subcommand} …'"),
+            GrantKey::WorkspaceWriteDir(dir) => format!(
+                "edits in '{}'",
+                escape_for_prompt_title(&if dir.as_os_str().is_empty() {
+                    ".".to_owned()
+                } else {
+                    dir.display().to_string()
+                })
+            ),
+        };
+        options.push(PermissionOption::new(
+            PermissionOptionId::new("allow_session"),
+            format!("Allow {scope} for this session"),
+            PermissionOptionKind::AllowAlways,
+        ));
+        options.push(PermissionOption::new(
+            PermissionOptionId::new("deny_session"),
+            "Deny for this session",
+            PermissionOptionKind::RejectAlways,
+        ));
+    }
+    options
 }
 
 /// Returns `None` when the client answer does not follow the protocol.
-fn parse_escalation_decision(raw_resp: Value) -> Option<PermissionDecision> {
+fn parse_escalation_decision(raw_resp: Value) -> Option<(PermissionDecision, bool)> {
     let parsed = serde_json::from_value::<RequestPermissionResponse>(raw_resp).ok()?;
     Some(match parsed.outcome {
         RequestPermissionOutcome::Selected(sel) => match sel.option_id.0.as_ref() {
-            "allow_once" | "allow_always" => PermissionDecision::Allow,
-            _ => PermissionDecision::Deny,
+            "allow_once" => (PermissionDecision::Allow, false),
+            "allow_session" => (PermissionDecision::Allow, true),
+            "deny_session" => (PermissionDecision::Deny, true),
+            _ => (PermissionDecision::Deny, false),
         },
-        RequestPermissionOutcome::Cancelled | _ => PermissionDecision::Deny,
+        RequestPermissionOutcome::Cancelled | _ => (PermissionDecision::Deny, false),
     })
 }
 
@@ -269,6 +324,7 @@ pub(super) struct OperationEscalation<'a> {
     pub(super) operation: &'a OperationKind,
     pub(super) category: OperationCategory,
     pub(super) reason: &'a str,
+    pub(super) grant_key: Option<GrantKey>,
     pub(super) unicode_warning: Option<&'a str>,
 }
 

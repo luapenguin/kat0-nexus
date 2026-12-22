@@ -63,3 +63,33 @@ experimental generado por el binario local. Las pruebas deterministas cubren el
 despacho por alias del broker y metadatos de aprobación. Queda pendiente S7,
 la comprobación con una cuenta real de que Codex emite
 `_meta.codex_approval_kind = "mcp_tool_call"` al invocar `nexus_search_tools`.
+
+## Etapa 1. Broker y permisos interactivos
+
+### C-2 con Claude Code
+
+Validado con cuenta real en Claude Code 2.1.353 mediante:
+
+```sh
+cargo test --locked -p kat0-nexus-acp --test contracts real_claude_auto_broker_and_sandboxed_bash -- --ignored
+```
+
+La primera ejecución reveló que sin `--permission-prompt-tool stdio` Claude
+auto-denegaba las reglas `ask` sin emitir `can_use_tool`. Al añadir
+`--permission-prompt-tool stdio` junto a `--permission-prompts host`, el contrato
+autenticado pasó en verde (`nexus_search_tools` vía broker SDK y `Bash` sandboxed
+con marcador `kat0-bearer-absent`).
+
+### S6 y S8 con Codex
+
+Validados con cuenta real en Codex CLI 0.179.0 en workspaces descartables:
+
+- **S6 (positivo):** el turno 1 con `sandboxPolicy = { type: "readOnly",
+  networkAccess: false }` emitió `item/fileChange/requestApproval` antes de
+  escribir; el turno 2 en el mismo hilo restaurando explícitamente
+  `workspaceWrite` recuperó el comportamiento base sin callback. Implementado en
+  `crates/runtimes/src/adapters/codex.rs` y `codex/launch.rs`.
+- **S8 (fuga confirmada y mitigada):** sin filtro, el shell de Codex reportó
+  `kat0-codex-bearer-present` para `KAT0_NEXUS_MCP_SESSION_TOKEN` (solo presencia,
+  sin volcar valores). Al añadir `-c shell_environment_policy.filters.<env>="exclude"`
+  en `codex/launch.rs`, la re-ejecución devolvió `kat0-codex-bearer-absent`.

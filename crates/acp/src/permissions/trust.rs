@@ -133,7 +133,9 @@ impl WorkspacePermissionManager {
             let mut guard = self.session_trusts.write().await;
             guard.retain(|(sid, _), _| sid != session_id);
         }
+        self.session_grants.write().await.revoke_session(session_id);
         self.session_roots.write().await.remove(session_id);
+        self.session_modes.write().await.remove(session_id);
         self.session_parents.write().await.remove(session_id);
         self.revoke_step_outputs(session_id).await;
     }
@@ -144,6 +146,7 @@ impl WorkspacePermissionManager {
         root: &CanonicalWorkspaceRoot,
     ) -> Result<bool, CoreError> {
         let mut removed_any = false;
+        self.session_grants.write().await.revoke_workspace(root);
         {
             let mut guard = self.session_trusts.write().await;
             let before = guard.len();
@@ -156,6 +159,7 @@ impl WorkspacePermissionManager {
             .store
             .revoke_workspace_trust(root.clone(), now_epoch_ms())
             .await?;
+        self.session_grants.write().await.revoke_workspace(root);
         if persisted_removed {
             removed_any = true;
         }

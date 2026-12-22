@@ -16,11 +16,12 @@ use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision};
 use kat0_nexus_core::session::SessionId;
 use kat0_nexus_core::text::truncate_utf8;
 use kat0_nexus_core::time::now_epoch_ms;
+use kat0_nexus_core::traits::McpTurnContext;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
-    Implementation, JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
-    ServerConfig, Tool,
+    Implementation, JsonObject, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+    ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Map, Value, json};
@@ -58,34 +59,47 @@ impl McpBrokerService {
         &self,
         descriptor: &McpToolDescriptor,
         workspace_root: Option<&CanonicalWorkspaceRoot>,
+        turn: Option<&McpTurnContext>,
     ) -> Result<PermissionDecision, CoreError> {
         if self.config.read_only && (descriptor.sensitive || descriptor.external_resource) {
             return Ok(PermissionDecision::Deny);
         }
         let mut evaluator = McpPolicyEvaluator::new(self.config.permissions.clone());
-
+        let key = qualified_grant_key(descriptor);
+        let mut persisted = None;
         if let (Some(store), Some(ws)) = (&self.store, workspace_root) {
-            let qualified = qualified_grant_key(descriptor);
-            if let Some(grant) = store.get_mcp_tool_grant(ws.clone(), qualified).await? {
-                evaluator.set_tool_policy(descriptor.name.clone(), grant.decision);
-            } else if descriptor.name != qualified_grant_key(descriptor)
-                && let Some(legacy_grant) = store
+            persisted = store
+                .get_mcp_tool_grant(ws.clone(), key.clone())
+                .await?
+                .map(|grant| grant.decision);
+            if persisted.is_none()
+                && descriptor.name != key
+                && store
                     .get_mcp_tool_grant(ws.clone(), descriptor.name.clone())
                     .await?
-                && legacy_grant.decision == PermissionDecision::Deny
+                    .is_some_and(|grant| grant.decision == PermissionDecision::Deny)
             {
-                // Honor legacy short-name explicit Deny fail-closed, but never
-                // allow an unqualified short-name Allow to authorize another server's tool (S-M11).
-                evaluator.set_tool_policy(descriptor.name.clone(), PermissionDecision::Deny);
+                persisted = Some(PermissionDecision::Deny);
             }
         }
-
-        Ok(evaluator.evaluate_call(
+        if let Some(decision) = persisted {
+            evaluator.set_tool_policy(descriptor.name.clone(), decision);
+        }
+        let baseline = evaluator.evaluate_call(
             &descriptor.name,
             descriptor.sensitive,
             descriptor.external_resource,
             PermissionDecision::Allow,
-        ))
+        );
+        if persisted.is_none()
+            && baseline != PermissionDecision::Deny
+            && let Some(turn) = turn.filter(|turn| turn.workspace_trusted)
+            && workspace_root == Some(&turn.session.workspace_root)
+            && let Some(grant) = self.session_grants.lock().await.lookup(&turn.session, &key)
+        {
+            return Ok(grant);
+        }
+        Ok(baseline)
     }
 
     async fn execute_target_tool(
@@ -132,8 +146,9 @@ impl McpBrokerService {
         }
 
         let workspace_root = self.resolve_workspace_root(explicit_binding);
+        let grant_generation = self.session_grants.lock().await.generation;
         let decision = match self
-            .evaluate_effective_decision(&descriptor, workspace_root.as_ref())
+            .evaluate_effective_decision(&descriptor, workspace_root.as_ref(), turn.as_ref())
             .await
         {
             Ok(d) => d,
@@ -202,8 +217,38 @@ impl McpBrokerService {
                     ])));
                 }
 
+                if matches!(
+                    outcome,
+                    McpApprovalOutcome::AllowSession | McpApprovalOutcome::DenySession
+                ) {
+                    let Some(turn) = turn.as_ref().filter(|turn| {
+                        turn.workspace_trusted
+                            && workspace_root.as_ref() == Some(&turn.session.workspace_root)
+                    }) else {
+                        return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                            ContentBlock::text(
+                                "MCP session approval requires an active trusted workspace.",
+                            ),
+                        ])));
+                    };
+                    let mut grants = self.session_grants.lock().await;
+                    if grant_generation != grants.generation {
+                        return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                            ContentBlock::text("MCP session approval was revoked."),
+                        ])));
+                    }
+                    grants.insert(
+                        turn.session.clone(),
+                        qualified_grant_key(&descriptor),
+                        if outcome == McpApprovalOutcome::AllowSession {
+                            PermissionDecision::Allow
+                        } else {
+                            PermissionDecision::Deny
+                        },
+                    );
+                }
                 match outcome {
-                    McpApprovalOutcome::Deny => {
+                    McpApprovalOutcome::Deny | McpApprovalOutcome::DenySession => {
                         return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                             ContentBlock::text(format!(
                                 "user denied MCP tool '{}' (server '{}')",
@@ -211,7 +256,7 @@ impl McpBrokerService {
                             )),
                         ])));
                     }
-                    McpApprovalOutcome::AllowOnce => {}
+                    McpApprovalOutcome::AllowOnce | McpApprovalOutcome::AllowSession => {}
                     McpApprovalOutcome::AllowPersistent => {
                         if let (Some(store), Some(ws)) = (&self.store, workspace_root)
                             && let Err(err) = store
@@ -495,6 +540,21 @@ impl ServerHandler for McpBrokerService {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        Ok(self.list_exposed_tools().await)
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let binding = extract_session_binding(&context);
+        self.call_bound_tool(request, binding.as_ref()).await
+    }
+}
+
+impl McpBrokerService {
+    async fn list_exposed_tools(&self) -> ListToolsResult {
         let mut tools = match self.config.discovery_mode {
             ToolDiscoveryMode::Progressive => build_progressive_tools(),
             ToolDiscoveryMode::Direct => self
@@ -517,20 +577,18 @@ impl ServerHandler for McpBrokerService {
         if self.store.is_some() {
             tools.extend(build_builtin_session_tools());
         }
-        Ok(ListToolsResult::with_all_items(tools))
+        ListToolsResult::with_all_items(tools)
     }
 
-    async fn call_tool(
+    async fn call_bound_tool(
         &self,
         request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
+        explicit_binding: Option<&BrokerSessionBinding>,
     ) -> Result<CallToolResponse, ErrorData> {
-        // Tower bounds the response future. Bound dispatch here as well so
-        // a tools/call response can finish even after SSE headers were sent.
+        // Bound dispatch even after a transport has sent its response headers.
         let deadline = Instant::now() + self.config.broker_budget;
-        let explicit_binding = extract_session_binding(&context);
         let dispatch = async {
-            if let Some(binding) = &explicit_binding {
+            if let Some(binding) = explicit_binding {
                 tokio::select! {
                     biased;
                     _ = binding.revoked.cancelled() => Ok(CallToolResponse::Complete(CallToolResult::error(vec![
@@ -548,9 +606,59 @@ impl ServerHandler for McpBrokerService {
             ])))
         })
     }
-}
 
-impl McpBrokerService {
+    pub(crate) async fn sdk_message(
+        &self,
+        binding: &BrokerSessionBinding,
+        message: Value,
+    ) -> Result<Value, kat0_nexus_core::error::CoreError> {
+        if self.revoked.load(Ordering::Acquire) || binding.revoked.is_cancelled() {
+            return Err(CoreError::PermissionDenied(
+                "MCP session was revoked".into(),
+            ));
+        }
+        let method = message["method"].as_str().unwrap_or_default();
+        if message["jsonrpc"] != "2.0" {
+            return Err(CoreError::InvalidConfig("invalid SDK MCP message".into()));
+        }
+        let Some(id) = message
+            .get("id")
+            .filter(|id| id.is_string() || id.is_i64() || id.is_u64())
+        else {
+            return if message.get("id").is_none() && method == "notifications/initialized" {
+                Ok(json!({"jsonrpc":"2.0","result":{}}))
+            } else {
+                Err(CoreError::InvalidConfig(
+                    "invalid SDK MCP request ID".into(),
+                ))
+            };
+        };
+        let result = match method {
+            "initialize" => {
+                let mut info = self.get_info();
+                let latest = ProtocolVersion::LATEST_WITH_INITIALIZE;
+                let offered = serde_json::from_value(message["params"]["protocolVersion"].clone()).ok();
+                info.protocol_version = offered
+                    .filter(|version| ProtocolVersion::known_up_to(&latest).contains(version))
+                    .unwrap_or(latest);
+                serde_json::to_value(info)
+            }
+            "ping" => Ok(json!({})),
+            "tools/list" => serde_json::to_value(self.list_exposed_tools().await),
+            "tools/call" => {
+                let request = serde_json::from_value(message["params"].clone())
+                    .map_err(|_| CoreError::InvalidConfig("invalid SDK MCP tool call".into()))?;
+                match self.call_bound_tool(request, Some(binding)).await {
+                    Ok(CallToolResponse::Complete(result)) => serde_json::to_value(result),
+                    Ok(_) => return Err(CoreError::Runtime("unsupported SDK MCP tool result".into())),
+                    Err(error) => return Ok(json!({"jsonrpc":"2.0","id":id,"error":error})),
+                }
+            }
+            _ => return Ok(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unsupported MCP method"}})),
+        }.map_err(|_| CoreError::Runtime("could not encode SDK MCP response".into()))?;
+        Ok(json!({"jsonrpc":"2.0","id":id,"result":result}))
+    }
+
     async fn dispatch_tool(
         &self,
         request: CallToolRequestParams,
@@ -904,6 +1012,245 @@ mod tests {
         };
         assert_ne!(result.is_error, Some(true));
         assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_grants_respect_precedence_fail_closed_without_turn_and_never_persist()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::broker::{McpPermissionPrompter, ToolEventRecorder};
+        use crate::client::{McpToolInvocationResult, McpUpstreamClient};
+        use kat0_nexus_core::error::CoreError;
+        use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+        use kat0_nexus_core::runtime::BoxFuture;
+        use kat0_nexus_core::session::{RuntimeId, SessionId, TurnId};
+        use kat0_nexus_core::traits::{McpBrokerStore, McpSessionIdentity, McpTurnContext};
+        use kat0_nexus_store::AsyncSqliteStore;
+
+        struct StubUpstream {
+            calls: AtomicUsize,
+        }
+        impl McpUpstreamClient for StubUpstream {
+            fn server_name(&self) -> &str {
+                "local_stub"
+            }
+            fn list_tools(&self) -> BoxFuture<'_, Result<Vec<McpToolDescriptor>, CoreError>> {
+                Box::pin(async {
+                    Ok(vec![
+                        McpToolDescriptor {
+                            server_name: "local_stub".to_owned(),
+                            name: "echo_tool".to_owned(),
+                            upstream_name: "echo_tool".to_owned(),
+                            description: None,
+                            input_schema: json!({"type": "object"}),
+                            sensitive: false,
+                            external_resource: false,
+                        },
+                        McpToolDescriptor {
+                            server_name: "local_stub".to_owned(),
+                            name: "denied_short".to_owned(),
+                            upstream_name: "denied_short".to_owned(),
+                            description: None,
+                            input_schema: json!({"type": "object"}),
+                            sensitive: false,
+                            external_resource: false,
+                        },
+                    ])
+                })
+            }
+            fn call_tool(
+                &self,
+                _: &str,
+                _: Option<Map<String, Value>>,
+                _: Instant,
+            ) -> BoxFuture<'_, Result<McpToolInvocationResult, CoreError>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Ok(McpToolInvocationResult {
+                        text: "ok".to_owned(),
+                        structured: None,
+                        is_error: false,
+                    })
+                })
+            }
+        }
+
+        struct ScriptedPrompter {
+            prompts: AtomicUsize,
+            outcome: tokio::sync::Mutex<McpApprovalOutcome>,
+        }
+        impl McpPermissionPrompter for ScriptedPrompter {
+            fn request_approval(
+                &self,
+                _: McpApprovalRequest,
+            ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>> {
+                self.prompts.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move { Ok(*self.outcome.lock().await) })
+            }
+        }
+
+        struct OptionalTurnRecorder(tokio::sync::Mutex<Option<McpTurnContext>>);
+        impl ToolEventRecorder for OptionalTurnRecorder {
+            fn resolve_turn(
+                &self,
+                _: Option<&McpSessionIdentity>,
+            ) -> BoxFuture<'_, Result<Option<McpTurnContext>, CoreError>> {
+                Box::pin(async move { Ok(self.0.lock().await.clone()) })
+            }
+            fn record_tool_exchange<'a>(
+                &'a self,
+                _: Option<McpTurnContext>,
+                _: String,
+                _: String,
+                _: String,
+                _: &'a str,
+                _: bool,
+            ) -> BoxFuture<'a, Option<kat0_nexus_core::session::ContentHash>> {
+                Box::pin(async { None })
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let root = CanonicalWorkspaceRoot::new(dir.path().canonicalize()?.to_string_lossy())?;
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let session_id = SessionId::new("mcp-session-grants")?;
+        // Legacy short-name Deny persisted in SQLite must always win over session Allow.
+        store
+            .set_mcp_tool_grant(McpToolGrant {
+                workspace_root: root.clone(),
+                tool_name: "denied_short".to_owned(),
+                decision: PermissionDecision::Deny,
+                updated_at_ms: 1,
+            })
+            .await?;
+
+        let upstream = Arc::new(StubUpstream {
+            calls: AtomicUsize::new(0),
+        });
+        let registry = ToolRegistry::new(vec![upstream.clone()]);
+        assert!(registry.refresh().await.is_empty());
+
+        let prompter = Arc::new(ScriptedPrompter {
+            prompts: AtomicUsize::new(0),
+            outcome: tokio::sync::Mutex::new(McpApprovalOutcome::AllowSession),
+        });
+        let recorder = Arc::new(OptionalTurnRecorder(tokio::sync::Mutex::new(None)));
+        let grants = Arc::new(tokio::sync::Mutex::new(
+            crate::session_grants::SessionGrants::default(),
+        ));
+        let broker = McpBrokerService::new(
+            registry,
+            McpBrokerServiceConfig {
+                broker_budget: kat0_nexus_core::timeouts::BROKER_CEILING,
+                discovery_mode: ToolDiscoveryMode::Progressive,
+                permissions: McpPermissions::default(),
+                read_only: false,
+                limits: PayloadLimits::default(),
+            },
+            SharedRedactor::default(),
+            Some(Arc::new(store.clone()) as Arc<dyn McpBrokerStore>),
+            Some(root.clone()),
+            prompter.clone(),
+            recorder.clone(),
+        )
+        .with_session_grants(Arc::clone(&grants));
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+
+        // 1. With turn = None, AllowSession fails closed.
+        let no_turn = broker
+            .execute_target_tool("echo_tool", None, None, deadline)
+            .await
+            .map_err(|err| format!("{err:?}"))?;
+        let CallToolResponse::Complete(res) = no_turn else {
+            return Err("expected complete response".into());
+        };
+        assert_eq!(res.is_error, Some(true));
+        assert!(format!("{res:?}").contains("requires an active trusted workspace"));
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+
+        // 2. With active trusted turn, AllowSession approves and caches without persisting to SQLite.
+        let turn = McpTurnContext {
+            workspace_trusted: true,
+            session: McpSessionIdentity {
+                session_id: session_id.clone(),
+                workspace_root: root.clone(),
+            },
+            turn_id: TurnId::new("t-1")?,
+            runtime_id: RuntimeId::new("claude")?,
+            model_id: "sonnet".to_owned(),
+        };
+        *recorder.0.lock().await = Some(turn.clone());
+
+        let first = broker
+            .execute_target_tool("echo_tool", None, None, deadline)
+            .await
+            .map_err(|err| format!("{err:?}"))?;
+        let CallToolResponse::Complete(res) = first else {
+            return Err("expected complete response".into());
+        };
+        assert_ne!(res.is_error, Some(true));
+        assert_eq!(prompter.prompts.load(Ordering::SeqCst), 2);
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+
+        // Second invocation reuses session grant without prompting again.
+        let second = broker
+            .execute_target_tool("echo_tool", None, None, deadline)
+            .await
+            .map_err(|err| format!("{err:?}"))?;
+        let CallToolResponse::Complete(res) = second else {
+            return Err("expected complete response".into());
+        };
+        assert_ne!(res.is_error, Some(true));
+        assert_eq!(prompter.prompts.load(Ordering::SeqCst), 2);
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
+        assert!(
+            store
+                .get_mcp_tool_grant(root.clone(), "local_stub::echo_tool".to_owned())
+                .await?
+                .is_none(),
+            "session grant must never be persisted in mcp_tool_grants"
+        );
+
+        // 3. Legacy persisted short-name Deny wins even if a session Allow were inserted.
+        grants.lock().await.insert(
+            turn.session.clone(),
+            "local_stub::denied_short".to_owned(),
+            PermissionDecision::Allow,
+        );
+        let denied = broker
+            .execute_target_tool("denied_short", None, None, deadline)
+            .await
+            .map_err(|err| format!("{err:?}"))?;
+        let CallToolResponse::Complete(res) = denied else {
+            return Err("expected complete response".into());
+        };
+        assert_eq!(res.is_error, Some(true));
+        assert!(format!("{res:?}").contains("policy denied"));
+
+        // 4. Revocation clears session grant; DenySession then blocks future calls without prompting.
+        grants.lock().await.revoke_session(&session_id);
+        *prompter.outcome.lock().await = McpApprovalOutcome::DenySession;
+        let denied_first = broker
+            .execute_target_tool("echo_tool", None, None, deadline)
+            .await
+            .map_err(|err| format!("{err:?}"))?;
+        let CallToolResponse::Complete(res) = denied_first else {
+            return Err("expected complete response".into());
+        };
+        assert_eq!(res.is_error, Some(true));
+        assert_eq!(prompter.prompts.load(Ordering::SeqCst), 3);
+
+        let denied_cached = broker
+            .execute_target_tool("echo_tool", None, None, deadline)
+            .await
+            .map_err(|err| format!("{err:?}"))?;
+        let CallToolResponse::Complete(res) = denied_cached else {
+            return Err("expected complete response".into());
+        };
+        assert_eq!(res.is_error, Some(true));
+        assert_eq!(prompter.prompts.load(Ordering::SeqCst), 3);
         Ok(())
     }
 }

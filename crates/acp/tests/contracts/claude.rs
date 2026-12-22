@@ -301,10 +301,22 @@ async fn claude_scoped_mcp_bearers_and_permission_routes()
     std::fs::write(&upstream_credential, "synthetic-upstream-only")?;
     std::fs::set_permissions(&upstream_credential, std::fs::Permissions::from_mode(0o600))?;
 
-    for (mode, prompt, expected_dialogs) in [
-        (McpAccessMode::LocalBroker, "fixture-claude-mcp-broker", 0),
+    for (mode, transport, prompt, expected_dialogs) in [
+        (
+            McpAccessMode::LocalBroker,
+            "auto",
+            "fixture-claude-mcp-sdk",
+            1,
+        ),
+        (
+            McpAccessMode::LocalBroker,
+            "http",
+            "fixture-claude-mcp-broker",
+            0,
+        ),
         (
             McpAccessMode::LocalIndividual,
+            "auto",
             "fixture-claude-mcp-individual",
             1,
         ),
@@ -325,6 +337,7 @@ async fn claude_scoped_mcp_bearers_and_permission_routes()
             .ok_or("Claude defaults missing")?
             .command = executable.to_string_lossy().into_owned();
         config.mcp.access_mode = mode;
+        config.mcp.broker.transport = transport.into();
         config.mcp.auto_discover = false;
         config.permissions.mcp.unknown_tool = PermissionDecision::Ask;
         config.permissions.mcp.sensitive_operation = PermissionDecision::Ask;
@@ -353,7 +366,12 @@ async fn claude_scoped_mcp_bearers_and_permission_routes()
                 },
             )?;
         let mut client = FakeAcpClient::connect(server, ClientProfile::MinimalV1)
-            .with_server_request_responder(Box::new(|method, _| match method {
+            .with_server_request_responder(Box::new(move |method, _| match method {
+                "session/request_permission"
+                    if transport == "auto" && mode == McpAccessMode::LocalBroker =>
+                {
+                    Ok(json!({"outcome":{"outcome":"selected","optionId":"allow_once"}}))
+                }
                 "session/request_permission" => Ok(json!({"outcome":{"outcome":"cancelled"}})),
                 _ => Err((-32601, "unsupported MCP fixture request".into())),
             }));
@@ -464,5 +482,90 @@ async fn claude_read_only_profile_denies_webfetch_and_mutating_bash()
         0
     );
     client.close_and_join().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires authenticated Claude Code and may consume account quota"]
+async fn real_claude_auto_broker_and_sandboxed_bash()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    const COMMAND: &str = "if compgen -A variable KAT0_NEXUS_MCP_SESSION_TOKEN >/dev/null; then printf '%s\\n' kat0-bearer-present; else printf '%s\\n' kat0-bearer-absent; fi";
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().canonicalize()?;
+    let workspace = CanonicalWorkspaceRoot::new(path.to_string_lossy())?;
+    let mut config = NexusConfig::default();
+    config.agents.retain(|name, _| name == "claude");
+    config.orchestrator.default_agent = "claude".into();
+    config.mcp.auto_discover = false;
+    // The broker starts, but discovery does not contact the placeholder upstream.
+    config.mcp.servers.insert(
+        "fixture".into(),
+        serde_json::from_value(
+            json!({"transport":"streamable-http","url":"http://127.0.0.1:1/mcp"}),
+        )?,
+    );
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    store
+        .set_workspace_trust(workspace, TrustScope::Persistent, 1)
+        .await?;
+    let redactor = SecretRedactor::new();
+    let tracer = WireTracer::new(false, 4096, redactor.clone())?;
+    let registry = AgentRegistry::from_config(&config, tracer.clone(), None)?;
+    let server = AcpServer::new(config, store, registry, redactor, tracer);
+    let mut client = FakeAcpClient::connect(server, ClientProfile::MinimalV1)
+        .with_server_request_responder(Box::new(|method, params| {
+            if method != "session/request_permission" {
+                return Err((-32601, "unsupported probe request".into()));
+            }
+            let option = if params["toolCall"]["rawInput"]["command"] == COMMAND {
+                "allow_once"
+            } else {
+                "reject_once"
+            };
+            Ok(json!({"outcome":{"outcome":"selected","optionId":option}}))
+        }));
+    assert!(client.initialize().await?["error"].is_null());
+    let created = client.session_new(&path, json!([])).await?;
+    let session = created["result"]["sessionId"]
+        .as_str()
+        .ok_or("Claude session unavailable")?;
+    let prompt = format!(
+        "Run this local verification in one turn. First call the MCP tool nexus_search_tools with query kat0-probe-no-match. Then call Bash with this exact command: {COMMAND}. Do not use other tools or modify any files."
+    );
+    let turn = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId":session, "prompt":[{"type":"text","text":prompt}]
+            }),
+        )
+        .await?;
+    let (response, frames) = client
+        .read_until_response(turn, std::time::Duration::from_secs(120))
+        .await?;
+    client.close_and_join().await?;
+    assert_eq!(
+        response["result"]["stopReason"], "end_turn",
+        "Claude probe did not complete"
+    );
+    let mut broker_completed = false;
+    let mut bash_completed = false;
+    for update in frames.iter().map(|frame| &frame["params"]["update"]) {
+        if update["sessionUpdate"] != "tool_call_update" || update["status"] != "completed" {
+            continue;
+        }
+        let content = update["content"].to_string();
+        assert!(
+            !content.contains("kat0-bearer-present"),
+            "Claude Bash inherited a broker variable"
+        );
+        bash_completed |= content.contains("kat0-bearer-absent");
+        broker_completed |=
+            content.contains("untrusted_mcp_tool_output") && content.contains("nexus_search_tools");
+    }
+    assert!(
+        bash_completed && broker_completed,
+        "inconclusive: missing successful Bash or MCP tool output"
+    );
     Ok(())
 }

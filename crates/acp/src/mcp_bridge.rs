@@ -17,7 +17,9 @@ use agent_client_protocol::v1::schema::{
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::jsonrpc::{JsonRpcError, build_notification, build_request};
 use kat0_nexus_core::mcp::format_untrusted_mcp_output;
-use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, PermissionAuditRecord};
+use kat0_nexus_core::permissions::{
+    CanonicalWorkspaceRoot, PermissionAuditRecord, SessionPermissionMode,
+};
 use kat0_nexus_core::redaction::{REDACT_BLOCKING_THRESHOLD_BYTES, SharedRedactor};
 use kat0_nexus_core::runtime::BoxFuture;
 use kat0_nexus_core::session::{ContentHash, Criticality, EventKind};
@@ -174,14 +176,20 @@ pub(crate) struct AcpMcpPrompter {
     rpc: Arc<OutboundClientRpc>,
     call_seq: AtomicU64,
     permission_prompt_cap: Duration,
+    state: Weak<ServerState>,
 }
 
 impl AcpMcpPrompter {
-    pub(crate) fn new(rpc: Arc<OutboundClientRpc>, permission_prompt_cap: Duration) -> Self {
+    pub(crate) fn new(
+        rpc: Arc<OutboundClientRpc>,
+        permission_prompt_cap: Duration,
+        state: Weak<ServerState>,
+    ) -> Self {
         Self {
             rpc,
             call_seq: AtomicU64::new(1),
             permission_prompt_cap,
+            state,
         }
     }
 }
@@ -196,6 +204,22 @@ impl McpPermissionPrompter for AcpMcpPrompter {
                 return Ok(McpApprovalOutcome::Deny);
             };
 
+            let Some(state) = self.state.upgrade() else {
+                return Ok(McpApprovalOutcome::Deny);
+            };
+            let can_grant_session = {
+                let sessions = state.sessions.lock().await;
+                let Some(session) = sessions.get(&turn.session.session_id) else {
+                    return Ok(McpApprovalOutcome::Deny);
+                };
+                if session.selection.permission_mode == SessionPermissionMode::DontAsk {
+                    return Ok(McpApprovalOutcome::Deny);
+                }
+                session.parent_session_id.is_none()
+                    && turn.workspace_trusted
+                    && request.workspace_root.as_ref() == Some(&turn.session.workspace_root)
+            };
+
             let seq = self.call_seq.fetch_add(1, Ordering::Relaxed);
             let title = format!(
                 "MCP tool '{}' (local server '{}')",
@@ -208,7 +232,7 @@ impl McpPermissionPrompter for AcpMcpPrompter {
                 .raw_input(Value::String(request.redacted_arguments));
             let tool_call = ToolCallUpdate::new(ToolCallId::new(format!("mcp-call-{seq}")), fields);
 
-            let options = vec![
+            let mut options = vec![
                 PermissionOption::new(
                     PermissionOptionId::new("allow_once"),
                     "Allow once",
@@ -225,6 +249,21 @@ impl McpPermissionPrompter for AcpMcpPrompter {
                     PermissionOptionKind::RejectOnce,
                 ),
             ];
+
+            if can_grant_session {
+                options.extend([
+                    PermissionOption::new(
+                        PermissionOptionId::new("allow_session"),
+                        "Allow for this session",
+                        PermissionOptionKind::AllowAlways,
+                    ),
+                    PermissionOption::new(
+                        PermissionOptionId::new("deny_session"),
+                        "Deny for this session",
+                        PermissionOptionKind::RejectAlways,
+                    ),
+                ]);
+            }
 
             let acp_req = RequestPermissionRequest::new(
                 AcpSessionId::new(turn.session.session_id.as_str()),
@@ -264,6 +303,8 @@ impl McpPermissionPrompter for AcpMcpPrompter {
                 RequestPermissionOutcome::Selected(sel) => match sel.option_id.0.as_ref() {
                     "allow_always" => McpApprovalOutcome::AllowPersistent,
                     "allow_once" => McpApprovalOutcome::AllowOnce,
+                    "allow_session" if can_grant_session => McpApprovalOutcome::AllowSession,
+                    "deny_session" if can_grant_session => McpApprovalOutcome::DenySession,
                     _ => McpApprovalOutcome::Deny,
                 },
                 RequestPermissionOutcome::Cancelled | _ => McpApprovalOutcome::Deny,

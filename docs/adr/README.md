@@ -16,3 +16,4 @@ Registro vivo de decisiones arquitectónicas relevantes del proyecto.
 | [ADR-0010](0010-despacho-acp-ordenado.md) | Despacho ACP ordenado y cierre acotado | Aceptada |
 | [ADR-0011](0011-runtime-claude-code-stdio.md) | Runtime Claude Code por STDIO | Aceptada |
 | [ADR-0012](0012-pipeline-redaccion-limite-spill.md) | Redacción, límites y persistencia de salidas | Aceptada |
+| [ADR-0013](0013-permisos-sesion-y-modos-interactivos.md) | Permisos de sesión y modos interactivos | Aceptada |

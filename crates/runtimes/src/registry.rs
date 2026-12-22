@@ -179,6 +179,7 @@ impl AgentRegistry {
                         blocked_env_vars: blocked_env_vars.clone(),
                         config_override: claude_config_override.clone(),
                         mcp_mode: config.mcp.access_mode,
+                        use_sdk_broker: config.mcp.broker.transport == "auto",
                     },
                 )),
                 RuntimeType::Acp => Arc::new(

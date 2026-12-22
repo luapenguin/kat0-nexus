@@ -284,6 +284,32 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
             .is_some()
     );
 
+    let sdk_session = SessionId::new("sdk-session")?;
+    broker_mgr
+        .injections_for_session(sdk_session.clone(), workspace_b.clone())
+        .await?;
+    let sdk_identity = kat0_nexus_core::traits::McpSessionIdentity {
+        session_id: sdk_session.clone(),
+        workspace_root: workspace_b.clone(),
+    };
+    let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+    let mut foreign_identity = sdk_identity.clone();
+    foreign_identity.workspace_root = CanonicalWorkspaceRoot::new("/other-sdk-workspace")?;
+    assert!(
+        broker_mgr
+            .sdk_message(foreign_identity, list.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        broker_mgr
+            .sdk_message(sdk_identity.clone(), list.clone())
+            .await?["result"]["tools"]
+            .is_array()
+    );
+    broker_mgr.revoke_session(&sdk_session).await;
+    assert!(broker_mgr.sdk_message(sdk_identity, list).await.is_err());
+
     let baseline = redactor.ephemeral_token_count();
     for i in 0..50 {
         let session = SessionId::new(format!("cycle-{i}"))?;

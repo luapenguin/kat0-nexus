@@ -11,6 +11,7 @@ use agent_client_protocol::v1::schema::{
     SessionConfigValueId,
 };
 use kat0_nexus_core::capabilities::NegotiatedClientCapabilities;
+use kat0_nexus_core::permissions::SessionPermissionMode;
 use kat0_nexus_core::runtime::{ModeOption, ModelDescriptor, RuntimeCatalog};
 use kat0_nexus_core::session::RuntimeId;
 use kat0_nexus_runtimes::UnifiedCatalog;
@@ -22,6 +23,8 @@ pub(crate) const CONFIG_ID_MODEL: &str = "model";
 pub(crate) const CONFIG_ID_REASONING: &str = "reasoning";
 /// Config option ID used for native execution/collaboration mode selection.
 pub(crate) const CONFIG_ID_MODE: &str = "mode";
+/// Config option ID for local permission mediation.
+pub(crate) const CONFIG_ID_PERMISSION_MODE: &str = "nexus_permissions";
 /// Config option ID toggling lexical handoff compression for the active session.
 pub(crate) const CONFIG_ID_COMPRESSION: &str = "nexus_compression";
 /// Config option ID requesting a full clean handoff reconstruction on the next turn.
@@ -36,6 +39,8 @@ pub(crate) struct SessionSelection {
     pub(crate) reasoning: Option<String>,
     /// Selected native mode identifier for the current runtime, if supported.
     pub(crate) mode: Option<String>,
+    /// Local permission mediation mode.
+    pub(crate) permission_mode: SessionPermissionMode,
     /// Whether lexical context compression is enabled for this session.
     pub(crate) compression_enabled: bool,
     /// When `true`, forces a clean full handoff reconstruction on the next turn
@@ -66,6 +71,7 @@ impl SessionSelection {
             model: preferred,
             reasoning,
             mode,
+            permission_mode: SessionPermissionMode::Auto,
             compression_enabled: default_compression_enabled,
             force_fresh_handoff: false,
         }
@@ -96,6 +102,14 @@ impl SessionSelection {
         value: &str,
     ) -> Result<(), String> {
         match config_id {
+            CONFIG_ID_PERMISSION_MODE => {
+                self.permission_mode = SessionPermissionMode::OPTIONS
+                    .into_iter()
+                    .find(|(_, id, _)| *id == value)
+                    .map(|(mode, _, _)| mode)
+                    .ok_or("unknown session permission mode")?;
+                Ok(())
+            }
             CONFIG_ID_MODEL => {
                 let Some(found) = catalog.find_qualified(value) else {
                     return Err(format!("unknown or unavailable model '{value}'"));
@@ -312,6 +326,27 @@ pub(crate) fn build_config_options(
         }
     }
 
+    let mut current = "auto";
+    let modes = SessionPermissionMode::OPTIONS
+        .into_iter()
+        .map(|(mode, id, label)| {
+            if mode == selection.permission_mode {
+                current = id;
+            }
+            SessionConfigSelectOption::new(SessionConfigValueId::new(id), label)
+        })
+        .collect();
+    options.push(
+        SessionConfigOption::select(
+            SessionConfigId::new(CONFIG_ID_PERMISSION_MODE),
+            "Permissions",
+            SessionConfigValueId::new(current),
+            SessionConfigSelectOptions::Ungrouped(modes),
+        )
+        .description(
+            "Controls host approvals. In Ask mode, Codex downgrades its turn sandbox to read-only so workspace writes request approval.",
+        ),
+    );
     options
 }
 

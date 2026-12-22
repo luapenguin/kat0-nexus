@@ -369,6 +369,7 @@ mod tests {
                 blocked_env_vars: Vec::new(),
                 config_override: None,
                 mcp_mode: kat0_nexus_core::config::McpAccessMode::LocalBroker,
+                use_sdk_broker: false,
             },
         ))
     }
