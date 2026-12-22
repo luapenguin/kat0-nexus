@@ -203,26 +203,29 @@ impl HandoffBuilder {
         let mut hints = String::new();
         if reconstructed {
             let budget = max_tokens.saturating_sub(used).min(160);
+            let mut remaining =
+                budget.saturating_sub(Section::WorkspaceHints.reference_delimiter_tokens(nonce));
             let mut lines = Vec::new();
             let mut seen_hints = BTreeSet::new();
             for path in input.workspace_hints {
                 if emitted_active_paths.contains(path) || !seen_hints.insert(path) {
                     continue;
                 }
-                if lines.len() == 16 {
+                if lines.len() == 16 || remaining == 0 {
                     break;
                 }
                 let line = serde_json::json!({"rel_path":path})
                     .to_string()
                     .replace('<', "\\u003c")
                     .replace('>', "\\u003e");
-                lines.push(line);
-                let candidate = Section::WorkspaceHints.render(nonce, &lines);
-                if count_tokens(&candidate) <= budget {
-                    hints = candidate;
-                } else {
-                    lines.pop();
+                let cost = count_tokens(&format!("{line}\n"));
+                if cost <= remaining {
+                    lines.push(line);
+                    remaining -= cost;
                 }
+            }
+            if !lines.is_empty() {
+                hints = Section::WorkspaceHints.render(nonce, &lines);
             }
         }
         let fixed_tokens = used + count_tokens(&hints);

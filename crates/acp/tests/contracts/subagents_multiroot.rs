@@ -842,6 +842,119 @@ async fn stage6_two_hop_debug_log_permissions_ring_bound_correlation_and_zero_bl
     Ok(())
 }
 
+#[tokio::test]
+async fn stage7_two_hop_debug_log_scrubs_external_paths_end_to_end() -> TestResult<()> {
+    const EXTERNAL_PATH: &str = "/outside-workspace/e7-marker.rs";
+
+    let traces_tmp = TempDir::new()?;
+    let traces_dir = traces_tmp.path().join("traces");
+    let workspace = TempDir::new()?;
+    let canonical_ws = std::fs::canonicalize(workspace.path())?;
+    let inside_file = canonical_ws.join("src/inside.rs");
+
+    let redactor = SecretRedactor::new();
+    let debug_log = Arc::new(TwoHopDebugLog::open(traces_dir.clone(), redactor.clone())?);
+    let tracer = WireTracer::new(false, 4096, redactor.clone())?
+        .with_sink(Arc::clone(&debug_log) as Arc<dyn WireTraceSink>);
+
+    let (codex, _agy) = build_multi_runtime_adapters()?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let registry = AgentRegistry::with_adapters(
+        vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+        300,
+        Some(Arc::new(store.clone())),
+    );
+    let server = AcpServer::new(NexusConfig::default(), store, registry, redactor, tracer);
+
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    let _init = client.initialize().await?;
+    let new_resp = client.session_new(&canonical_ws, json!([])).await?;
+    let session_id = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+
+    let prompt_id = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [
+                    {
+                        "type": "text",
+                        "text": format!(
+                            "Compare {EXTERNAL_PATH} and {} with file://{EXTERNAL_PATH}",
+                            inside_file.display()
+                        )
+                    }
+                ]
+            }),
+        )
+        .await?;
+    let (prompt_resp, _) = client
+        .read_until_response(prompt_id, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert_eq!(prompt_resp["result"]["stopReason"], "end_turn");
+
+    // Also send a prompt carrying an external resource URI (rejected by workspace containment)
+    // and ensure neither the inbound frame nor an outbound fs/read_text_file frame leaks it.
+    let external_res_id = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [
+                    {
+                        "type": "resource_link",
+                        "name": "e7-marker.rs",
+                        "uri": format!("file://{EXTERNAL_PATH}")
+                    }
+                ]
+            }),
+        )
+        .await?;
+    let (_external_res_resp, _) = client
+        .read_until_response(external_res_id, DEFAULT_IO_TIMEOUT)
+        .await?;
+
+    // Also simulate a host/client fs/read_text_file frame carrying an external path.
+    debug_log.record_frame(
+        "acp",
+        WireDirection::Outbound,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "fs/read_text_file",
+            "params": {
+                "sessionId": session_id,
+                "path": EXTERNAL_PATH
+            }
+        })
+        .to_string(),
+    );
+
+    client.close_and_join().await?;
+    debug_log.flush().await;
+
+    let mut all_disk_contents = String::new();
+    for entry in std::fs::read_dir(&traces_dir)? {
+        all_disk_contents.push_str(&std::fs::read_to_string(entry?.path())?);
+    }
+    assert!(
+        !all_disk_contents.contains(EXTERNAL_PATH),
+        "external path must NEVER be persisted in --debug-log traces"
+    );
+    assert!(
+        all_disk_contents.contains("[EXTERNAL_PATH]"),
+        "expected [EXTERNAL_PATH] placeholder in --debug-log traces"
+    );
+    assert!(
+        all_disk_contents.contains(&inside_file.display().to_string()),
+        "registered workspace paths should remain readable in --debug-log traces"
+    );
+    Ok(())
+}
+
 fn validate_registry_release(agent: &Value) -> TestResult<&serde_json::Map<String, Value>> {
     let version = env!("CARGO_PKG_VERSION");
     if agent["version"] != version {

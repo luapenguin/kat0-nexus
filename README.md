@@ -4,7 +4,7 @@
 
 A session-centric, multi-provider agent orchestrator written in **Rust** (Edition 2024) for **Zed Editor** and any **ACP (Agent Client Protocol)**-compatible client.
 
-> **Status:** `v0.4.0` release — all four pillars are implemented, verified with `kat0-pipeline` and security/resilience contract tests, and packaged as a single native Rust binary with no Node.js, Python, or Go runtime dependencies in the core. Includes session permission modes and scoped session grants, Antigravity context usage forwarding, capability-gated Fast Mode and Context Window controls, and disk-verified `<active_files>` handoff maps.
+> **Status:** `v0.5.0` release — all four pillars are implemented, verified with `kat0-pipeline` and security/resilience contract tests, and packaged as a single native Rust binary with no Node.js, Python, or Go runtime dependencies in the core. Includes session permission modes and scoped session grants, Antigravity context usage forwarding, capability-gated Fast Mode and Context Window controls, disk-verified `<active_files>` handoff maps, and opt-in cross-session `<workspace_hints>` local workspace memory.
 
 ## What problem does it solve?
 
@@ -31,9 +31,13 @@ A session-centric, multi-provider agent orchestrator written in **Rust** (Editio
   - OpenCode (`opencode acp`, planned)
 - **Local MCP support (optional):** Individual local STDIO / loopback (`127.0.0.1`) Streamable HTTP MCP servers or a local centralized MCP broker.
 
-## Workspace memory (unreleased)
+## Upgrading to v0.5.0
 
-Back up the SQLite database before opening it with this build. The v12 to v13 migration runs even when memory is disabled. Restore the backup to downgrade. Both configuration versions accept the optional settings below.
+**Back up your database manually before upgrading.** Stop all instances and
+save a consistent SQLite backup. Opening the database applies the irreversible
+v12 to v13 migration even when workspace memory remains disabled. Restore the
+backup to downgrade. Configuration schema versions 1 and 2 remain supported and
+accept the optional `[context.workspace_memory]` table below:
 
 ```toml
 [context.workspace_memory]
@@ -43,7 +47,11 @@ half_life_days = 14    # 1–180
 max_tracked_files = 500 # 32–2000 per primary root
 ```
 
-Enable this to suggest files across sessions in trusted workspaces. Completed turns contribute file activity and co-access weights. Cold handoffs without a checkpoint can include up to 160 estimated tokens of verified paths in `<workspace_hints>`. Edits carry more weight than reads. Older activity and changes of Git HEAD reduce relevance.
+When enabled in trusted workspaces, completed turns record relative file
+activity and co-access weights per canonical primary root. Cold handoffs without
+a checkpoint can include up to 160 estimated tokens of disk-verified paths in
+`<workspace_hints>` without duplicating `<active_files>`. Edits carry more
+weight than reads; older activity and Git HEAD changes reduce relevance.
 
 ## Upgrading to v0.4.0
 
@@ -188,7 +196,7 @@ kat0-pipeline export-release --github --force
 kat0-pipeline export-release --github --check
 ```
 
-The [release workflow](.github/workflows/release.yml) (exported from `release.toml` and `workflows/`) publishes when a pushed tag matches the workspace version in `Cargo.toml` (for example, `v0.4.0`). Before pushing the tag, run the workflow manually on the intended release ref. It verifies and packages that ref without publishing and uploads `release-bundle`, containing all four archives, `SHA256SUMS.txt`, and `release-notes.md`. After that run passes, review the bundle and obtain explicit approval before creating and pushing the matching tag from the same commit. Keep `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md` (under a version heading such as `## [0.4.0] - YYYY-MM-DD`), `registry/kat0-nexus/agent.json`, `registry/registry.json`, and the tag in sync. The workflow runs verification before building locked binaries for Linux and macOS (x86-64 and ARM64). Every archive includes the binary, `LICENSE`, and `README.md`. Download the archives and `SHA256SUMS.txt` from the same release and run `sha256sum -c SHA256SUMS.txt --ignore-missing` to verify the archives you downloaded.
+The [release workflow](.github/workflows/release.yml) (exported from `release.toml` and `workflows/`) publishes when a pushed tag matches the workspace version in `Cargo.toml` (for example, `v0.5.0`). Before pushing the tag, run the workflow manually on the intended release ref. It verifies and packages that ref without publishing and uploads `release-bundle`, containing all four archives, `SHA256SUMS.txt`, and `release-notes.md`. After that run passes, review the bundle and obtain explicit approval before creating and pushing the matching tag from the same commit. Keep `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md` (under a version heading such as `## [0.5.0] - YYYY-MM-DD`), `registry/kat0-nexus/agent.json`, `registry/registry.json`, and the tag in sync. The workflow runs verification before building locked binaries for Linux and macOS (x86-64 and ARM64). Every archive includes the binary, `LICENSE`, and `README.md`. Download the archives and `SHA256SUMS.txt` from the same release and run `sha256sum -c SHA256SUMS.txt --ignore-missing` to verify the archives you downloaded.
 
 Tests against real runtimes require installed and authenticated `codex`, `agy`, or `claude` binaries, may consume account quota, and are marked `#[ignore]`. See [real-runtime validation](docs/real-runtime-validation.md) (in Spanish) for the commands and safety precautions.
 

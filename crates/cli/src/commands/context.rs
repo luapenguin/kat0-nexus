@@ -157,6 +157,17 @@ mod tests {
         assert!(rendered.contains("Recall@5="));
         assert!(rendered.contains("MRR="));
         assert!(rendered.contains("Optimized WITH retrieval"));
+        assert!(rendered.contains("E4-E6 File-context handoff comparison"));
+        assert!(rendered.contains("Empirical calibration sweeps & terms_redacted ablation"));
+        let cal = &serialized["workspace_calibration"];
+        let file_cmp = cal["file_context_comparison"]
+            .as_array()
+            .ok_or("missing file_context_comparison")?;
+        assert_eq!(file_cmp.len(), 4);
+        let cal_rows = cal["calibration_rows"]
+            .as_array()
+            .ok_or("missing calibration_rows")?;
+        assert!(cal_rows.len() >= 18);
         Ok(())
     }
 }

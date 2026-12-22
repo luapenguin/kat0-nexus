@@ -31,6 +31,9 @@ impl WorkspacePermissionManager {
         roots: WorkspaceRootSet,
     ) {
         for root in roots.all_roots() {
+            if let Some(tracer) = &self.tracer {
+                tracer.register_workspace_root(root.as_str());
+            }
             if self.credential_roots.overlaps_workspace(root) {
                 tracing::warn!(
                     workspace = %self.redactor.redact(root.as_str()),

@@ -4,9 +4,21 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
 ### Added
 
-- Add opt-in local workspace memory for trusted roots. Cold handoffs can suggest verified paths from completed turns across sessions. SQLite upgrades to schema v13 even when memory is disabled.
+- Add opt-in local workspace memory (`[context.workspace_memory]`, `enabled = false` by default) isolated per canonical primary root for trusted workspaces. Cold handoffs (`checkpoint.is_none()`) can suggest up to 160 estimated tokens of disk-verified paths in `<workspace_hints>` without duplicating `<active_files>`.
+- Add `<workspace_hints>` and combined cold-handoff workloads to `kat0-nexus context bench`.
+
+### Changed
+
+- Opening the database upgrades SQLite schema v12 to v13 irreversibly even when workspace memory remains disabled. Back up the database manually before upgrading if you need to downgrade. The `STRICT` tables introduced in v12/v13 require external `sqlite3` tools version 3.37 or newer (the `kat0-nexus` binary ships with bundled SQLite ≥ 3.37).
+- Keep `[context.workspace_memory]` opt-in (`enabled = false`, `max_hints = 6`, `half_life_days = 14`, `max_tracked_files = 500`) after empirical calibration (ADR-0014).
+
+### Fixed
+
+- Close the shared child `stdin` writer handle deterministically during `ChildJsonRpcClient::shutdown`, eliminating post-shutdown pipe write races.
 
 ## [0.4.0] - 2026-12-22
 

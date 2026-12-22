@@ -61,7 +61,7 @@ pub(super) fn measure_workloads(iterations: usize) -> Result<Vec<WorkloadMeasure
     let limit = PayloadLimits::default().max_tool_output_bytes;
     let mut redactor = SecretRedactor::new();
     redactor.register(FIXTURE_SECRET.to_owned().into());
-    let mut measurements = Vec::with_capacity(5);
+    let mut measurements = Vec::with_capacity(7);
     for (name, size) in [
         ("MCP JSON 256 KiB", 256 * 1024),
         ("MCP JSON 1 MiB", 1024 * 1024),
@@ -106,10 +106,13 @@ pub(super) fn measure_workloads(iterations: usize) -> Result<Vec<WorkloadMeasure
         .iter()
         .map(|(touch, _)| touch.rel_path.as_str().len())
         .sum();
-    for (name, bytes, active_files, tool_output_refs) in [
+    let hints = workspace_hints()?;
+    let hint_bytes: usize = hints.iter().map(|path| path.as_str().len()).sum();
+    for (name, bytes, active_files, workspace_hints, tool_output_refs) in [
         (
             "Handoff with 72 payload refs",
             input_bytes,
+            &[][..],
             &[][..],
             refs.as_slice(),
         ),
@@ -118,6 +121,21 @@ pub(super) fn measure_workloads(iterations: usize) -> Result<Vec<WorkloadMeasure
             file_bytes,
             files.as_slice(),
             &[][..],
+            &[][..],
+        ),
+        (
+            "Handoff with 16 verified workspace hints",
+            hint_bytes,
+            &[][..],
+            hints.as_slice(),
+            &[][..],
+        ),
+        (
+            "Handoff with 128 file touches + 16 workspace hints",
+            file_bytes + hint_bytes,
+            files.as_slice(),
+            hints.as_slice(),
+            &[][..],
         ),
     ] {
         measurements.push(measure(name, bytes, iterations, || {
@@ -125,7 +143,7 @@ pub(super) fn measure_workloads(iterations: usize) -> Result<Vec<WorkloadMeasure
                 .build_with_nonce(
                     HandoffInput {
                         active_files,
-                        workspace_hints: &[],
+                        workspace_hints,
                         session_id: session.clone(),
                         target_runtime: runtime.clone(),
                         checkpoint: None,
@@ -173,6 +191,12 @@ fn active_files(
                 FileDiskState::Exists,
             ))
         })
+        .collect()
+}
+
+fn workspace_hints() -> Result<Vec<WorkspaceRelPath>, CoreError> {
+    (0..16)
+        .map(|i| WorkspaceRelPath::new(format!("src/coaccessed_{i:02}.rs")))
         .collect()
 }
 
@@ -259,7 +283,7 @@ fn measure(
     }
 }
 
-fn thread_cpu_ns() -> Option<u64> {
+pub(super) fn thread_cpu_ns() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         // The first field in Linux schedstat is CPU runtime in nanoseconds.
@@ -301,7 +325,7 @@ mod tests {
         }
         let first = measure_workloads(1)?;
         let second = measure_workloads(2)?;
-        assert_eq!(first.len(), 5);
+        assert_eq!(first.len(), 7);
         for (first, second) in first.iter().zip(&second) {
             assert_eq!(first.input_bytes, second.input_bytes);
             assert_eq!(first.model_bytes, second.model_bytes);

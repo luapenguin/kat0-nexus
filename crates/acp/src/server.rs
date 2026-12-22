@@ -260,6 +260,7 @@ impl AcpServer {
             limits: self.state.config.limits,
             store: self.state.store.clone(),
             redactor: self.state.redactor.clone(),
+            tracer: Some(self.tracer.clone()),
             rpc: Arc::clone(&outbound_rpc),
             client_capabilities: Arc::clone(&self.state.client_capabilities),
             client_fs: Some(fs_bridge),

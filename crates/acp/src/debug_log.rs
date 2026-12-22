@@ -21,8 +21,12 @@
 //! Security guarantees (see ADR-0008):
 //! - Applies inbound MCP credential scrubbing and longest-first `SecretRedactor`
 //!   masking at source before writing to memory or disk.
+//! - Sanitizes external filesystem paths outside registered canonical workspace
+//!   roots before writing to memory or disk.
 //! - Strips raw base64 / image / binary / oversized (`> 4 KiB`) payloads,
 //!   recording only `{ "omitted_payload": true, "blake3": "<hex>", "bytes": N }`.
+
+mod path_sanitize;
 
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -166,6 +170,7 @@ pub struct TwoHopDebugLog {
     max_file_bytes: u64,
     max_ring_entries: usize,
     redactor: SharedRedactor,
+    allowed_roots: Mutex<Vec<String>>,
     ring: Mutex<VecDeque<DebugTraceRecord>>,
     dropped_frames: AtomicU64,
     writer_tx: Mutex<Option<mpsc::Sender<DebugWriteCommand>>>,
@@ -245,11 +250,31 @@ impl TwoHopDebugLog {
             max_file_bytes,
             max_ring_entries,
             redactor: redactor.into(),
+            allowed_roots: Mutex::new(Vec::new()),
             ring: Mutex::new(VecDeque::with_capacity(max_ring_entries.min(512))),
             dropped_frames: AtomicU64::new(0),
             writer_tx: Mutex::new(Some(tx)),
             writer_handle: Mutex::new(Some(handle)),
         })
+    }
+
+    /// Registers a canonical workspace root whose paths may appear inside traces.
+    ///
+    /// Paths outside all registered roots are replaced with `[EXTERNAL_PATH]`
+    /// before entering the ring buffer or JSONL trace files.
+    pub fn register_workspace_root(&self, root: &str) {
+        let Some(normalized) = path_sanitize::normalize_allowed_root(root) else {
+            return;
+        };
+        let mut guard = self
+            .allowed_roots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.len() < path_sanitize::MAX_ALLOWED_ROOTS
+            && !guard.iter().any(|existing| existing == &normalized)
+        {
+            guard.push(normalized);
+        }
     }
 
     /// Returns the path of the traces directory managed by this inspector.
@@ -311,7 +336,13 @@ impl Drop for TwoHopDebugLog {
 impl WireTraceSink for TwoHopDebugLog {
     fn record_frame(&self, channel: &str, direction: WireDirection, payload: &str) {
         let redactor_snap = self.redactor.snapshot();
-        let record = build_sanitized_record(channel, direction, payload, &redactor_snap);
+        let allowed_roots = self
+            .allowed_roots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let record =
+            build_sanitized_record(channel, direction, payload, &redactor_snap, &allowed_roots);
         let Ok(mut line) = serde_json::to_string(&record) else {
             return;
         };
@@ -337,6 +368,10 @@ impl WireTraceSink for TwoHopDebugLog {
         {
             self.dropped_frames.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn register_workspace_root(&self, root: &str) {
+        TwoHopDebugLog::register_workspace_root(self, root);
     }
 }
 
@@ -466,6 +501,7 @@ fn build_sanitized_record(
     direction: WireDirection,
     raw_payload: &str,
     redactor: &SecretRedactor,
+    allowed_roots: &[String],
 ) -> DebugTraceRecord {
     let scrubbed = scrub_inbound_acp_line_for_trace(raw_payload);
     let redacted = redactor.redact(&scrubbed);
@@ -476,14 +512,16 @@ fn build_sanitized_record(
                 let sid = extract_session_id(&val);
                 let tp = extract_traceparent(&val);
                 let method = val.get("method").and_then(Value::as_str).map(str::to_owned);
-                strip_heavy_payloads(&mut val);
+                sanitize_json_payload(&mut val, allowed_roots);
                 (sid, tp, method, val)
             }
             Err(_) => {
-                let val = if redacted.len() > MAX_INLINE_FIELD_BYTES {
-                    omitted_payload_marker(redacted.as_bytes())
+                let sanitized =
+                    path_sanitize::sanitize_text_external_paths(&redacted, allowed_roots);
+                let val = if sanitized.len() > MAX_INLINE_FIELD_BYTES {
+                    omitted_payload_marker(sanitized.as_bytes())
                 } else {
-                    Value::String(redacted)
+                    Value::String(sanitized.into_owned())
                 };
                 (None, None, None, val)
             }
@@ -523,13 +561,19 @@ fn extract_traceparent(val: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn strip_heavy_payloads(value: &mut Value) {
-    strip_payloads_at_depth(value, MAX_JSON_TRAVERSAL_DEPTH);
+fn sanitize_json_payload(value: &mut Value, allowed_roots: &[String]) {
+    sanitize_payload_at_depth(value, MAX_JSON_TRAVERSAL_DEPTH, false, allowed_roots);
 }
 
-/// Strips large payloads with a budget of [`MAX_JSON_TRAVERSAL_DEPTH`] JSON levels.
-/// Each recursive call spends one level. At zero, the subtree is omitted.
-fn strip_payloads_at_depth(value: &mut Value, remaining: usize) {
+/// Strips large payloads and sanitizes external paths with a budget of
+/// [`MAX_JSON_TRAVERSAL_DEPTH`] JSON levels. Each recursive call spends one
+/// level. At zero, the subtree is omitted.
+fn sanitize_payload_at_depth(
+    value: &mut Value,
+    remaining: usize,
+    in_path_field: bool,
+    allowed_roots: &[String],
+) {
     if remaining == 0 {
         omit_json_subtree(value);
         return;
@@ -549,16 +593,30 @@ fn strip_payloads_at_depth(value: &mut Value, remaining: usize) {
                     *child = omitted_payload_marker(s.as_bytes());
                     continue;
                 }
-                strip_payloads_at_depth(child, remaining - 1);
+                let child_is_path = in_path_field || path_sanitize::is_path_field_key(key);
+                sanitize_payload_at_depth(child, remaining - 1, child_is_path, allowed_roots);
             }
         }
         Value::Array(items) => {
             for item in items.iter_mut() {
-                strip_payloads_at_depth(item, remaining - 1);
+                sanitize_payload_at_depth(item, remaining - 1, in_path_field, allowed_roots);
             }
         }
-        Value::String(s) if s.len() > MAX_INLINE_FIELD_BYTES || s.starts_with("data:image/") => {
-            *value = omitted_payload_marker(s.as_bytes());
+        Value::String(s) => {
+            if s.len() > MAX_INLINE_FIELD_BYTES || s.starts_with("data:image/") {
+                *value = omitted_payload_marker(s.as_bytes());
+                return;
+            }
+            let sanitized = if in_path_field {
+                path_sanitize::sanitize_path_field_value(s, allowed_roots)
+            } else {
+                path_sanitize::sanitize_text_external_paths(s, allowed_roots)
+            };
+            if let std::borrow::Cow::Owned(updated) = sanitized {
+                *s = updated;
+            } else if sanitized.as_ref() != s.as_str() {
+                *s = sanitized.into_owned();
+            }
         }
         _ => {}
     }
@@ -677,11 +735,77 @@ mod tests {
         let mut value = (0..200).fold(Value::String("deep-payload".to_owned()), |child, _| {
             Value::Array(vec![child])
         });
-        strip_heavy_payloads(&mut value);
+        sanitize_json_payload(&mut value, &[]);
         for _ in 0..MAX_JSON_TRAVERSAL_DEPTH {
             value = value[0].take();
         }
         assert!(value.is_null());
+    }
+
+    #[tokio::test]
+    async fn debug_log_scrubs_external_paths_in_prompts_fs_requests_and_stderr()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let traces_dir = dir.path().join("traces");
+        let log = TwoHopDebugLog::open(traces_dir.clone(), SharedRedactor::default())?;
+        log.register_workspace_root("/workspace/allowed");
+
+        let prompt_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": "sess-e7-paths",
+                "prompt": [
+                    { "type": "text", "text": "Inspect /outside-workspace/e7-marker.rs and /workspace/allowed/src/lib.rs" },
+                    { "type": "resource", "uri": "file:///outside-workspace/e7-marker.rs" }
+                ]
+            }
+        })
+        .to_string();
+        log.record_frame("acp", WireDirection::Inbound, &prompt_frame);
+
+        let fs_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "fs/read_text_file",
+            "params": {
+                "sessionId": "sess-e7-paths",
+                "path": "/outside-workspace/e7-marker.rs"
+            }
+        })
+        .to_string();
+        log.record_frame("acp", WireDirection::Outbound, &fs_frame);
+
+        log.record_frame(
+            "codex-stderr",
+            WireDirection::Inbound,
+            "denied /outside-workspace/e7-marker.rs and ~/.ssh/id_rsa",
+        );
+
+        log.flush().await;
+
+        let ring_json = serde_json::to_string(&log.ring_snapshot())?;
+        assert!(!ring_json.contains("/outside-workspace/e7-marker.rs"));
+        assert!(!ring_json.contains("~/.ssh/id_rsa"));
+        assert!(ring_json.contains("[EXTERNAL_PATH]"));
+        assert!(ring_json.contains("/workspace/allowed/src/lib.rs"));
+
+        let mut disk_contents = String::new();
+        for entry in fs::read_dir(&traces_dir)? {
+            disk_contents.push_str(&fs::read_to_string(entry?.path())?);
+        }
+        assert!(
+            !disk_contents.contains("/outside-workspace/e7-marker.rs"),
+            "external path leaked into JSONL trace"
+        );
+        assert!(
+            !disk_contents.contains("~/.ssh/id_rsa"),
+            "home path leaked into JSONL trace"
+        );
+        assert!(disk_contents.contains("[EXTERNAL_PATH]"));
+        assert!(disk_contents.contains("/workspace/allowed/src/lib.rs"));
+        Ok(())
     }
 
     #[tokio::test]

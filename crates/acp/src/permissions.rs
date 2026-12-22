@@ -28,7 +28,7 @@ use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, PermissionAuditRecord, ProtectedCredentialRoots, SessionPermissionMode,
     StepOutputScope, TrustScope, WorkspacePolicyEvaluator, WorkspaceRootSet,
 };
-use kat0_nexus_core::redaction::SharedRedactor;
+use kat0_nexus_core::redaction::{SharedRedactor, WireTracer};
 use kat0_nexus_core::session::SessionId;
 use kat0_nexus_core::traits::ClientFsDelegate;
 use kat0_nexus_store::AsyncSqliteStore;
@@ -48,6 +48,7 @@ pub(crate) struct PermissionManagerInit {
     pub(crate) limits: PayloadLimits,
     pub(crate) store: AsyncSqliteStore,
     pub(crate) redactor: SharedRedactor,
+    pub(crate) tracer: Option<WireTracer>,
     pub(crate) rpc: Arc<OutboundClientRpc>,
     pub(crate) client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
     pub(crate) client_fs: Option<Arc<dyn ClientFsDelegate>>,
@@ -66,6 +67,7 @@ pub(crate) struct WorkspacePermissionManager {
     limits: PayloadLimits,
     store: AsyncSqliteStore,
     redactor: SharedRedactor,
+    tracer: Option<WireTracer>,
     rpc: Arc<OutboundClientRpc>,
     client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
     client_fs: Option<Arc<dyn ClientFsDelegate>>,
@@ -112,6 +114,7 @@ impl WorkspacePermissionManager {
             limits,
             store,
             redactor,
+            tracer,
             rpc,
             client_capabilities,
             client_fs,
@@ -128,6 +131,7 @@ impl WorkspacePermissionManager {
             limits,
             store,
             redactor,
+            tracer,
             rpc,
             client_capabilities,
             client_fs,

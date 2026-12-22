@@ -14,6 +14,7 @@
 //! disaggregated savings, p95 latency, and process peak RSS.
 
 mod fixtures;
+mod handoff_eval;
 
 use std::fmt::Write as _;
 use std::time::Instant;
@@ -87,6 +88,8 @@ pub struct ContextBenchmarkReport {
     methodology: BenchmarkMethodology,
     #[serde(default)]
     workloads: Vec<fixtures::WorkloadMeasurement>,
+    #[serde(default)]
+    handoff_comparison: Vec<handoff_eval::HandoffComparisonEntry>,
 }
 
 impl ContextBenchmarkReport {
@@ -149,6 +152,14 @@ impl ContextBenchmarkReport {
             out.push_str("CPU is benchmark-thread time. Peak RSS is cumulative for the process.\n");
             for workload in &self.workloads {
                 workload.render_text(&mut out);
+            }
+        }
+        if !self.handoff_comparison.is_empty() {
+            out.push_str(
+                "\nE4-E6 Handoff comparison (inline file-activity baseline vs <active_files> and <workspace_hints>)\n",
+            );
+            for entry in &self.handoff_comparison {
+                entry.render_text(&mut out);
             }
         }
         out
@@ -229,6 +240,7 @@ pub fn run_context_benchmark(iterations: usize) -> Result<ContextBenchmarkReport
         iterations: iters,
         strategies: vec![baseline, structural, combined],
         workloads: fixtures::measure_workloads(iters)?,
+        handoff_comparison: handoff_eval::measure_handoff_comparison(iters)?,
         methodology: BenchmarkMethodology {
             measured: [
                 "local BPE token counts for rendered content and serialized MCP descriptors",
@@ -733,6 +745,18 @@ mod tests {
             lexical.savings.total_attributed_saved_tokens()
                 <= lexical.savings.baseline_full_history_tokens
         );
+        assert_eq!(report.handoff_comparison.len(), 4);
+        let file_base = &report.handoff_comparison[0];
+        let no_e4_e6 = &report.handoff_comparison[1];
+        let with_active = &report.handoff_comparison[2];
+        let with_both = &report.handoff_comparison[3];
+        assert_eq!(no_e4_e6.relevant_file_coverage_pct, 0.0);
+        assert_eq!(with_active.relevant_file_coverage_pct, 100.0);
+        assert_eq!(with_both.relevant_file_coverage_pct, 100.0);
+        assert!(with_active.estimated_tokens < file_base.estimated_tokens);
+        assert!(with_both.estimated_tokens < file_base.estimated_tokens);
+        assert!(with_active.net_savings_vs_baseline_pct > 80.0);
+        assert!(with_both.net_savings_vs_baseline_pct > 80.0);
         Ok(())
     }
 }

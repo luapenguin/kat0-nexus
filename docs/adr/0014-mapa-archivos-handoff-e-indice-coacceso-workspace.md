@@ -127,13 +127,100 @@ En schema_version 1 y 2, [context.workspace_memory] será opcional, con
 valores por defecto por campo y tabla, rechazo de claves desconocidas y
 validación de rangos en NexusConfig. enabled = false, max_hints = 6 (1–16),
 half_life_days = 14 (1–180), max_tracked_files = 500 (32–2000). Desactivada
-no se consulta, actualiza ni inyecta memoria. E7 evaluará el valor por defecto.
+no se consulta, actualiza ni inyecta memoria.
+
+## Calibración empírica (Etapa 7 / v0.5.0)
+
+Metodología: 3 corridas intercaladas en compilación `--release` de
+`kat0-nexus context bench --iterations 50` comparando `v0.4.0` (`4a46269`)
+frente a `v0.5.0` en la misma máquina. Se reporta la **mediana** de pared y
+CPU de hilo (`/proc/thread-self/schedstat`, con cuantización y variabilidad
+entre corridas); el **peak RSS** es acumulado por proceso (dominado por las
+cargas previas MCP 1 MiB / Terminal, no aislado por escenario individual).
+
+| Escenario (presupuesto 2048 tok en workloads) | Modelo (B / tok) | `v0.4.0` pared (med.) | `v0.5.0` pared (med.) | `v0.5.0` CPU hilo (med. / rango) |
+|---|---|---:|---:|---:|
+| Corpus Baseline (3 casos × 50) | 58 725 → 58 725 tok (0,0 %) | avg 0,04 / p95 0,06 ms | avg 0,04 / p95 0,06 ms | — |
+| Corpus Structural (3 casos × 50) | 58 725 → 1 984 tok (96,6 %) | avg 0,24 / p95 0,29 ms | avg 0,25 / p95 0,29 ms | — |
+| Corpus Structural + Lexical | 58 725 → 1 988 tok (96,6 %) | avg 0,30 / p95 0,40 ms | avg 0,30 / p95 0,40 ms | — |
+| MCP JSON 256 KiB | 262 249 B / 84 287 tok | 0,03 ms | 0,03 ms | 0,08 ms (0,00–0,08) |
+| MCP JSON 1 MiB | 524 466 B / 168 575 tok | 0,12 ms | 0,13 ms | 0,16 ms (0,08–0,16) |
+| Terminal ANSI/CR | 524 288 B / 253 687 tok | 0,01 ms | 0,01 ms | 0,00 ms (0,00–0,00) |
+| Handoff `72 payload refs` | 4 760 B / 1 993 tok | 0,72 ms | 0,74 ms | 0,72 ms (0,72–0,72) |
+| `<active_files>` (`128 touches`) | 819 B / 235 tok | 0,11 ms | 0,12 ms | 0,16 ms (0,16–0,16) |
+| `<workspace_hints>` (`16 hints`, `O(k)`) | 543 B / 189 tok | — | 0,11 ms | 0,08 ms (0,08–0,08) |
+| Combinado (`128 touches + 16 hints`) | 1 284 B / 392 tok | — | 0,19 ms | 0,24 ms (0,16–0,24) |
+
+- **Peak RSS acumulado del proceso (mediana de 3 corridas):** `60 480 KiB` en
+  `v0.4.0` (`60 464–60 572 KiB`) frente a `60 252 KiB` en `v0.5.0`
+  (`60 244–60 276 KiB`, dentro de la varianza entre corridas y sin elevar el
+  pico tras las cargas MCP/Terminal).
+- Pasar `<workspace_hints>` a presupuestación lineal por línea `O(k)` redujo
+  su tiempo de pared de `0,32 ms/iter` a `0,11 ms/iter`.
+
+### Comparativa baseline vs. `<active_files>` y `<workspace_hints>` (E4–E6)
+
+Medido en `--release` con presupuesto por defecto (`4096 tok`) sobre 128 toques
+de archivos y 64 señales de workspace (3 corridas de `context bench --iterations 50`,
+ejercitando `workspace_memory::rank()` en vivo) y en el flujo respaldado por
+SQLite de `context bench-retrieval`:
+
+| Escenario (`context bench`, presupuesto `4096 tok`) | Modelo (B / tok) | Ahorro vs. baseline | Cobertura objetivos | Pared (med.) | CPU hilo (med. / rango) |
+|---|---|---:|---:|---:|---:|
+| Baseline (replay en línea de 128 toques + historial) | 20 013 B / 5 673 tok | 0,0 % | 100,0 % | 0,00 ms | 0,00 ms (0,00–0,00) |
+| Sin E4–E6 (`active_files = []`, `workspace_hints = []`) | 265 B / 84 tok | 98,5 % | 0,0 % | 0,05 ms | 0,00 ms (0,00–0,08) |
+| Con `<active_files>` (E4–E5) | 1 396 B / 403 tok | 92,9 % | 100,0 % | 0,19 ms | 0,24 ms (0,16–0,24) |
+| Frío con `<active_files>` + `<workspace_hints>` (`rank()`) | 1 837 B / 536 tok | 90,6 % | 100,0 % | 0,25 ms | 0,24 ms (0,24–0,24) |
+
+En `context bench-retrieval` (persistiendo y consultando `session_file_activity`
+en SQLite): baseline en línea `3 507 tok` (`100,0 %` cobertura) frente a sin
+E4–E6 `70 tok` (`0,0 %`), `<active_files>` `381 tok` (`89,1 %` ahorro, `62,5 %`
+cobertura bajo el tope `320 tok` con 8 rutas largas con línea) y handoff frío
+combinado `509 tok` (`85,5 %` ahorro, `78,6 %` cobertura).
+
+### Calibración empírica de constantes y ablación de `terms_redacted`
+
+Barrido determinista ejecutable vía `kat0-nexus context bench-retrieval`:
+
+| Parámetro | Valor evaluado | Recall | Precision | MRR | Tokens est. | Conclusión |
+|---|---|---:|---:|---:|---:|---|
+| `MAX_ACTIVE_FILES_PER_HANDOFF` | `4` (`4` emitidos) | 50,0 % | 100,0 % | 1,000 | 148 | Recorta objetivos activos |
+| `MAX_ACTIVE_FILES_PER_HANDOFF` | `10` / **`20`** / `32` (`10` emit.) | 100,0 % | 80,0 % | 1,000 | 318 | El tope de `320 tok` acota el sobre; `20` queda como cota superior segura |
+| Pesos `edit / read` | `1.0/1.0` / `2.0/1.0` | 0,0 % | 0,0 % | 0,000 | — | Lecturas exploratorias 3× desplazan ediciones |
+| Pesos `edit / read` | **`4.0/1.0`** / `8.0/1.0` | 100,0 % | 66,7 % | 1,000 | — | Rodilla óptima en `4.0/1.0` |
+| `half_life_days` | `7d` | 75,0 % | 50,0 % | 1,000 | — | Decae demasiado rápido archivos de 8–10 días |
+| `half_life_days` | **`14d`** | 100,0 % | 66,7 % | 1,000 | — | Mejor equilibrio sprint activo vs. histórico (45 d) |
+| `half_life_days` | `30d` | 50,0 % | 33,3 % | 0,200 | — | Archivos pesados antiguos desplazan trabajo actual |
+| Penalización cambio `HEAD` | `1.00` / `0.50` | 25,0 % / 50,0 % | 25,0 % / 50,0 % | 1,000 | — | Arrastra archivos de la rama anterior |
+| Penalización cambio `HEAD` | **`0.25`** | 100,0 % | 100,0 % | 1,000 | — | Relega rama anterior sin borrar anclas compartidas |
+| Penalización cambio `HEAD` | `0.10` | 75,0 % | 75,0 % | 1,000 | — | Penaliza en exceso anclas compartidas de alto peso |
+| `max_hints` | `3` (`3` emitidos) | 50,0 % | 100,0 % | 1,000 | 106 | Subutiliza el presupuesto de `160 tok` |
+| `max_hints` | **`6`** (`6` emitidos) | 100,0 % | 100,0 % | 1,000 | 147 | Punto óptimo dentro de `160 tok` |
+| `max_hints` | `12` (`8` emitidos) | 100,0 % | 75,0 % | 1,000 | 183 | Añade ruido sin aumentar recall |
+| `terms_redacted` (ablación) | **Desactivado** (`rank()` actual) | 83,3 % | 55,6 % | 1,000 | — | Referencia sin coincidencia léxica de consulta |
+| `terms_redacted` (ablación) | Activado (`+6.0` por término) | 83,3 % | 55,6 % | 1,000 | — | Sin ganancia neta (prompts en español sin solapamiento ASCII y falsos positivos en *fixtures*) |
+
+Decisiones ratificadas con datos:
+
+1. **`[context.workspace_memory].enabled` permanece opt-in (`false`)**: evita
+   retención entre sesiones sin consentimiento explícito y evita añadir ~133–189
+   tokens en el turno 1 de sesiones frías cuando el usuario no lo habilitó.
+2. **Constantes conservadas**: `MAX_ACTIVE_FILES_PER_HANDOFF = 20`,
+   `half_life_days = 14`, pesos `edit = 4.0` / `read = 1.0`, bono de afinidad
+   acotado (`min(4.0) * 0.5`), penalización `0.25` ante cambio de `HEAD` y
+   `max_hints = 6`.
+3. **`terms_redacted`**: se calcula exclusivamente desde rutas relativas
+   validadas que superan `SecretRedactor::contains_secret` (las rutas con
+   secretos se descartan por completo junto con sus pares, sin persistir ni
+   enmascarar), acotado a 256 bytes, y se mantiene excluido del puntaje de
+   `rank()` tras confirmar ausencia de mejora neta en la ablación.
 
 Solo con enabled = true, confianza y TurnState::Completed se actualizan
 señales y pares por raíz canónica en lotes inmediatos con sentencias cacheadas.
-terms_redacted procede exclusivamente de la ruta relativa validada. Aplicar
-SecretRedactor a la ruta completa antes de segmentar. Si cambia, descartar
-la señal y sus pares. Separar por caracteres distintos de letras o dígitos
+terms_redacted procede exclusivamente de la ruta relativa validada. Comprobar
+la ruta completa con `SecretRedactor::contains_secret` antes de segmentar; si
+contiene algún secreto, descartar la señal y sus pares sin persistir texto
+enmascarado. Separar por caracteres distintos de letras o dígitos
 ASCII, pasar a minúsculas, eliminar duplicados en orden de aparición y unir
 con un espacio ASCII hasta que el siguiente término entero exceda 256 bytes
 por fila. Sin términos se guarda la cadena vacía. Nunca usar prompts, código
