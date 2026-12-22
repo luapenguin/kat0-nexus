@@ -117,9 +117,11 @@ impl ChildJsonRpcClient {
         self.stdin.send_notification(method, params).await
     }
 
-    /// Terminates the supervised child process group cleanly (`SIGTERM -> grace -> SIGKILL`).
+    /// Terminates the supervised child process group cleanly (`SIGTERM -> grace -> SIGKILL`)
+    /// and closes the shared child `stdin` writer handle.
     pub(crate) async fn shutdown(&mut self, grace: Duration) -> ShutdownStage {
         let stage = self.process.shutdown_gracefully(grace).await;
+        self.stdin.close().await;
         self.reader.abort_stderr_capture();
         stage
     }
