@@ -35,6 +35,8 @@ pub use http_auth::LocalHttpBroker;
 /// an MCP tool invocation evaluates to [`kat0_nexus_core::permissions::PermissionDecision::Ask`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpApprovalRequest {
+    /// Absolute broker deadline for approval and upstream execution.
+    pub deadline: Option<tokio::time::Instant>,
     /// Logical server name owning the tool.
     pub server_name: String,
     /// Exposed tool name requested.
@@ -129,6 +131,8 @@ impl ToolEventRecorder for NoopToolEventRecorder {
 /// Shared configuration for [`McpBrokerService`].
 #[derive(Debug, Clone)]
 pub struct McpBrokerServiceConfig {
+    /// Total time available for one tool invocation.
+    pub broker_budget: std::time::Duration,
     /// Progressive vs direct tool advertisement.
     pub discovery_mode: ToolDiscoveryMode,
     /// Workspace MCP permission defaults.

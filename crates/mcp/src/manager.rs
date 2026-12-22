@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use kat0_nexus_core::config::{McpAccessMode, McpServerConfig, NexusConfig, ToolDiscoveryMode};
 use kat0_nexus_core::error::CoreError;
-use kat0_nexus_core::mcp::{McpServerInjection, validate_local_http_url};
+use kat0_nexus_core::mcp::{LOCAL_BROKER_SERVER_NAME, McpServerInjection, validate_local_http_url};
 use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
 use kat0_nexus_core::redaction::SharedRedactor;
 use kat0_nexus_core::session::SessionId;
@@ -29,9 +29,6 @@ use crate::client::{
 };
 use crate::credentials::BrokerCredentialResolver;
 use crate::{BrokerBindTarget, DuplicateMcpWarning, detect_duplicate_mcp_configs};
-
-/// Logical server name used when `kat0-nexus` exposes its aggregated local broker.
-const LOCAL_BROKER_SERVER_NAME: &str = "kat0-nexus";
 
 /// Startup summary returned by [`LocalMcpManager::start`].
 #[derive(Debug, Clone, Default)]
@@ -189,8 +186,14 @@ impl LocalMcpManager {
         .map_err(|error| CoreError::Runtime(format!("external MCP scan task failed: {error}")))?;
         report.duplicate_warnings = warnings;
 
+        let broker_budget = kat0_nexus_core::timeouts::derive_timeouts(
+            std::time::Duration::from_secs(config.orchestrator.turn_idle_timeout_secs),
+            std::time::Duration::from_secs(config.orchestrator.turn_max_timeout_secs),
+        )
+        .broker_budget;
         let discovery_mode = config.mcp.tool_discovery;
         let service_cfg = McpBrokerServiceConfig {
+            broker_budget,
             discovery_mode,
             permissions: config.permissions.mcp.clone(),
             read_only: config.permissions.profile == "read-only",
@@ -310,6 +313,7 @@ impl LocalMcpManager {
                         let service = McpBrokerService::new(
                             registry.clone(),
                             McpBrokerServiceConfig {
+                                broker_budget,
                                 discovery_mode: ToolDiscoveryMode::Direct,
                                 permissions: config.permissions.mcp.clone(),
                                 read_only: config.permissions.profile == "read-only",

@@ -37,7 +37,7 @@ use crate::BrokerBindTarget;
 use super::{BrokerSessionBinding, McpBrokerService};
 const MAX_BROKER_INFLIGHT_REQUESTS: usize = 64;
 const BROKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
-const BROKER_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const BROKER_RESPONSE_GRACE: Duration = Duration::from_secs(2);
 const MAX_ACTIVE_SESSION_TOKENS: usize = 256;
 
 /// Generates a 256-bit cryptographically random hex token for per-session
@@ -175,6 +175,7 @@ impl LocalHttpBroker {
         };
 
         let max_body_bytes = service.config.limits.max_message_bytes;
+        let request_timeout = service.config.broker_budget + BROKER_RESPONSE_GRACE;
         let port = bound_addr.port();
         let allowed_hosts = [
             format!("127.0.0.1:{port}"),
@@ -207,7 +208,7 @@ impl LocalHttpBroker {
             .layer(
                 ServiceBuilder::new()
                     .layer(HandleErrorLayer::new(handle_broker_middleware_error))
-                    .layer(TimeoutLayer::new(BROKER_REQUEST_TIMEOUT))
+                    .layer(TimeoutLayer::new(request_timeout))
                     .layer(ConcurrencyLimitLayer::new(MAX_BROKER_INFLIGHT_REQUESTS)),
             );
 

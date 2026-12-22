@@ -170,15 +170,22 @@ impl RuntimeAdapter for ClaudeCodeAdapter {
         let model_id = config.model_id.to_owned();
         let reasoning_effort = config.reasoning_effort.map(str::to_owned);
         let mode = config.mode_id.map(str::to_owned);
+        let sandbox = config.sandbox.cloned();
         Box::pin(async move {
             let slot = slot?;
             let state = slot.state.lock().await;
-            if handle.runtime_id != self.id
-                || !state
-                    .as_ref()
-                    .is_some_and(|native| native.id == handle.native_session_id && !native.invalid)
-            {
-                return Err(session_lost());
+            let native = state
+                .as_ref()
+                .filter(|native| {
+                    handle.runtime_id == self.id
+                        && native.id == handle.native_session_id
+                        && !native.invalid
+                })
+                .ok_or_else(session_lost)?;
+            if sandbox.is_some_and(|sandbox| sandbox != native.sandbox) {
+                return Err(CoreError::NativeSessionLost(
+                    "Claude workspace policy changed".to_owned(),
+                ));
             }
             launch::validate_model_id(&model_id)?;
             launch::validate_effort(reasoning_effort.as_deref())?;

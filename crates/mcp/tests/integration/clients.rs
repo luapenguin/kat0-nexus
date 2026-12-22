@@ -163,7 +163,8 @@ done
     assert_eq!(tools[0].name, "local_ping");
     assert_eq!(tools[0].server_name, "local_ping_server");
 
-    let res = client.call_tool("local_ping", None).await?;
+    let deadline = || tokio::time::Instant::now() + Duration::from_secs(5);
+    let res = client.call_tool("local_ping", None, deadline()).await?;
     assert!(!res.is_error);
     assert_eq!(res.text, "pong-from-local-stdio");
 
@@ -173,22 +174,32 @@ done
     second_args.insert("tag".to_owned(), Value::String("second".to_owned()));
     let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
         tokio::join!(
-            client.call_tool("slow_ping", Some(first_args)),
-            client.call_tool("slow_ping", Some(second_args))
+            client.call_tool("slow_ping", Some(first_args), deadline()),
+            client.call_tool("slow_ping", Some(second_args), deadline())
         )
     })
     .await?;
     assert_eq!(first?.text, "first");
     assert_eq!(second?.text, "second");
 
-    assert!(client.call_tool("tool_error", None).await?.is_error);
-    assert!(client.call_tool("rpc_error", None).await.is_err());
+    assert!(
+        client
+            .call_tool("tool_error", None, deadline())
+            .await?
+            .is_error
+    );
+    assert!(
+        client
+            .call_tool("rpc_error", None, deadline())
+            .await
+            .is_err()
+    );
     assert_eq!(std::fs::read_to_string(&requests)?, "initialize\n");
 
     let (first_failure, second_failure) = tokio::time::timeout(Duration::from_secs(2), async {
         tokio::join!(
-            client.call_tool("disconnect", None),
-            client.call_tool("disconnect", None)
+            client.call_tool("disconnect", None, deadline()),
+            client.call_tool("disconnect", None, deadline())
         )
     })
     .await?;
@@ -206,5 +217,97 @@ done
     );
 
     client.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_mcp_queue_spends_call_deadline_before_initialize()
+-> Result<(), Box<dyn std::error::Error>> {
+    use tokio::time::{Instant, timeout};
+    use wiremock::matchers::{body_partial_json, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::channel(8);
+    Mock::given(method("POST"))
+        .and(body_partial_json(
+            serde_json::json!({"method": "initialize"}),
+        ))
+        .respond_with(move |_: &wiremock::Request| {
+            let _ = started_tx.try_send(());
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(1))
+                .set_body_json(serde_json::json!({
+                    "jsonrpc":"2.0", "id":0,
+                    "result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},
+                    "serverInfo":{"name":"fixture","version":"1.0.0"}}
+                }))
+        })
+        .expect(4)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_partial_json(
+            serde_json::json!({"method":"notifications/initialized"}),
+        ))
+        .respond_with(ResponseTemplate::new(202))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_partial_json(
+            serde_json::json!({"method":"tools/call"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}]}
+        })))
+        .expect(4)
+        .mount(&server)
+        .await;
+
+    let client = build_local_upstream_client(
+        "slow_http",
+        &McpServerConfig {
+            enabled: true,
+            role: McpServerRole::Broker,
+            transport: "streamable-http".to_owned(),
+            url: Some(server.uri()),
+            command: None,
+            args: vec![],
+            env: BTreeMap::new(),
+            token_env: None,
+            token_file: None,
+            keyring_service: None,
+            keyring_account: None,
+            token_command: None,
+        },
+        65_536,
+        &BrokerCredentialResolver::default(),
+        &SharedRedactor::default(),
+    )
+    .await?;
+
+    let mut batch = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let client = client.clone();
+        batch.spawn(async move {
+            client
+                .call_tool("local_ping", None, Instant::now() + Duration::from_secs(5))
+                .await
+        });
+    }
+    for _ in 0..4 {
+        assert_eq!(
+            timeout(Duration::from_secs(3), started_rx.recv()).await?,
+            Some(())
+        );
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(40);
+    let result = client.call_tool("local_ping", None, deadline).await;
+    assert!(matches!(result, Err(err) if err.to_string().contains("timed out in queue")));
+    while let Some(result) = batch.join_next().await {
+        assert_eq!(result??.text, "ok");
+    }
+    server.verify().await;
     Ok(())
 }

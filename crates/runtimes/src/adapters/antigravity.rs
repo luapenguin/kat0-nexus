@@ -22,9 +22,10 @@ use agent_client_protocol::v1::schema::{
     CancelNotification, ClientCapabilities, FileSystemCapabilities, Implementation,
     InitializeRequest, McpServer, NewSessionRequest,
 };
+use kat0_nexus_core::config::McpAccessMode;
 use kat0_nexus_core::config::{AgentConfig, PayloadLimits};
 use kat0_nexus_core::error::CoreError;
-use kat0_nexus_core::mcp::McpServerInjection;
+use kat0_nexus_core::mcp::{LOCAL_BROKER_SERVER_NAME, McpServerInjection};
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
 use kat0_nexus_core::redaction::WireTracer;
 use kat0_nexus_core::runtime::{
@@ -70,6 +71,7 @@ struct ActiveAcpState {
     uses_legacy_set_mode: bool,
     native_session_id: String,
     applied_config: Option<AppliedAcpSessionConfig>,
+    broker_alias: Option<Arc<str>>,
 }
 
 type AcpSlot = SessionSlot<ActiveAcpState, Option<(String, ChildStdinHandle)>>;
@@ -90,6 +92,7 @@ pub(crate) struct AntigravityAcpAdapter {
     tracer: WireTracer,
     turn_timeouts: TurnTimeouts,
     blocked_env_vars: Vec<String>,
+    mcp_access_mode: McpAccessMode,
     sessions: SessionSlots<ActiveAcpState, Option<(String, ChildStdinHandle)>>,
 }
 
@@ -109,6 +112,7 @@ impl AntigravityAcpAdapter {
             tracer,
             turn_timeouts: TurnTimeouts::new(DEFAULT_TURN_IDLE_TIMEOUT, DEFAULT_TURN_MAX_TIMEOUT),
             blocked_env_vars: Vec::new(),
+            mcp_access_mode: McpAccessMode::LocalBroker,
             sessions: SessionSlots::default(),
         }
     }
@@ -124,6 +128,11 @@ impl AntigravityAcpAdapter {
     #[must_use]
     pub fn with_blocked_env_vars(mut self, vars: Vec<String>) -> Self {
         self.blocked_env_vars = vars;
+        self
+    }
+
+    pub(crate) const fn with_mcp_access_mode(mut self, mode: McpAccessMode) -> Self {
+        self.mcp_access_mode = mode;
         self
     }
 
@@ -206,6 +215,7 @@ impl AntigravityAcpAdapter {
             uses_legacy_set_mode: false,
             native_session_id: String::new(),
             applied_config: None,
+            broker_alias: None,
         })
     }
 }
@@ -241,6 +251,14 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
         let cwd_path = PathBuf::from(cwd.as_str());
         let model_id = model_id.to_owned();
         let reasoning_effort = reasoning_effort.map(str::to_owned);
+        let broker_alias = (self.mcp_access_mode == McpAccessMode::LocalBroker)
+            .then(|| {
+                mcp_servers
+                    .iter()
+                    .find(|server| server.name() == LOCAL_BROKER_SERVER_NAME)
+                    .map(|server| Arc::from(server.name()))
+            })
+            .flatten();
         let injected_mcp: Vec<McpServer> = mcp_servers.iter().map(to_acp_mcp_server).collect();
         let tracer = self.tracer.retaining_ephemeral_tokens(
             mcp_servers
@@ -280,6 +298,7 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
 
                     let session_id = extract_acp_session_id(&raw)?;
                     active.native_session_id.clone_from(&session_id);
+                    active.broker_alias = broker_alias;
                     record_initial_session_snapshot(&mut active, &raw);
 
                     if !model_id.is_empty() || reasoning_effort.is_some() {
@@ -389,6 +408,7 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                 let runtime_id = self.runtime_id.clone();
                 let mediator = input.host_mediator.clone();
                 let terminals = Arc::new(Mutex::new(TerminalCache::default()));
+                let broker_alias = active.broker_alias.clone();
 
                 let mut accumulated = String::new();
                 let callback_started = AtomicBool::new(false);
@@ -413,6 +433,7 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                                     runtime_id: runtime_id.clone(),
                                     mediator: mediator.clone(),
                                     terminals: Arc::clone(&terminals),
+                                    broker_alias: broker_alias.clone(),
                                 },
                                 req_method,
                                 req_params,

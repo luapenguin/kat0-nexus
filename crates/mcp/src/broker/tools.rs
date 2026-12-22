@@ -32,6 +32,8 @@ use crate::{
 };
 
 use super::http_auth::extract_session_binding;
+use tokio::time::{Instant, timeout_at};
+
 use super::{BrokerSessionBinding, McpApprovalOutcome, McpApprovalRequest, McpBrokerService};
 
 const APPROVAL_ARGS_PREVIEW_BYTES: usize = 512;
@@ -91,6 +93,7 @@ impl McpBrokerService {
         target_name: &str,
         arguments: Option<Map<String, Value>>,
         explicit_binding: Option<&BrokerSessionBinding>,
+        deadline: Instant,
     ) -> Result<CallToolResponse, ErrorData> {
         if self.revoked.load(Ordering::Acquire) {
             return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
@@ -119,6 +122,14 @@ impl McpBrokerService {
                 )),
             ])));
         };
+
+        if turn.as_ref().is_some_and(|turn| !turn.workspace_trusted)
+            && (descriptor.sensitive || descriptor.external_resource)
+        {
+            return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                ContentBlock::text("This MCP tool requires a trusted workspace."),
+            ])));
+        }
 
         let workspace_root = self.resolve_workspace_root(explicit_binding);
         let decision = match self
@@ -153,6 +164,7 @@ impl McpBrokerService {
                 let outcome = match self
                     .prompter
                     .request_approval(McpApprovalRequest {
+                        deadline: Some(deadline),
                         server_name: descriptor.server_name.clone(),
                         tool_name: descriptor.name.clone(),
                         description: descriptor
@@ -230,7 +242,7 @@ impl McpBrokerService {
             ])));
         }
 
-        let invocation = match self.registry.invoke(&descriptor, arguments).await {
+        let invocation = match self.registry.invoke(&descriptor, arguments, deadline).await {
             Ok(res) => res,
             Err(err) => {
                 let redacted = self.redact_str(&err.to_string());
@@ -423,6 +435,7 @@ impl McpBrokerService {
         &self,
         arguments: Option<Map<String, Value>>,
         explicit_binding: Option<&BrokerSessionBinding>,
+        deadline: Instant,
     ) -> Result<CallToolResponse, ErrorData> {
         let Some(args_map) = arguments else {
             return Err(ErrorData::invalid_params(
@@ -460,7 +473,7 @@ impl McpBrokerService {
                 .handle_resolve_payload_ref(inner_args, explicit_binding)
                 .await;
         }
-        self.execute_target_tool(target_name, inner_args, explicit_binding)
+        self.execute_target_tool(target_name, inner_args, explicit_binding, deadline)
             .await
     }
 }
@@ -512,18 +525,28 @@ impl ServerHandler for McpBrokerService {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        // Tower bounds the response future. Bound dispatch here as well so
+        // a tools/call response can finish even after SSE headers were sent.
+        let deadline = Instant::now() + self.config.broker_budget;
         let explicit_binding = extract_session_binding(&context);
-        if let Some(binding) = &explicit_binding {
-            tokio::select! {
-                biased;
-                _ = binding.revoked.cancelled() => Ok(CallToolResponse::Complete(CallToolResult::error(vec![
-                    ContentBlock::text("MCP session token was revoked"),
-                ]))),
-                result = self.dispatch_tool(request, Some(binding)) => result,
+        let dispatch = async {
+            if let Some(binding) = &explicit_binding {
+                tokio::select! {
+                    biased;
+                    _ = binding.revoked.cancelled() => Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                        ContentBlock::text("MCP session token was revoked"),
+                    ]))),
+                    result = self.dispatch_tool(request, Some(binding), deadline) => result,
+                }
+            } else {
+                self.dispatch_tool(request, None, deadline).await
             }
-        } else {
-            self.dispatch_tool(request, None).await
-        }
+        };
+        timeout_at(deadline, dispatch).await.unwrap_or_else(|_| {
+            Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                ContentBlock::text("Local MCP tool call exceeded the broker deadline."),
+            ])))
+        })
     }
 }
 
@@ -532,6 +555,7 @@ impl McpBrokerService {
         &self,
         request: CallToolRequestParams,
         explicit_binding: Option<&BrokerSessionBinding>,
+        deadline: Instant,
     ) -> Result<CallToolResponse, ErrorData> {
         let name = request.name.as_ref();
         if name == SESSION_RECALL_TOOL {
@@ -551,7 +575,7 @@ impl McpBrokerService {
                     self.handle_progressive_describe(request.arguments).await
                 }
                 PROGRESSIVE_CALL_TOOL => {
-                    self.handle_progressive_call(request.arguments, explicit_binding)
+                    self.handle_progressive_call(request.arguments, explicit_binding, deadline)
                         .await
                 }
                 other => Err(ErrorData::invalid_params(
@@ -562,7 +586,7 @@ impl McpBrokerService {
                 )),
             },
             ToolDiscoveryMode::Direct => {
-                self.execute_target_tool(name, request.arguments, explicit_binding)
+                self.execute_target_tool(name, request.arguments, explicit_binding, deadline)
                     .await
             }
         }
@@ -699,6 +723,7 @@ mod tests {
         let broker = McpBrokerService::new(
             ToolRegistry::new(Vec::new()),
             McpBrokerServiceConfig {
+                broker_budget: kat0_nexus_core::timeouts::BROKER_CEILING,
                 discovery_mode: ToolDiscoveryMode::Progressive,
                 permissions: McpPermissions::default(),
                 read_only: false,
@@ -724,5 +749,161 @@ mod tests {
             child = child[0].take();
         }
         assert!(child.is_null());
+    }
+
+    #[tokio::test]
+    async fn untrusted_turn_blocks_sensitive_and_external_tools_before_invocation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::broker::ToolEventRecorder;
+        use crate::client::{McpToolInvocationResult, McpUpstreamClient};
+        use kat0_nexus_core::error::CoreError;
+        use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+        use kat0_nexus_core::runtime::BoxFuture;
+        use kat0_nexus_core::session::{RuntimeId, SessionId, TurnId};
+        use kat0_nexus_core::traits::{McpSessionIdentity, McpTurnContext};
+
+        struct StubUpstream {
+            calls: AtomicUsize,
+        }
+        impl McpUpstreamClient for StubUpstream {
+            fn server_name(&self) -> &str {
+                "local_stub"
+            }
+            fn list_tools(&self) -> BoxFuture<'_, Result<Vec<McpToolDescriptor>, CoreError>> {
+                Box::pin(async {
+                    Ok(vec![
+                        McpToolDescriptor {
+                            server_name: "local_stub".to_owned(),
+                            name: "sensitive_tool".to_owned(),
+                            upstream_name: "sensitive_tool".to_owned(),
+                            description: None,
+                            input_schema: json!({"type": "object"}),
+                            sensitive: true,
+                            external_resource: false,
+                        },
+                        McpToolDescriptor {
+                            server_name: "local_stub".to_owned(),
+                            name: "external_tool".to_owned(),
+                            upstream_name: "external_tool".to_owned(),
+                            description: None,
+                            input_schema: json!({"type": "object"}),
+                            sensitive: false,
+                            external_resource: true,
+                        },
+                        McpToolDescriptor {
+                            server_name: "local_stub".to_owned(),
+                            name: "readonly_tool".to_owned(),
+                            upstream_name: "readonly_tool".to_owned(),
+                            description: None,
+                            input_schema: json!({"type": "object"}),
+                            sensitive: false,
+                            external_resource: false,
+                        },
+                    ])
+                })
+            }
+            fn call_tool(
+                &self,
+                _: &str,
+                _: Option<Map<String, Value>>,
+                _: Instant,
+            ) -> BoxFuture<'_, Result<McpToolInvocationResult, CoreError>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Ok(McpToolInvocationResult {
+                        text: "ok".to_owned(),
+                        structured: None,
+                        is_error: false,
+                    })
+                })
+            }
+        }
+
+        struct FixedTurnRecorder(McpTurnContext);
+        impl ToolEventRecorder for FixedTurnRecorder {
+            fn resolve_turn(
+                &self,
+                _: Option<&McpSessionIdentity>,
+            ) -> BoxFuture<'_, Result<Option<McpTurnContext>, CoreError>> {
+                let ctx = self.0.clone();
+                Box::pin(async move { Ok(Some(ctx)) })
+            }
+            fn record_tool_exchange<'a>(
+                &'a self,
+                _: Option<McpTurnContext>,
+                _: String,
+                _: String,
+                _: String,
+                _: &'a str,
+                _: bool,
+            ) -> BoxFuture<'a, Option<kat0_nexus_core::session::ContentHash>> {
+                Box::pin(async { None })
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let root = CanonicalWorkspaceRoot::new(dir.path().canonicalize()?.to_string_lossy())?;
+        let upstream = Arc::new(StubUpstream {
+            calls: AtomicUsize::new(0),
+        });
+        let registry = ToolRegistry::new(vec![upstream.clone()]);
+        assert!(registry.refresh().await.is_empty());
+
+        let turn = McpTurnContext {
+            workspace_trusted: false,
+            session: McpSessionIdentity {
+                session_id: SessionId::new("mcp-untrusted-turn")?,
+                workspace_root: root,
+            },
+            turn_id: TurnId::new("t-1")?,
+            runtime_id: RuntimeId::new("claude")?,
+            model_id: "sonnet".to_owned(),
+        };
+        let permissions = McpPermissions {
+            unknown_tool: PermissionDecision::Allow,
+            ..McpPermissions::default()
+        };
+        let broker = McpBrokerService::new(
+            registry,
+            McpBrokerServiceConfig {
+                broker_budget: kat0_nexus_core::timeouts::BROKER_CEILING,
+                discovery_mode: ToolDiscoveryMode::Progressive,
+                permissions,
+                read_only: false,
+                limits: PayloadLimits::default(),
+            },
+            SharedRedactor::default(),
+            None,
+            None,
+            Arc::new(DenyOnAskPrompter),
+            Arc::new(FixedTurnRecorder(turn)),
+        );
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+
+        for blocked in ["sensitive_tool", "external_tool"] {
+            let resp = broker
+                .execute_target_tool(blocked, None, None, deadline)
+                .await
+                .map_err(|err| format!("{err:?}"))?;
+            let CallToolResponse::Complete(result) = resp else {
+                return Err("expected complete error response".into());
+            };
+            assert_eq!(result.is_error, Some(true));
+            assert!(format!("{result:?}").contains("requires a trusted workspace"));
+        }
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+
+        let allowed = broker
+            .execute_target_tool("readonly_tool", None, None, deadline)
+            .await
+            .map_err(|err| format!("{err:?}"))?;
+        let CallToolResponse::Complete(result) = allowed else {
+            return Err("expected complete ok response".into());
+        };
+        assert_ne!(result.is_error, Some(true));
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+        Ok(())
     }
 }

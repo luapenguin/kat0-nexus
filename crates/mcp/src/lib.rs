@@ -44,10 +44,7 @@ pub use manager::{
 };
 pub use output::{MAX_MCP_INLINE_BYTES, MAX_MCP_PREVIEW_BYTES};
 
-/// Reserved intermediary tool names for progressive MCP tool discovery.
-pub const PROGRESSIVE_SEARCH_TOOL: &str = "nexus_search_tools";
-/// Reserved intermediary tool name to describe a single MCP tool schema.
-pub const PROGRESSIVE_DESCRIBE_TOOL: &str = "nexus_describe_tool";
+pub use kat0_nexus_core::mcp::{PROGRESSIVE_DESCRIBE_TOOL, PROGRESSIVE_SEARCH_TOOL};
 /// Reserved intermediary tool name to invoke an authorized MCP tool.
 pub const PROGRESSIVE_CALL_TOOL: &str = "nexus_call_tool";
 /// Built-in read-only local MCP tool to search the active session's FTS5 event history.

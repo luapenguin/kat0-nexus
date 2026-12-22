@@ -98,6 +98,10 @@ impl UnicodeAuditReport {
 /// mixed-script homoglyphs, and Punycode labels.
 #[must_use]
 pub fn audit_text_for_confusables(input: &str) -> UnicodeAuditReport {
+    audit_text(input, is_disallowed_control_char)
+}
+
+fn audit_text(input: &str, disallowed_control: fn(char) -> bool) -> UnicodeAuditReport {
     let mut severity = UnicodeAuditSeverity::Clean;
     let mut findings = Vec::new();
     let mut bidi_points = Vec::new();
@@ -110,7 +114,7 @@ pub fn audit_text_for_confusables(input: &str) -> UnicodeAuditReport {
             push_unique(&mut bidi_points, cp);
         } else if is_invisible_or_zero_width(ch) {
             push_unique(&mut invisible_points, cp);
-        } else if is_disallowed_control_char(ch) {
+        } else if disallowed_control(ch) {
             push_unique(&mut control_points, cp);
         }
     }
@@ -210,10 +214,29 @@ pub fn audit_text_for_confusables(input: &str) -> UnicodeAuditReport {
 pub fn audit_segments_for_confusables<'a>(
     segments: impl IntoIterator<Item = &'a str>,
 ) -> UnicodeAuditReport {
+    audit_segments(segments, is_disallowed_control_char)
+}
+
+/// Audits terminal command segments, allowing ASCII newline and tab as shell whitespace.
+#[must_use]
+pub fn audit_command_segments_for_confusables<'a>(
+    segments: impl IntoIterator<Item = &'a str>,
+) -> UnicodeAuditReport {
+    audit_segments(segments, is_disallowed_command_control_char)
+}
+
+fn is_disallowed_command_control_char(ch: char) -> bool {
+    !matches!(ch, '\n' | '\t') && is_disallowed_control_char(ch)
+}
+
+fn audit_segments<'a>(
+    segments: impl IntoIterator<Item = &'a str>,
+    disallowed_control: fn(char) -> bool,
+) -> UnicodeAuditReport {
     let mut combined_severity = UnicodeAuditSeverity::Clean;
     let mut combined_findings = Vec::new();
     for seg in segments {
-        let report = audit_text_for_confusables(seg);
+        let report = audit_text(seg, disallowed_control);
         if report.severity > combined_severity {
             combined_severity = report.severity;
         }
@@ -383,6 +406,21 @@ mod tests {
             audit_segments_for_confusables(["curl", "https://xn--pple-43d.com", "file\u{202E}txt"]);
         assert!(report.is_denied());
         assert!(report.findings.len() >= 2);
+    }
+
+    #[test]
+    fn command_audit_permits_only_linefeed_and_tab_as_control_characters() {
+        let heredoc = "cat <<EOF\n\tline\nEOF";
+        assert!(!audit_command_segments_for_confusables([heredoc]).is_denied());
+        assert!(audit_text_for_confusables(heredoc).is_denied());
+        assert!(!escape_for_prompt_title(heredoc).contains(['\n', '\t']));
+
+        for ch in [
+            '\0', '\x1b', '\r', '\x7f', '\u{0085}', '\u{2028}', '\u{2029}', '\u{202e}', '\u{200b}',
+        ] {
+            let argument = format!("one{ch}two");
+            assert!(audit_command_segments_for_confusables(["cat", &argument]).is_denied());
+        }
     }
 
     #[test]

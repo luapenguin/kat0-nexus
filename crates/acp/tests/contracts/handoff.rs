@@ -2195,3 +2195,119 @@ async fn turn_outcome_error_emits_typed_rpc_error_notice_and_redacted_cancel_met
     client.close_and_join().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn session_load_replays_images_for_the_owner_and_fork_only() -> TestResult<()> {
+    use super::streaming::new_session;
+    use kat0_nexus_core::session::{ContentHash, Criticality, PayloadBlob, TurnId};
+    use kat0_nexus_core::traits::NewSessionEvent;
+
+    let (codex, _) = build_multi_runtime_adapters()?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let workspace = TempDir::new()?;
+    let mut config = NexusConfig::default();
+    config.limits.max_message_bytes = 4096;
+    let server = build_test_server(
+        config,
+        store.clone(),
+        vec![codex],
+        SecretRedactor::new(),
+        false,
+    )
+    .await?;
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    client.initialize().await?;
+    let owner = SessionId::new(new_session(&mut client, &workspace).await?)?;
+    let other = SessionId::new(new_session(&mut client, &workspace).await?)?;
+    let data = "iVBORw0KGgo=";
+    let image = PayloadBlob::from_bytes(data.as_bytes().to_vec(), 1);
+    let marker = format!(
+        "[image: image/png, ~8 bytes, payload_ref:{}]",
+        image.blob_hash.as_str()
+    );
+    let missing = format!(
+        "[image: image/png, ~8 bytes, payload_ref:{}]",
+        ContentHash::from_bytes(b"not stored").as_str()
+    );
+    let corrupt = PayloadBlob::from_bytes(b"this!===".to_vec(), 1);
+    let invalid = format!(
+        "[image: image/png, ~8 bytes, payload_ref:{}]",
+        corrupt.blob_hash.as_str()
+    );
+    let bad_mime = marker.replace("image/png", "image/svg+xml");
+    let large = PayloadBlob::from_bytes(vec![b'A'; 4096], 1);
+    let large_marker = format!(
+        "[image: image/png, ~3072 bytes, payload_ref:{}]",
+        large.blob_hash.as_str()
+    );
+    let event = |session_id: SessionId, turn: &str, content| -> TestResult<NewSessionEvent> {
+        Ok(NewSessionEvent {
+            session_id,
+            turn_id: TurnId::new(turn)?,
+            runtime_id: RuntimeId::new("codex")?,
+            model_id: None,
+            kind: EventKind::UserPrompt,
+            criticality: Criticality::Critical,
+            content,
+            created_at_ms: 1,
+        })
+    };
+    store
+        .append_event_with_blobs(
+            event(
+                owner.clone(),
+                "image-turn-a",
+                format!("Screen capture\n{marker}"),
+            )?,
+            vec![image.clone()],
+        )
+        .await?;
+    store
+        .append_event_with_blobs(
+            event(
+                owner.clone(),
+                "image-turn-b",
+                format!("{marker}\n{missing}\n{invalid}\n{bad_mime}\n{large_marker}"),
+            )?,
+            vec![image, corrupt, large],
+        )
+        .await?;
+    store
+        .append_event(event(other.clone(), "image-turn-c", marker.clone())?)
+        .await?;
+
+    let fork = SessionId::new("image-fork")?;
+    store
+        .fork_session(owner.clone(), fork.clone(), None, None, 2)
+        .await?;
+
+    for session in [&owner, &fork, &other] {
+        let (response, updates) = client
+            .session_load(session.as_str(), workspace.path(), json!([]))
+            .await?;
+        assert!(response.get("error").is_none(), "{response}");
+        let chunks: Vec<_> = updates
+            .iter()
+            .map(|frame| &frame["params"]["update"])
+            .filter(|update| update["sessionUpdate"] == "user_message_chunk")
+            .map(|update| &update["content"])
+            .collect();
+        if session == &other {
+            assert_eq!(chunks, [&json!({"type":"text","text": marker})]);
+            continue;
+        }
+        let expected_image = json!({"type":"image","mimeType":"image/png","data":data});
+        assert_eq!(
+            chunks,
+            [
+                &json!({"type":"text","text":"Screen capture"}),
+                &expected_image,
+                &expected_image,
+                &json!({"type":"text","text": format!("{missing}\n{invalid}\n{bad_mime}\n{large_marker}")}),
+            ]
+        );
+    }
+
+    client.close_and_join().await?;
+    Ok(())
+}

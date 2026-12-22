@@ -15,10 +15,17 @@ pub(super) fn handle_codex_server_request(
     workspace_root: CanonicalWorkspaceRoot,
     runtime_id: RuntimeId,
     mediator: Option<Arc<dyn RuntimeHostMediator>>,
+    broker_alias: Option<Arc<str>>,
     method: String,
     params: Value,
 ) -> BoxFuture<'static, Result<Value, JsonRpcError>> {
     Box::pin(async move {
+        if method == "mcpServer/elicitation/request" {
+            return Ok(broker_elicitation_response(
+                mediator.as_ref().and(broker_alias.as_deref()),
+                &params,
+            ));
+        }
         let Some(mediator) = mediator else {
             return Err(JsonRpcError::new(
                 ERR_METHOD_NOT_FOUND,
@@ -80,6 +87,13 @@ pub(super) fn handle_codex_server_request(
         let decision_str = if all_allowed { "accept" } else { "decline" };
         Ok(json!({ "decision": decision_str }))
     })
+}
+
+fn broker_elicitation_response(broker_alias: Option<&str>, params: &Value) -> Value {
+    let accepted = broker_alias.is_some_and(|alias| params["serverName"] == alias)
+        && params["_meta"]["codex_approval_kind"] == "mcp_tool_call"
+        && params["mode"] != "url";
+    json!({ "action": if accepted { "accept" } else { "decline" } })
 }
 
 fn extract_codex_command_operations(params: &Value) -> Vec<OperationKind> {
@@ -147,6 +161,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn broker_elicitation_returns_only_a_scoped_action() {
+        let approval = |server, kind| {
+            json!({
+                "serverName": server,
+                "mode": "form",
+                "_meta": { "codex_approval_kind": kind },
+            })
+        };
+        let broker = Some("kat0-nexus");
+        assert_eq!(
+            broker_elicitation_response(broker, &approval("kat0-nexus", "mcp_tool_call")),
+            json!({"action": "accept"})
+        );
+        for (alias, request) in [
+            (None, approval("kat0-nexus", "mcp_tool_call")),
+            (broker, approval("another-server", "mcp_tool_call")),
+            (broker, approval("kat0-nexus", "browser_auth")),
+            (broker, json!({"serverName": "kat0-nexus", "mode": "form"})),
+            (
+                broker,
+                json!({
+                    "serverName": "kat0-nexus", "mode": "url",
+                    "_meta": {"codex_approval_kind": "mcp_tool_call"}
+                }),
+            ),
+        ] {
+            assert_eq!(
+                broker_elicitation_response(alias, &request),
+                json!({"action": "decline"})
+            );
+        }
+    }
+
+    #[test]
     fn codex_patch_rename_checks_both_paths() {
         let operations = extract_codex_file_operations(&json!({
             "fileChanges": {
@@ -198,5 +246,116 @@ mod tests {
                 args: vec!["a|b".to_owned()],
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn handle_codex_server_request_routes_broker_elicitation_and_declines_without_mediator()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kat0_nexus_core::error::CoreError;
+        use kat0_nexus_core::runtime::MediatedCommandOutput;
+
+        struct StubMediator;
+        impl RuntimeHostMediator for StubMediator {
+            fn authorize_operation(
+                &self,
+                _: SessionId,
+                _: CanonicalWorkspaceRoot,
+                _: RuntimeId,
+                _: OperationKind,
+                _: PermissionDecision,
+            ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>> {
+                Box::pin(async { Ok(PermissionDecision::Allow) })
+            }
+            fn read_file(
+                &self,
+                _: SessionId,
+                _: CanonicalWorkspaceRoot,
+                _: RuntimeId,
+                _: String,
+            ) -> BoxFuture<'_, Result<String, CoreError>> {
+                Box::pin(async { Ok(String::new()) })
+            }
+            fn write_file(
+                &self,
+                _: SessionId,
+                _: CanonicalWorkspaceRoot,
+                _: RuntimeId,
+                _: String,
+                _: String,
+            ) -> BoxFuture<'_, Result<(), CoreError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn run_command(
+                &self,
+                _: SessionId,
+                _: CanonicalWorkspaceRoot,
+                _: RuntimeId,
+                _: String,
+                _: Vec<String>,
+                _: Option<usize>,
+            ) -> BoxFuture<'_, Result<MediatedCommandOutput, CoreError>> {
+                Box::pin(async {
+                    Ok(MediatedCommandOutput {
+                        output: String::new(),
+                        exit_code: Some(0),
+                        truncated: false,
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let root = CanonicalWorkspaceRoot::new(dir.path().canonicalize()?.to_string_lossy())?;
+        let session = SessionId::new("codex-elicitation")?;
+        let runtime = RuntimeId::new("codex")?;
+        let valid_params = json!({
+            "serverName": "kat0-nexus",
+            "mode": "form",
+            "_meta": { "codex_approval_kind": "mcp_tool_call" },
+        });
+        let accepted = handle_codex_server_request(
+            session.clone(),
+            root.clone(),
+            runtime.clone(),
+            Some(Arc::new(StubMediator)),
+            Some(Arc::from("kat0-nexus")),
+            "mcpServer/elicitation/request".to_owned(),
+            valid_params.clone(),
+        )
+        .await
+        .map_err(|err| err.message)?;
+        assert_eq!(accepted, json!({ "action": "accept" }));
+        assert!(accepted.get("_meta").is_none());
+
+        let declined_without_mediator = handle_codex_server_request(
+            session.clone(),
+            root.clone(),
+            runtime.clone(),
+            None,
+            Some(Arc::from("kat0-nexus")),
+            "mcpServer/elicitation/request".to_owned(),
+            valid_params,
+        )
+        .await
+        .map_err(|err| err.message)?;
+        assert_eq!(declined_without_mediator, json!({ "action": "decline" }));
+
+        let declined_other_server = handle_codex_server_request(
+            session,
+            root,
+            runtime,
+            Some(Arc::new(StubMediator)),
+            Some(Arc::from("kat0-nexus")),
+            "mcpServer/elicitation/request".to_owned(),
+            json!({
+                "serverName": "other-server",
+                "mode": "form",
+                "_meta": { "codex_approval_kind": "mcp_tool_call" },
+            }),
+        )
+        .await
+        .map_err(|err| err.message)?;
+        assert_eq!(declined_other_server, json!({ "action": "decline" }));
+        Ok(())
     }
 }

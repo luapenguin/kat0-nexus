@@ -80,7 +80,7 @@ pub(super) fn build_codex_turn_start_params(
     params
 }
 
-fn sanitize_codex_key(name: &str) -> String {
+pub(super) fn sanitize_codex_key(name: &str) -> String {
     name.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' || c == '-' {

@@ -22,5 +22,6 @@ pub mod runtime;
 pub mod session;
 pub mod text;
 pub mod time;
+pub mod timeouts;
 pub mod traits;
 pub mod unicode;

@@ -67,6 +67,10 @@ pub enum CoreError {
     #[error("runtime error: {0}")]
     RuntimeNotInstalled(String),
 
+    /// An external runtime closed its output before completing a request.
+    #[error("runtime error: {0}")]
+    RuntimeExited(String),
+
     /// An external runtime did not answer within its time budget.
     #[error("runtime error: {0}")]
     RuntimeTimedOut(String),

@@ -156,6 +156,11 @@ pub(crate) async fn run_mcp_bridge(paths: &AppPaths) -> Result<ExitCode, CoreErr
     let service = McpBrokerService::new(
         registry.clone(),
         McpBrokerServiceConfig {
+            broker_budget: kat0_nexus_core::timeouts::derive_timeouts(
+                std::time::Duration::from_secs(config.orchestrator.turn_idle_timeout_secs),
+                std::time::Duration::from_secs(config.orchestrator.turn_max_timeout_secs),
+            )
+            .broker_budget,
             discovery_mode: config.mcp.tool_discovery,
             permissions: config.permissions.mcp.clone(),
             read_only: config.permissions.profile == "read-only",
