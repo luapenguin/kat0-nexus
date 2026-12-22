@@ -3,6 +3,11 @@
 //! Streaming turn event sink, activity summary tracker, and ACP tool/plan/diff
 //! notification mappers.
 
+mod files;
+
+pub(super) use files::MAX_FILE_ACTIVITY;
+use files::{FileLocation, MAX_LOCATIONS, sanitize_tool_locations};
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
@@ -13,11 +18,13 @@ use agent_client_protocol::v1::schema::{
 };
 use kat0_nexus_core::capabilities::NegotiatedClientCapabilities;
 use kat0_nexus_core::config::PayloadLimits;
-use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nexus_core::permissions::{
+    CanonicalWorkspaceRoot, ProtectedCredentialRoots, WorkspaceRootSet,
+};
 use kat0_nexus_core::redaction::SecretRedactor;
 use kat0_nexus_core::runtime::{
-    PlanStep, PlanStepPriority, ToolCallEventKind, ToolCallEventStatus, ToolDiff, ToolLocation,
-    TurnEvent, TurnEventSink,
+    PlanStep, PlanStepPriority, ToolCallEventKind, ToolCallEventStatus, ToolDiff, TurnEvent,
+    TurnEventSink,
 };
 use kat0_nexus_core::session::{SessionId, TaskStatus};
 use serde_json::Value;
@@ -36,6 +43,8 @@ const MAX_TOOL_SUMMARY_BYTES: usize = 1_536;
 const MAX_TRACKED_TOOLS_PER_TURN: usize = 32;
 #[derive(Debug, Clone)]
 struct RecordedToolActivity {
+    kind: Option<ToolCallEventKind>,
+    locations: Vec<FileLocation>,
     call_id: String,
     title: String,
     status: ToolCallEventStatus,
@@ -89,29 +98,14 @@ pub(super) struct TurnActivityTracker {
 }
 
 impl TurnActivityTracker {
-    fn record_tool_started(&self, call_id: String, title: String, status: ToolCallEventStatus) {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(existing) = guard.tools.iter_mut().find(|t| t.call_id == call_id) {
-            existing.title = title;
-            existing.status = status;
-            return;
-        }
-        if guard.tools.len() < MAX_TRACKED_TOOLS_PER_TURN {
-            guard.tools.push(RecordedToolActivity {
-                call_id,
-                title,
-                status,
-                output_preview: None,
-            });
-        }
-    }
-
     fn record_tool_updated(
         &self,
         call_id: &str,
         title: Option<&str>,
         status: Option<ToolCallEventStatus>,
         output: Option<&str>,
+        kind: Option<ToolCallEventKind>,
+        locations: Vec<FileLocation>,
     ) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let preview = output.map(|o| {
@@ -119,6 +113,14 @@ impl TurnActivityTracker {
             truncate_utf8(single.trim(), MAX_COMPACT_PREVIEW_BYTES).to_owned()
         });
         if let Some(existing) = guard.tools.iter_mut().find(|t| t.call_id == call_id) {
+            if kind.is_some() {
+                existing.kind = kind;
+            }
+            for loc in locations {
+                if existing.locations.len() < MAX_LOCATIONS && !existing.locations.contains(&loc) {
+                    existing.locations.push(loc);
+                }
+            }
             if let Some(t) = title {
                 existing.title = t.to_owned();
             }
@@ -132,6 +134,8 @@ impl TurnActivityTracker {
             }
         } else if guard.tools.len() < MAX_TRACKED_TOOLS_PER_TURN {
             guard.tools.push(RecordedToolActivity {
+                kind,
+                locations,
                 call_id: call_id.to_owned(),
                 title: title.unwrap_or("tool").to_owned(),
                 status: status.unwrap_or(ToolCallEventStatus::InProgress),
@@ -156,7 +160,8 @@ impl TurnActivityTracker {
 pub(super) struct TurnSinkContext<'a> {
     pub(super) caps: NegotiatedClientCapabilities,
     pub(super) session_id: &'a SessionId,
-    pub(super) cwd: &'a CanonicalWorkspaceRoot,
+    pub(super) roots: WorkspaceRootSet,
+    pub(super) credentials: ProtectedCredentialRoots,
     pub(super) limits: PayloadLimits,
     pub(super) redactor: &'a SecretRedactor,
     pub(super) tracker: &'a TurnActivityTracker,
@@ -168,11 +173,12 @@ pub(super) fn make_turn_sink(ctx: TurnSinkContext<'_>) -> TurnEventForwarder {
         terminals: AgentTerminalStreamer::new(
             ctx.caps,
             ctx.session_id.clone(),
-            ctx.cwd.clone(),
+            ctx.roots.primary().clone(),
             ctx.limits.max_terminal_stream_bytes,
             ctx.redactor.clone(),
         ),
-        cwd: ctx.cwd.clone(),
+        roots: ctx.roots,
+        credentials: ctx.credentials,
         limits: ctx.limits,
         redactor: ctx.redactor.clone(),
         tracker: ctx.tracker.clone(),
@@ -186,7 +192,8 @@ pub(super) fn make_turn_sink(ctx: TurnSinkContext<'_>) -> TurnEventForwarder {
 /// Maps runtime turn events to redacted ACP updates and hands them to the outbox.
 pub(super) struct TurnEventForwarder {
     terminals: AgentTerminalStreamer,
-    cwd: CanonicalWorkspaceRoot,
+    roots: WorkspaceRootSet,
+    credentials: ProtectedCredentialRoots,
     limits: PayloadLimits,
     redactor: SecretRedactor,
     tracker: TurnActivityTracker,
@@ -208,8 +215,14 @@ impl TurnEventForwarder {
             }
             for (call_id, closed) in std::mem::take(&mut self.tools) {
                 if !closed {
-                    self.tracker
-                        .record_tool_updated(&call_id, None, Some(status), None);
+                    self.tracker.record_tool_updated(
+                        &call_id,
+                        None,
+                        Some(status),
+                        None,
+                        None,
+                        Vec::new(),
+                    );
                     let update = tool_status_update(call_id, status);
                     self.outbox.push_tool_closure(update.clone(), update);
                 }
@@ -306,20 +319,31 @@ impl TurnEventForwarder {
                 let mut tc = ToolCall::new(call_id.clone(), safe_title.clone())
                     .kind(map_tool_kind_to_acp(kind))
                     .status(map_tool_status_to_acp(status));
-                let safe_locs = sanitize_tool_locations(&self.cwd, locations);
+                let (safe_locs, files) = sanitize_tool_locations(
+                    &self.roots,
+                    &self.credentials,
+                    &self.redactor,
+                    locations,
+                );
                 if !safe_locs.is_empty() {
                     tc = tc.locations(safe_locs);
                 }
                 if let Some(d) = diff
                     && let Some(content_item) =
-                        sanitize_tool_diff(&self.cwd, self.limits, &self.redactor, d)
+                        sanitize_tool_diff(self.roots.primary(), self.limits, &self.redactor, d)
                 {
                     tc = tc.content(vec![content_item]);
                 }
                 if self.outbox.push_tool_start(tc) {
                     self.tools.insert(call_id.clone(), is_final(status));
-                    self.tracker
-                        .record_tool_started(call_id, safe_title, status);
+                    self.tracker.record_tool_updated(
+                        &call_id,
+                        Some(&safe_title),
+                        Some(status),
+                        None,
+                        Some(kind),
+                        files,
+                    );
                 }
             }
             TurnEvent::ToolCallUpdated {
@@ -343,8 +367,14 @@ impl TurnEventForwarder {
                 };
                 let safe_title = title.map(|t| self.redactor.redact(&t));
                 let safe_output = output.map(|o| self.redactor.redact(&o));
+                let (locations, files) = sanitize_tool_locations(
+                    &self.roots,
+                    &self.credentials,
+                    &self.redactor,
+                    locations,
+                );
                 let fields = build_tool_call_update_fields(ToolCallUpdateBuild {
-                    sink_cwd: &self.cwd,
+                    sink_cwd: self.roots.primary(),
                     limits: self.limits,
                     redactor: &self.redactor,
                     safe_title: safe_title.clone(),
@@ -375,6 +405,8 @@ impl TurnEventForwarder {
                         safe_title.as_deref(),
                         status,
                         safe_output.as_deref(),
+                        kind,
+                        files,
                     );
                 }
             }
@@ -423,7 +455,7 @@ struct ToolCallUpdateBuild<'a> {
     kind: Option<ToolCallEventKind>,
     status: Option<ToolCallEventStatus>,
     safe_output: Option<String>,
-    locations: Vec<ToolLocation>,
+    locations: Vec<ToolCallLocation>,
     diff: Option<ToolDiff>,
 }
 
@@ -449,9 +481,8 @@ fn build_tool_call_update_fields(input: ToolCallUpdateBuild<'_>) -> ToolCallUpda
     if let Some(s) = status {
         fields = fields.status(map_tool_status_to_acp(s));
     }
-    let safe_locs = sanitize_tool_locations(sink_cwd, locations);
-    if !safe_locs.is_empty() {
-        fields = fields.locations(safe_locs);
+    if !locations.is_empty() {
+        fields = fields.locations(locations);
     }
     let mut content_items = Vec::new();
     if let Some(d) = diff
@@ -511,23 +542,6 @@ fn map_task_status_to_acp_plan(status: TaskStatus) -> PlanEntryStatus {
     }
 }
 
-fn sanitize_tool_locations(
-    cwd: &CanonicalWorkspaceRoot,
-    locations: Vec<ToolLocation>,
-) -> Vec<ToolCallLocation> {
-    let mut out = Vec::with_capacity(locations.len());
-    for loc in locations {
-        if let Ok(resolved) = resolve_contained_workspace_path(cwd, &loc.path) {
-            let mut acp_loc = ToolCallLocation::new(resolved);
-            if let Some(line) = loc.line {
-                acp_loc = acp_loc.line(line);
-            }
-            out.push(acp_loc);
-        }
-    }
-    out
-}
-
 fn sanitize_tool_diff(
     cwd: &CanonicalWorkspaceRoot,
     limits: PayloadLimits,
@@ -585,7 +599,8 @@ mod tests {
             let mut sink = make_turn_sink(TurnSinkContext {
                 caps: NegotiatedClientCapabilities::default(),
                 session_id: &sid,
-                cwd: &cwd,
+                roots: WorkspaceRootSet::single(cwd.clone()),
+                credentials: Default::default(),
                 limits,
                 redactor: &redactor,
                 tracker: &tracker,
@@ -666,7 +681,8 @@ mod tests {
                 ..NegotiatedClientCapabilities::default()
             },
             session_id: &sid,
-            cwd: &cwd,
+            roots: WorkspaceRootSet::single(cwd.clone()),
+            credentials: Default::default(),
             limits,
             redactor: &redactor,
             tracker: &tracker,
@@ -770,7 +786,8 @@ mod tests {
         let mut sink = make_turn_sink(TurnSinkContext {
             caps: NegotiatedClientCapabilities::default(),
             session_id: &sid,
-            cwd: &cwd,
+            roots: WorkspaceRootSet::single(cwd.clone()),
+            credentials: Default::default(),
             limits,
             redactor: &redactor,
             tracker: &tracker,

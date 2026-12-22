@@ -7,7 +7,7 @@ use kat0_nexus_core::time::now_epoch_ms;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 /// Latest SQLite schema version supported by this build.
-pub(crate) const LATEST_SCHEMA_VERSION: u32 = 11;
+pub(crate) const LATEST_SCHEMA_VERSION: u32 = 12;
 
 /// DDL creating the `schema_migrations` ledger table.
 const SCHEMA_MIGRATIONS_DDL: &str = r#"
@@ -320,6 +320,25 @@ ALTER TABLE token_metrics ADD COLUMN real_cache_creation_input_tokens INTEGER;
 ALTER TABLE token_metrics ADD COLUMN real_cache_read_input_tokens INTEGER;
 "#;
 
+const MIGRATION_V12: &str = r#"
+CREATE TABLE session_file_activity (
+    activity_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    event_id INTEGER REFERENCES session_events(event_id),
+    turn_id TEXT NOT NULL,
+    runtime_id TEXT NOT NULL,
+    rel_path TEXT NOT NULL CHECK (length(CAST(rel_path AS BLOB)) BETWEEN 1 AND 1024),
+    line INTEGER CHECK (line IS NULL OR line BETWEEN 1 AND 4294967295),
+    touch_kind TEXT NOT NULL CHECK (touch_kind IN ('read','search','edit','delete','move')),
+    status TEXT NOT NULL CHECK (status IN ('completed','failed')),
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+CREATE INDEX idx_session_file_activity_session_event
+    ON session_file_activity(session_id, event_id DESC, activity_id DESC);
+CREATE INDEX idx_session_file_activity_session_path
+    ON session_file_activity(session_id, rel_path);
+"#;
+
 const MIGRATIONS: &[(u32, &str)] = &[
     (1, MIGRATION_V1),
     (2, MIGRATION_V2),
@@ -332,6 +351,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (9, MIGRATION_V9),
     (10, MIGRATION_V10),
     (11, MIGRATION_V11),
+    (12, MIGRATION_V12),
 ];
 
 /// Applies pending SQLite schema migrations atomically up to [`LATEST_SCHEMA_VERSION`]
@@ -418,12 +438,12 @@ mod tests {
     }
 
     #[test]
-    fn file_backed_v9_and_v10_upgrade_to_v11_and_preserve_metrics() -> TestResult {
+    fn file_backed_v9_through_v11_upgrade_to_v12_and_preserve_metrics() -> TestResult {
         use crate::sqlite::SqliteStore;
         use kat0_nexus_core::session::{CacheTokenUsage, SessionId};
         use kat0_nexus_core::traits::SessionStore;
 
-        for initial in [9, 10] {
+        for initial in [9, 10, 11] {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("legacy.db");
             let conn = Connection::open(&path)?;
@@ -461,6 +481,50 @@ mod tests {
             assert_eq!(
                 metrics[1].cache_tokens,
                 CacheTokenUsage::from_counts(None, Some(0))
+            );
+            // Verify v12 session_file_activity works after upgrade and STRICT/CHECK rules hold.
+            let touch = kat0_nexus_core::session::files::SessionFileTouch {
+                session_id: session.clone(),
+                event_id: None,
+                turn_id: kat0_nexus_core::session::TurnId::new("t")?,
+                runtime_id: kat0_nexus_core::session::RuntimeId::new("codex")?,
+                rel_path: kat0_nexus_core::session::files::WorkspaceRelPath::new("src/main.rs")?,
+                line: std::num::NonZeroU32::new(4),
+                touch_kind: kat0_nexus_core::session::files::FileTouchKind::Edit,
+                status: kat0_nexus_core::session::files::FileTouchOutcome::Completed,
+                created_at_ms: 2,
+            };
+            reopened.append_file_activity(std::slice::from_ref(&touch), 10)?;
+            assert_eq!(reopened.recent_file_activity(&session, 10)?, vec![touch]);
+            drop(reopened);
+
+            // Idempotency: running apply_migrations again on v12 is a no-op and STRICT rejects bad data.
+            let mut verify_conn = Connection::open(&path)?;
+            apply_migrations(&mut verify_conn)?;
+            let version: u32 =
+                verify_conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(version, LATEST_SCHEMA_VERSION);
+            assert!(
+                verify_conn
+                    .execute(
+                        "INSERT INTO session_file_activity
+                            (session_id, event_id, turn_id, runtime_id, rel_path, line, touch_kind, status, created_at_ms)
+                         VALUES ('s', NULL, 't', 'codex', 'a', 0, 'edit', 'completed', 1)",
+                        [],
+                    )
+                    .is_err()
+            );
+            assert!(
+                verify_conn
+                    .execute(
+                        "INSERT INTO session_file_activity
+                            (session_id, event_id, turn_id, runtime_id, rel_path, line, touch_kind, status, created_at_ms)
+                         VALUES ('s', NULL, 't', 'codex', 'a', 1, 'unknown', 'completed', 1)",
+                        [],
+                    )
+                    .is_err()
             );
         }
         Ok(())

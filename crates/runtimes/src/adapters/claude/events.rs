@@ -241,7 +241,7 @@ impl Events {
                         title: truncate_utf8(&adapter.tracer.redact(name), 256).to_owned(),
                         kind: tools::event_kind(name),
                         status: ToolCallEventStatus::Pending,
-                        locations: Vec::new(),
+                        locations: tools::locations(name, &block["input"], &adapter.tracer),
                         diff: None,
                     });
                 }
@@ -433,7 +433,8 @@ mod tests {
                 usage: wire::Usage::default(),
                 content: json!([
                     {"type": "text", "text": " world"},
-                    {"type": "tool_use", "id": "t1", "name": "Read"}
+                    {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "src/lib.rs", "offset": 12}},
+                    {"type": "tool_use", "id": "t2", "name": "Grep", "input": {"path": "src", "offset": 5}}
                 ]),
             },
             &adapter,
@@ -453,13 +454,24 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(
-            recorded
-                .iter()
-                .filter(|evt| matches!(evt, TurnEvent::ToolCallStarted { .. }))
-                .count(),
-            1
-        );
+        let started: Vec<_> = recorded
+            .iter()
+            .filter_map(|evt| match evt {
+                TurnEvent::ToolCallStarted {
+                    call_id, locations, ..
+                } => Some((call_id.as_str(), locations)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started.len(), 2);
+        assert_eq!(started[0].0, "t1");
+        assert_eq!(started[0].1.len(), 1);
+        assert_eq!(started[0].1[0].path, "src/lib.rs");
+        assert_eq!(started[0].1[0].line, Some(12));
+        assert_eq!(started[1].0, "t2");
+        assert_eq!(started[1].1.len(), 1);
+        assert_eq!(started[1].1[0].path, "src");
+        assert_eq!(started[1].1[0].line, None);
         Ok(())
     }
 }

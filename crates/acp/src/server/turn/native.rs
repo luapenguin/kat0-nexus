@@ -50,12 +50,12 @@ pub(super) struct PreparedNativeSession {
 }
 
 pub(super) struct TurnExecutionRequest<'a> {
+    pub(super) workspace_roots: &'a kat0_nexus_core::permissions::WorkspaceRootSet,
     pub(super) state: &'a Arc<ServerState>,
     pub(super) out_tx: &'a mpsc::Sender<Value>,
     pub(super) adapter: &'a dyn RuntimeAdapter,
     pub(super) session_id: &'a SessionId,
     pub(super) turn_id: &'a TurnId,
-    pub(super) cwd: &'a CanonicalWorkspaceRoot,
     pub(super) model: &'a ModelDescriptor,
     pub(super) reasoning: Option<String>,
     pub(super) service_tier_for_turn: Option<String>,
@@ -248,7 +248,7 @@ async fn start_and_configure_native_session(
         out_tx,
         adapter,
         session_id,
-        &plan.cwd,
+        plan.workspace_roots.primary(),
         &plan.model.model_id,
         plan.reasoning.as_deref(),
     )
@@ -321,7 +321,7 @@ pub(super) async fn ensure_or_reconstruct_native_session(
         return start_and_configure_native_session(state, out_tx, adapter, session_id, plan).await;
     };
 
-    let sandbox = native_sandbox_policy(state, session_id, &plan.cwd).await;
+    let sandbox = native_sandbox_policy(state, session_id, plan.workspace_roots.primary()).await;
     match adapter
         .configure_session(
             session_id,
@@ -593,7 +593,8 @@ async fn run_turn_delivering_updates(
     let (sink, forwarder) = make_turn_sink(TurnSinkContext {
         caps,
         session_id: req.session_id,
-        cwd: req.cwd,
+        roots: req.workspace_roots.clone(),
+        credentials: req.state.credential_roots.clone(),
         limits,
         redactor,
         tracker,
@@ -671,7 +672,7 @@ pub(super) async fn run_turn_with_single_reconstruction(
         service_tier_for_turn: req.service_tier_for_turn.clone(),
         context_window: req.context_window.clone(),
         session_id: req.session_id.clone(),
-        workspace_root: req.cwd.clone(),
+        workspace_root: req.workspace_roots.primary().clone(),
         turn_id: req.turn_id.clone(),
         native_session: req.native_session.clone(),
         model_id: req.model.model_id.clone(),
@@ -763,7 +764,7 @@ async fn reconstruct_and_retry_turn(
         req.out_tx,
         req.adapter,
         req.session_id,
-        req.cwd,
+        req.workspace_roots.primary(),
         &req.model.model_id,
         req.reasoning.as_deref(),
     )
@@ -806,7 +807,7 @@ async fn reconstruct_and_retry_turn(
         service_tier_for_turn: req.service_tier_for_turn.clone(),
         context_window: req.context_window.clone(),
         session_id: req.session_id.clone(),
-        workspace_root: req.cwd.clone(),
+        workspace_root: req.workspace_roots.primary().clone(),
         turn_id: req.turn_id.clone(),
         native_session: restarted,
         model_id: req.model.model_id.clone(),

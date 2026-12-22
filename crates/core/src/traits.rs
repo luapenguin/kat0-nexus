@@ -64,30 +64,21 @@ pub struct NewSessionEvent {
 
 /// Persistence boundary for logical sessions, checkpoints, and workspace trust.
 pub trait SessionStore {
-    /// Atomically appends one session's batch.
-    ///
-    /// Rejects batches larger than `limit` in full, rejects batches with mixed
-    /// `session_id` values or `event_id` references not belonging to that
-    /// session, and treats an empty batch as a no-op (even when `limit == 0`).
-    /// Stores without file activity support return an error.
+    /// Atomically appends one session's batch. Reject oversized batches, mixed
+    /// sessions and foreign events. An empty batch always succeeds.
     fn append_file_activity(
         &self,
-        _batch: &[SessionFileTouch],
-        _limit: usize,
-    ) -> Result<(), CoreError> {
-        Err(CoreError::Storage("file activity is unsupported".into()))
-    }
+        batch: &[SessionFileTouch],
+        limit: usize,
+    ) -> Result<(), CoreError>;
 
-    /// Returns at most `limit` touches ordered by descending event and activity
-    /// ID (`limit == 0` returns an empty list). Stores without file activity
-    /// support return an error.
+    /// Returns at most `limit` touches ordered by descending event and activity ID.
+    /// A zero limit returns an empty list.
     fn recent_file_activity(
         &self,
-        _session_id: &SessionId,
-        _limit: usize,
-    ) -> Result<Vec<SessionFileTouch>, CoreError> {
-        Err(CoreError::Storage("file activity is unsupported".into()))
-    }
+        session_id: &SessionId,
+        limit: usize,
+    ) -> Result<Vec<SessionFileTouch>, CoreError>;
 
     /// Ensures a logical session exists in storage.
     fn ensure_session(

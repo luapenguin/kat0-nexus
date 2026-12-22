@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use kat0_nexus_core::capabilities::TraceParent;
 use kat0_nexus_core::jsonrpc::{ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError};
-use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nexus_core::permissions::WorkspaceRootSet;
 use kat0_nexus_core::runtime::{ModelDescriptor, NativeSessionHandle, PromptImage, PromptResource};
 use kat0_nexus_core::session::{SessionId, TurnId};
 use tokio::sync::oneshot;
@@ -21,7 +21,7 @@ use super::super::state::{LogicalSessionState, QueuedPrompt, ServerState, TurnLi
 const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) struct ReservedTurnPlan {
-    pub(super) cwd: CanonicalWorkspaceRoot,
+    pub(super) workspace_roots: WorkspaceRootSet,
     pub(super) model: ModelDescriptor,
     pub(super) service_tier_for_turn: Option<String>,
     pub(super) context_window: Option<String>,
@@ -54,11 +54,18 @@ fn claim_slot(
             "no available runtime models discovered for this session",
         ));
     };
+    let workspace_roots =
+        WorkspaceRootSet::new(session.cwd.clone(), session.additional_roots.clone()).map_err(
+            |_| {
+                wake_next_prompt(session);
+                JsonRpcError::new(ERR_INTERNAL, "invalid workspace roots")
+            },
+        )?;
     session.lifecycle = TurnLifecycle::Running {
         turn_id: turn_id.clone(),
     };
     Ok(ReservedTurnPlan {
-        cwd: session.cwd.clone(),
+        workspace_roots,
         existing_native: session.native_sessions.get(&model.runtime_id).cloned(),
         service_tier_for_turn: session
             .selection
@@ -211,6 +218,7 @@ mod tests {
     use crate::AcpServer;
     use crate::config_options::SessionSelection;
     use kat0_nexus_core::config::NexusConfig;
+    use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
     use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
     use kat0_nexus_core::session::RuntimeId;
     use kat0_nexus_runtimes::AgentRegistry;

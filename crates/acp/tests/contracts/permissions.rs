@@ -2210,7 +2210,7 @@ async fn stage3_inline_tool_diffs_and_locations_redact_validate_workspace_and_bo
 
     let server = build_test_server(
         cfg,
-        store,
+        store.clone(),
         vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
         redactor,
         false,
@@ -2255,6 +2255,16 @@ async fn stage3_inline_tool_diffs_and_locations_redact_validate_workspace_and_bo
                 old_text: Some("fn old() {}\n".to_owned()),
                 new_text: format!("pub fn updated() {{ let _ = \"{DIFF_SECRET}\"; }}\n"),
             }),
+        },
+        // Claude reports the final outcome without repeating its start metadata.
+        TurnEvent::ToolCallUpdated {
+            call_id: "diff-ok".into(),
+            title: None,
+            kind: None,
+            status: Some(ToolCallEventStatus::Completed),
+            output: None,
+            locations: vec![],
+            diff: None,
         },
         // 2. Oversized diff (> 256 bytes) -> degrades to bounded text summary.
         TurnEvent::ToolCallUpdated {
@@ -2303,6 +2313,23 @@ async fn stage3_inline_tool_diffs_and_locations_redact_validate_workspace_and_bo
         .await?;
     let (resp, updates) = client.read_until_response(pid, DEFAULT_IO_TIMEOUT).await?;
     assert_eq!(resp["result"]["stopReason"], "end_turn");
+
+    let touches = store
+        .recent_file_activity(SessionId::new(&session_id)?, 10)
+        .await?;
+    assert_eq!(touches.len(), 2);
+    assert!(
+        touches
+            .iter()
+            .all(|item| item.rel_path.as_str() == "src/lib.rs"
+                && item.event_id.is_some()
+                && item.touch_kind == kat0_nexus_core::session::files::FileTouchKind::Edit)
+    );
+    assert!(
+        touches
+            .iter()
+            .any(|item| item.line.map(std::num::NonZeroU32::get) == Some(15))
+    );
 
     // Verify 1: valid inline diff emitted with secret redacted and outside location stripped.
     let diff_ok = updates
@@ -2748,6 +2775,165 @@ async fn stage1_session_permission_modes_fork_reset_and_active_turn_lock() -> Te
                 .any(|opt| { opt["id"] == "nexus_permissions" && opt["currentValue"] == "auto" })),
         "fork must reset nexus_permissions to auto: {fork_resp}"
     );
+
+    client.close_and_join().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stage4_file_activity_persists_antigravity_kinds_and_degrades_on_store_error()
+-> TestResult<()> {
+    let workspace = TempDir::new()?;
+    let canonical_ws = workspace.path().canonicalize()?;
+    std::fs::create_dir_all(canonical_ws.join("src"))?;
+    let a_file = canonical_ws.join("src/a.rs");
+    let b_file = canonical_ws.join("src/b.rs");
+    std::fs::write(&a_file, "pub fn a() {}\n")?;
+    std::fs::write(&b_file, "pub fn b() {}\n")?;
+
+    let db_dir = TempDir::new()?;
+    let db_path = db_dir.path().join("stage4.db");
+    let store = AsyncSqliteStore::open(&db_path).await?;
+    let (_codex, agy) = build_multi_runtime_adapters()?;
+
+    let mut cfg = NexusConfig::default();
+    cfg.orchestrator.default_agent = "antigravity".to_owned();
+    let server = build_test_server(
+        cfg,
+        store.clone(),
+        vec![Arc::clone(&agy) as Arc<dyn RuntimeAdapter>],
+        SecretRedactor::new(),
+        false,
+    )
+    .await?;
+
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    let _ = client.initialize().await?;
+    let new_resp = client.session_new(&canonical_ws, json!([])).await?;
+    let session_id = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+
+    // Turn 1: Antigravity-style multi-kind tool calls feed `session_file_activity`.
+    agy.set_extra_turn_events(vec![
+        TurnEvent::ToolCallStarted {
+            call_id: "agy-read".to_owned(),
+            title: "Read src/a.rs".to_owned(),
+            kind: ToolCallEventKind::Read,
+            status: ToolCallEventStatus::Completed,
+            locations: vec![ToolLocation {
+                path: a_file.to_string_lossy().into_owned(),
+                line: Some(1),
+            }],
+            diff: None,
+        },
+        TurnEvent::ToolCallStarted {
+            call_id: "agy-search".to_owned(),
+            title: "Search src".to_owned(),
+            kind: ToolCallEventKind::Search,
+            status: ToolCallEventStatus::Completed,
+            locations: vec![ToolLocation {
+                path: "src".to_owned(),
+                line: None,
+            }],
+            diff: None,
+        },
+        TurnEvent::ToolCallStarted {
+            call_id: "agy-move".to_owned(),
+            title: "Move src/b.rs".to_owned(),
+            kind: ToolCallEventKind::Move,
+            status: ToolCallEventStatus::Completed,
+            locations: vec![ToolLocation {
+                path: b_file.to_string_lossy().into_owned(),
+                line: None,
+            }],
+            diff: None,
+        },
+        TurnEvent::ToolCallStarted {
+            call_id: "agy-delete".to_owned(),
+            title: "Delete src/old.rs".to_owned(),
+            kind: ToolCallEventKind::Delete,
+            status: ToolCallEventStatus::Failed,
+            locations: vec![ToolLocation {
+                path: "src/old.rs".to_owned(),
+                line: None,
+            }],
+            diff: None,
+        },
+    ]);
+    let p1 = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "inspect and move"}]
+            }),
+        )
+        .await?;
+    let (r1, _) = client.read_until_response(p1, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(r1["result"]["stopReason"], "end_turn");
+
+    let touches = store
+        .recent_file_activity(SessionId::new(&session_id)?, 10)
+        .await?;
+    assert_eq!(touches.len(), 4);
+    assert!(touches.iter().any(|t| {
+        t.rel_path.as_str() == "src/a.rs"
+            && t.touch_kind == kat0_nexus_core::session::files::FileTouchKind::Read
+            && t.line.map(std::num::NonZeroU32::get) == Some(1)
+    }));
+    assert!(touches.iter().any(|t| {
+        t.rel_path.as_str() == "src"
+            && t.touch_kind == kat0_nexus_core::session::files::FileTouchKind::Search
+    }));
+    assert!(touches.iter().any(|t| {
+        t.rel_path.as_str() == "src/b.rs"
+            && t.touch_kind == kat0_nexus_core::session::files::FileTouchKind::Move
+    }));
+    assert!(touches.iter().any(|t| {
+        t.rel_path.as_str() == "src/old.rs"
+            && t.touch_kind == kat0_nexus_core::session::files::FileTouchKind::Delete
+            && t.status == kat0_nexus_core::session::files::FileTouchOutcome::Failed
+    }));
+
+    // Turn 2: Inject a SQLite failure specifically on `session_file_activity` inserts;
+    // the turn MUST degrade gracefully with a warning rather than failing the prompt.
+    let conn = rusqlite::Connection::open(&db_path)?;
+    conn.execute_batch(
+        "CREATE TRIGGER fail_file_activity BEFORE INSERT ON session_file_activity
+         BEGIN SELECT RAISE(ABORT, 'simulated file activity failure'); END;",
+    )?;
+    drop(conn);
+
+    agy.set_extra_turn_events(vec![TurnEvent::ToolCallStarted {
+        call_id: "agy-read-2".to_owned(),
+        title: "Read src/a.rs".to_owned(),
+        kind: ToolCallEventKind::Read,
+        status: ToolCallEventStatus::Completed,
+        locations: vec![ToolLocation {
+            path: a_file.to_string_lossy().into_owned(),
+            line: Some(1),
+        }],
+        diff: None,
+    }]);
+    let p2 = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "degrade on storage failure"}]
+            }),
+        )
+        .await?;
+    let (r2, _) = client.read_until_response(p2, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(r2["result"]["stopReason"], "end_turn");
+
+    // Still only the 4 rows from Turn 1; Turn 2 did not abort the turn.
+    let after = store
+        .recent_file_activity(SessionId::new(&session_id)?, 10)
+        .await?;
+    assert_eq!(after.len(), 4);
 
     client.close_and_join().await?;
     Ok(())

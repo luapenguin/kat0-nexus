@@ -4,6 +4,7 @@
 
 mod events;
 mod events_fts;
+mod file_activity;
 mod fork;
 mod policies;
 mod sessions;

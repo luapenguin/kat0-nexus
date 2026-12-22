@@ -216,7 +216,7 @@ async fn execute_reserved_prompt(
         &turn_id,
         &plan.model.runtime_id,
         Some(&plan.model.model_id),
-        &plan.cwd,
+        plan.workspace_roots.primary(),
     )
     .await?;
 
@@ -331,7 +331,7 @@ async fn execute_reserved_prompt(
             adapter: adapter.as_ref(),
             session_id: &session_id,
             turn_id: &turn_id,
-            cwd: &plan.cwd,
+            workspace_roots: &plan.workspace_roots,
             model: &plan.model,
             reasoning: plan.reasoning,
             service_tier_for_turn: plan.service_tier_for_turn,
