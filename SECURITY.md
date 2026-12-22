@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-`kat0-nexus` (`v0.2.1`) enforces strict security invariants across its modular Rust workspace (`kat0-nexus-core`, `kat0-nexus-context`, `kat0-nexus-store`, `kat0-nexus-mcp`, `kat0-nexus-runtimes`, `kat0-nexus-acp`, and the `kat0-nexus` CLI). This document defines those non-negotiable invariants and explains how to report vulnerabilities responsibly.
+`kat0-nexus` (`v0.3.0`) enforces strict security invariants across its modular Rust workspace (`kat0-nexus-core`, `kat0-nexus-context`, `kat0-nexus-store`, `kat0-nexus-mcp`, `kat0-nexus-runtimes`, `kat0-nexus-acp`, and the `kat0-nexus` CLI). This document defines those non-negotiable invariants and explains how to report vulnerabilities responsibly.
 
 ## Non-negotiable security invariants
 
