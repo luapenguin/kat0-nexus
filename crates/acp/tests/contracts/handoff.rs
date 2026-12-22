@@ -2317,3 +2317,167 @@ async fn session_load_replays_images_for_the_owner_and_fork_only() -> TestResult
     client.close_and_join().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn verified_active_files_follow_runtime_switches_and_recheck_disk() -> TestResult<()> {
+    use crate::support::fake_acp_client::{ConfigurableMockRuntime, MockModelSpec};
+    use kat0_nexus_core::runtime::{ToolCallEventKind, ToolCallEventStatus, ToolLocation};
+    let workspace = TempDir::new()?;
+    let root = workspace.path().canonicalize()?;
+    let external = TempDir::new()?;
+    for name in ["keep.rs", "removed.rs", "old.rs", "swap.rs"] {
+        std::fs::write(root.join(name), "never copy file contents")?;
+    }
+    for args in [
+        vec!["init", "-q"],
+        vec!["add", "keep.rs"],
+        vec![
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "initial",
+        ],
+    ] {
+        assert!(
+            StdCommand::new("git")
+                .args(args)
+                .current_dir(&root)
+                .status()?
+                .success()
+        );
+    }
+    std::fs::write(
+        root.join(".git/info/exclude"),
+        "removed.rs\nold.rs\nrenamed.rs\nswap.rs\n",
+    )?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    store
+        .set_workspace_trust(
+            CanonicalWorkspaceRoot::new(root.to_string_lossy())?,
+            TrustScope::Persistent,
+            1,
+        )
+        .await?;
+    let mut runtimes = Vec::new();
+    for id in ["codex", "antigravity", "claude"] {
+        runtimes.push(Arc::new(ConfigurableMockRuntime::new(
+            id,
+            id,
+            vec![MockModelSpec {
+                model_id: "test",
+                display_name: "Test",
+                reasoning: vec![],
+                context_window_tokens: None,
+            }],
+            vec![],
+            None,
+            id,
+        )?));
+    }
+    runtimes[0].set_extra_turn_events(vec![TurnEvent::ToolCallStarted {
+        call_id: "read".into(),
+        title: "Inspect".into(),
+        kind: ToolCallEventKind::Read,
+        status: ToolCallEventStatus::Completed,
+        locations: [
+            "keep.rs",
+            "removed.rs",
+            "old.rs",
+            "swap.rs",
+            "../escape",
+            ".env",
+            "absent.rs",
+        ]
+        .into_iter()
+        .map(|path| ToolLocation {
+            path: path.into(),
+            line: Some(3),
+        })
+        .collect(),
+        diff: None,
+    }]);
+    let server = build_test_server(
+        NexusConfig::default(),
+        store.clone(),
+        runtimes
+            .iter()
+            .map(|r| r.clone() as Arc<dyn RuntimeAdapter>)
+            .collect(),
+        SecretRedactor::new(),
+        false,
+    )
+    .await?;
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    client.initialize().await?;
+    let new = client.session_new(&root, json!([])).await?;
+    let session = new["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing session")?;
+    for (index, model) in [
+        "codex:test",
+        "antigravity:test",
+        "claude:test",
+        "codex:test",
+        "antigravity:test",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (change, _) = client.set_config_option(session, "model", model).await?;
+        assert!(change["error"].is_null(), "{change}");
+        let id = client
+            .send_request_raw(
+                "session/prompt",
+                json!({"sessionId":session,"prompt":[{"type":"text","text":"continue"}]}),
+            )
+            .await?;
+        let (reply, _) = client.read_until_response(id, DEFAULT_IO_TIMEOUT).await?;
+        assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+        if index == 0 {
+            std::fs::remove_file(root.join("removed.rs"))?;
+            std::fs::rename(root.join("old.rs"), root.join("renamed.rs"))?;
+            std::fs::remove_file(root.join("swap.rs"))?;
+            std::os::unix::fs::symlink(external.path(), root.join("swap.rs"))?;
+            continue;
+        }
+        let prompts = runtimes[index % 3].recorded_prompts();
+        let handoff = prompts
+            .last()
+            .and_then(|p| p.handoff_context.as_deref())
+            .ok_or("missing handoff")?;
+        if index == 4 {
+            assert!(!handoff.contains("<active_files "));
+            continue;
+        }
+        if index == 3 {
+            store
+                .set_workspace_trust(
+                    CanonicalWorkspaceRoot::new(root.to_string_lossy())?,
+                    TrustScope::Denied,
+                    2,
+                )
+                .await?;
+        }
+        let section = handoff
+            .split_once("<active_files ")
+            .and_then(|(_, body)| body.split_once("</active_files>"))
+            .ok_or_else(|| format!("missing active files: {handoff}"))?
+            .0;
+        assert!(section.contains("keep.rs") && section.contains("exists"));
+        for excluded in [
+            "removed.rs",
+            "old.rs",
+            "swap.rs",
+            "escape",
+            ".env",
+            "absent.rs",
+            "never copy file contents",
+        ] {
+            assert!(!section.contains(excluded), "{section}");
+        }
+    }
+    Ok(())
+}

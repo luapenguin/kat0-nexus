@@ -4,6 +4,13 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
+### Added
+
+- Include a bounded `<active_files>` map in cross-runtime handoffs for trusted workspaces. It prioritizes edits, recent failures and referenced files, and drops stale exploratory paths without reading file contents.
+- Measure handoff rendering with 128 verified file touches in `context bench`.
+
 ### Changed
 
 - Show Claude file locations in ACP and record validated relative file activity for Codex, Antigravity and Claude. Session forks retain activity through the selected event.

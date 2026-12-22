@@ -380,6 +380,7 @@ pub(super) async fn ensure_or_reconstruct_native_session(
                 state,
                 out_tx,
                 HandoffBuildRequest {
+                    roots: Some(&plan.workspace_roots),
                     session_id,
                     runtime_id: &plan.model.runtime_id,
                     prompt_text,
@@ -778,6 +779,7 @@ async fn reconstruct_and_retry_turn(
         req.state,
         req.out_tx,
         HandoffBuildRequest {
+            roots: Some(req.workspace_roots),
             session_id: req.session_id,
             runtime_id: &req.model.runtime_id,
             prompt_text: &req.prompt_text,

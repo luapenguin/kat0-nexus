@@ -329,6 +329,7 @@ fn evaluate_builder(
             let start = Instant::now();
             let pkg = builder.build_with_nonce(
                 HandoffInput {
+                    active_files: &[],
                     session_id: sc.session_id.clone(),
                     target_runtime: sc.target_runtime.clone(),
                     checkpoint: sc.checkpoint.as_ref(),

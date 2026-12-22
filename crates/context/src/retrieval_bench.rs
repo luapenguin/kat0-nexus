@@ -335,6 +335,7 @@ pub fn run_retrieval_benchmark(
         // 1) Full history replay (baseline).
         let full_pkg = builder_full.build(
             HandoffInput {
+                active_files: &[],
                 session_id: sid.clone(),
                 target_runtime: runtime_dst.clone(),
                 checkpoint: None,
@@ -356,6 +357,7 @@ pub fn run_retrieval_benchmark(
         // 2) Optimized WITHOUT retrieval.
         let no_ret_pkg = builder_opt.build(
             HandoffInput {
+                active_files: &[],
                 session_id: sid.clone(),
                 target_runtime: runtime_dst.clone(),
                 checkpoint: Some(&checkpoint),
@@ -377,6 +379,7 @@ pub fn run_retrieval_benchmark(
         // 3) Optimized WITH FTS5 v4 retrieval + 20% budget reserve.
         let with_ret_pkg = builder_opt.build(
             HandoffInput {
+                active_files: &[],
                 session_id: sid,
                 target_runtime: runtime_dst.clone(),
                 checkpoint: Some(&checkpoint),

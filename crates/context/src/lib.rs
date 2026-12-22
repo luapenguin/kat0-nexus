@@ -4,7 +4,7 @@
 //!
 //! Builds incremental or conservatively reconstructed, deduplicated, delimited
 //! handoff packages (`<user_directives>`, `<task_state>`, `<workspace_diff>`,
-//! `<tool_failures>`, `<recent_events_delta>`, `<tool_output_refs>`) using
+//! `<tool_failures>`, `<active_files>`, `<recent_events_delta>`, `<tool_output_refs>`) using
 //! offline BPE token counting (`tiktoken-rs`), strictly protecting critical
 //! content from lossy compression or truncation and preventing recursive
 //! handoff-inside-handoff bloat.

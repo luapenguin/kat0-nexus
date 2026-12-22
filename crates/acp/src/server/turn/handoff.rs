@@ -48,6 +48,7 @@ const MAX_PAYLOAD_REFS_PER_HANDOFF: usize = 32;
 const MAX_PAYLOAD_REF_BYTES_PER_HANDOFF: usize = 8 * 1024 * 1024;
 
 pub(super) struct HandoffBuildRequest<'a> {
+    pub(super) roots: Option<&'a kat0_nexus_core::permissions::WorkspaceRootSet>,
     pub(super) session_id: &'a SessionId,
     pub(super) runtime_id: &'a RuntimeId,
     pub(super) prompt_text: &'a str,
@@ -104,6 +105,7 @@ pub(super) async fn build_handoff_if_needed(
     req: HandoffBuildRequest<'_>,
 ) -> Result<Option<(HandoffPackage, String)>, JsonRpcError> {
     let HandoffBuildRequest {
+        roots,
         session_id,
         runtime_id,
         prompt_text,
@@ -192,7 +194,14 @@ pub(super) async fn build_handoff_if_needed(
         .context
         .compression
         .backend_for(compression_enabled);
+    let active_files = match roots {
+        Some(roots) if budget.max_tokens() >= 640 => {
+            super::file_verify::verified_activity(state, session_id, roots, active_workspace).await
+        }
+        _ => Vec::new(),
+    };
     let sources = Arc::new(HandoffSources {
+        active_files,
         builder: HandoffBuilder::new(budget, state.config.context.deduplicate),
         compressor: if backend == CompressionBackend::Noop {
             Arc::new(NoopCompressor)
@@ -251,6 +260,7 @@ pub(super) async fn build_handoff_if_needed(
 
 /// Owned inputs shared by the successive builds of a single handoff.
 struct HandoffSources {
+    active_files: Vec<super::file_verify::VerifiedTouch>,
     builder: HandoffBuilder,
     compressor: Arc<dyn PromptCompressor>,
     session_id: SessionId,
@@ -270,6 +280,7 @@ impl HandoffSources {
     fn build(&self, retrieved_events: &[SessionEvent]) -> HandoffPackage {
         self.builder.build(
             HandoffInput {
+                active_files: &self.active_files,
                 session_id: self.session_id.clone(),
                 target_runtime: self.target_runtime.clone(),
                 checkpoint: self.checkpoint.as_ref(),
@@ -578,6 +589,7 @@ mod tests {
             &server.state,
             &out_tx,
             HandoffBuildRequest {
+                roots: None,
                 session_id: &SessionId::new("handoff-test")?,
                 runtime_id: &RuntimeId::new("handoff-test")?,
                 prompt_text: "resume",
