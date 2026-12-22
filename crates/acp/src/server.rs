@@ -269,6 +269,7 @@ impl AcpServer {
         let prompter = Arc::new(AcpMcpPrompter::new(
             Arc::clone(&outbound_rpc),
             timeouts.permission_prompt_cap,
+            Arc::downgrade(&self.state),
         ));
         let recorder = Arc::new(AcpMcpEventRecorder::new(
             self.state.store.clone(),
@@ -315,6 +316,10 @@ impl AcpServer {
                 None
             }
         };
+
+        if let Some(manager) = &mcp_manager {
+            let _ = permission_manager.mcp_manager.set(Arc::downgrade(manager));
+        }
 
         Arc::new(Services {
             mcp_manager,

@@ -19,7 +19,9 @@ use std::time::Duration;
 use kat0_nexus_core::config::{AgentConfig, McpAccessMode, PayloadLimits};
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::mcp::{LOCAL_BROKER_SERVER_NAME, McpServerInjection};
-use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+use kat0_nexus_core::permissions::{
+    CanonicalWorkspaceRoot, NativeSandboxPolicy, SessionPermissionMode,
+};
 use kat0_nexus_core::redaction::WireTracer;
 use kat0_nexus_core::runtime::{
     BoxFuture, ConfirmedSessionConfig, NativeSessionHandle, PromptInput, RuntimeAdapter,
@@ -43,8 +45,8 @@ use self::approvals::handle_codex_server_request;
 use self::catalog::{parse_codex_collaboration_modes, parse_codex_models};
 use self::events::{extract_codex_model, handle_codex_notification};
 use self::launch::{
-    build_codex_ephemeral_args, build_codex_prompt_items, build_codex_turn_start_params,
-    effective_codex_sandbox_mode, map_codex_approval_policy,
+    build_codex_ephemeral_args, build_codex_prompt_items, build_codex_turn_sandbox_policy,
+    build_codex_turn_start_params, effective_codex_sandbox_mode, map_codex_approval_policy,
 };
 
 use self::turn::{TurnCompletion, TurnNotifications};
@@ -67,6 +69,7 @@ enum CodexTurn {
 struct CodexControl {
     thread_id: String,
     sandbox: Option<NativeSandboxPolicy>,
+    sandbox_downgraded_for_ask: bool,
     broker_alias: Option<Arc<str>>,
     supports_interrupt: bool,
     stdin: Option<ChildStdinHandle>,
@@ -362,6 +365,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                     *slot.control.lock().unwrap_or_else(PoisonError::into_inner) = CodexControl {
                         thread_id: native_id.clone(),
                         sandbox: Some(sandbox),
+                        sandbox_downgraded_for_ask: false,
                         broker_alias,
                         supports_interrupt,
                         stdin: Some(client.stdin_handle()),
@@ -432,7 +436,15 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                 let client = guard.as_mut().ok_or_else(|| {
                     CoreError::NativeSessionLost("Codex subprocess is unavailable".to_owned())
                 })?;
-                let broker_alias = {
+                let permission_mode = match &input.host_mediator {
+                    Some(mediator) => {
+                        mediator
+                            .session_permission_mode(input.session_id.clone())
+                            .await
+                    }
+                    None => SessionPermissionMode::Auto,
+                };
+                let (broker_alias, baseline_sandbox, previously_downgraded) = {
                     let mut control = slot.control.lock().unwrap_or_else(PoisonError::into_inner);
                     if control.thread_id != input.native_session.native_session_id {
                         return Err(CoreError::NativeSessionLost(
@@ -440,16 +452,27 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                         ));
                     }
                     control.turn = CodexTurn::Starting;
-                    control.broker_alias.clone()
+                    (
+                        control.broker_alias.clone(),
+                        control.sandbox.clone(),
+                        control.sandbox_downgraded_for_ask,
+                    )
                 };
                 let _reset_turn = ResetTurn(&slot.control);
 
+                let (turn_sandbox_policy, next_downgraded) = build_codex_turn_sandbox_policy(
+                    baseline_sandbox.as_ref(),
+                    &input.workspace_root,
+                    permission_mode,
+                    previously_downgraded,
+                );
                 let params = build_codex_turn_start_params(
                     &input.native_session.native_session_id,
                     &input.model_id,
                     input.reasoning_effort.as_deref(),
                     input.mode_id.as_deref(),
                     build_codex_prompt_items(&input),
+                    turn_sandbox_policy,
                 );
 
                 let session_id = input.session_id.clone();
@@ -504,7 +527,13 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                     .await;
 
                 let start_result = match start_res {
-                    Ok(res) => res,
+                    Ok(res) => {
+                        slot.control
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .sandbox_downgraded_for_ask = next_downgraded;
+                        res
+                    }
                     Err(err) => {
                         if matches!(err, CoreError::RuntimeTimedOut(_)) {
                             slot.control

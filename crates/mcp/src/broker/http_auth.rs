@@ -341,6 +341,19 @@ impl LocalHttpBroker {
         self.session_token.as_ref()
     }
 
+    pub(crate) fn sdk_binding(
+        &self,
+        identity: &McpSessionIdentity,
+    ) -> Result<BrokerSessionBinding, CoreError> {
+        self.session_tokens
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .find(|entry| &entry.binding.identity == identity)
+            .map(|entry| entry.binding.clone())
+            .ok_or_else(|| CoreError::PermissionDenied("MCP session binding unavailable".into()))
+    }
+
     /// Returns the underlying [`McpBrokerService`].
     #[must_use]
     pub fn service(&self) -> &McpBrokerService {

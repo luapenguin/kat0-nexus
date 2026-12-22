@@ -17,6 +17,7 @@ use crate::framing::{generate_framing_nonce, neutralize_closing_tags};
 use crate::mcp::McpServerInjection;
 use crate::permissions::{
     CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationKind, PermissionDecision,
+    SessionPermissionMode,
 };
 use crate::session::{RuntimeId, SessionId, TaskStatus, TurnId, TurnState};
 
@@ -197,12 +198,49 @@ pub struct MediatedCommandOutput {
     pub truncated: bool,
 }
 
+/// Local safety checks that can reject a runtime tool before policy evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimePermissionDenial {
+    /// The runtime did not provide the required command sandbox.
+    CommandSandboxRequired,
+    /// The filesystem path failed native containment checks.
+    InvalidWorkspacePath,
+    /// The native tool request could not be mediated safely.
+    UnsupportedToolRequest,
+}
+
 /// Bidirectional host-mediation boundary (`proxy-approver`) injected into
 /// runtime adapters during turns so `codex app-server` (`requestApproval`) and
 /// ACP runtimes (`session/request_permission`, `fs/*`, `terminal/*`) enforce
 /// the exact same centralized workspace policy, `cap-std` containment, and
 /// `kat0-nexus ∩ runtime` intersection.
 pub trait RuntimeHostMediator: Send + Sync {
+    /// Reports a runtime-side denial using a fixed, host-rendered category.
+    fn notify_runtime_denial(
+        &self,
+        _session_id: SessionId,
+        _category: RuntimePermissionDenial,
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    /// Returns the active interactive session permission mode for `session_id`.
+    fn session_permission_mode(
+        &self,
+        _session_id: SessionId,
+    ) -> BoxFuture<'_, SessionPermissionMode> {
+        Box::pin(async { SessionPermissionMode::Auto })
+    }
+
+    /// Resolves the registered additional root owning an absolute native path.
+    fn additional_workspace_root(
+        &self,
+        _session_id: SessionId,
+        _path: String,
+    ) -> BoxFuture<'_, Option<CanonicalWorkspaceRoot>> {
+        Box::pin(async { None })
+    }
+
     /// Authorizes `operation` within `workspace_root`, escalating to the user
     /// when effective policy evaluates to `Ask` and never weakening `Deny`.
     fn authorize_operation(
@@ -244,6 +282,20 @@ pub trait RuntimeHostMediator: Send + Sync {
         args: Vec<String>,
         output_byte_limit: Option<usize>,
     ) -> BoxFuture<'_, Result<MediatedCommandOutput, CoreError>>;
+
+    /// Relays a host-backed MCP message using the logical turn's session identity.
+    fn broker_message(
+        &self,
+        _session_id: SessionId,
+        _workspace_root: CanonicalWorkspaceRoot,
+        _message: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value, CoreError>> {
+        Box::pin(async {
+            Err(CoreError::PermissionDenied(
+                "host MCP transport unavailable".into(),
+            ))
+        })
+    }
 
     /// Mediates an `elicitation/create` (`form` or `url`) request originated by
     /// a child runtime to the frontend ACP client after schema, size, URL, and

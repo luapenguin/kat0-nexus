@@ -10,6 +10,8 @@
 
 mod classifier;
 mod evaluator;
+mod session_mode;
+pub use session_mode::SessionPermissionMode;
 mod paths;
 mod step_outputs;
 #[cfg(test)]
@@ -22,6 +24,11 @@ use crate::error::CoreError;
 
 pub use classifier::{filter_allowlisted_env, git_read_subcommand, is_allowed_subprocess_env_key};
 pub(crate) use classifier::{has_shell_metacharacters, is_shell_program};
+/// Identifies files that control agent execution or workspace permissions.
+pub fn targets_agent_control_files(path: &str) -> bool {
+    paths::targets_agent_control_files(path)
+}
+
 pub use evaluator::{PolicyEvaluation, WorkspacePolicyEvaluator};
 use paths::targets_personal_credentials;
 pub use paths::{

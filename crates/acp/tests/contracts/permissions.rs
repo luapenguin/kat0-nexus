@@ -2587,3 +2587,162 @@ arg_patterns = ["**"]
     client.close_and_join().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn stage1_session_permission_modes_fork_reset_and_active_turn_lock() -> TestResult<()> {
+    let workspace = TempDir::new()?;
+    let ws_canon = CanonicalWorkspaceRoot::new(workspace.path().canonicalize()?.to_string_lossy())?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    store
+        .set_workspace_trust(ws_canon, TrustScope::Persistent, 1)
+        .await?;
+
+    let (codex, agy) = build_multi_runtime_adapters()?;
+    let mut cfg = NexusConfig::default();
+    cfg.permissions.filesystem.write = false;
+    let server = build_test_server(
+        cfg,
+        store.clone(),
+        vec![codex.clone(), agy],
+        SecretRedactor::new(),
+        false,
+    )
+    .await?;
+
+    let dialogs = Arc::new(AtomicUsize::new(0));
+    let dialogs_ref = Arc::clone(&dialogs);
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1)
+        .with_server_request_responder(Box::new(move |method, _| {
+            if method == "session/request_permission" {
+                dialogs_ref.fetch_add(1, Ordering::SeqCst);
+                return Ok(json!({"outcome":{"outcome":"selected","optionId":"allow_once"}}));
+            }
+            Err((-32601, format!("unexpected request: {method}")))
+        }));
+    client.initialize().await?;
+
+    let created = client.session_new(workspace.path(), json!([])).await?;
+    let session_id = created["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+
+    // Unknown mode (including `bypass`) is rejected.
+    let bad_req = client
+        .send_request_raw(
+            "session/set_config_option",
+            json!({
+                "sessionId": session_id,
+                "configId": "nexus_permissions",
+                "value": "bypass"
+            }),
+        )
+        .await?;
+    let (bad_resp, _) = client
+        .read_until_response(bad_req, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert!(
+        bad_resp.get("error").is_some(),
+        "bypass must never be accepted: {bad_resp}"
+    );
+
+    // 1. Switch to AcceptEdits -> regular workspace write succeeds without a permission dialog.
+    let set_accept = client
+        .send_request_raw(
+            "session/set_config_option",
+            json!({
+                "sessionId": session_id,
+                "configId": "nexus_permissions",
+                "value": "accept_edits"
+            }),
+        )
+        .await?;
+    let (accept_resp, _) = client
+        .read_until_response(set_accept, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert!(accept_resp.get("error").is_none(), "{accept_resp}");
+
+    codex.set_mediated_fs_action(Some(MockFsAction::Write {
+        path: "accepted.txt".to_owned(),
+        content: "accept-edits-ok".to_owned(),
+    }));
+    let p1 = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "write in accept_edits"}]
+            }),
+        )
+        .await?;
+    let (r1, _) = client.read_until_response(p1, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(r1["result"]["stopReason"], "end_turn");
+    assert_eq!(dialogs.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("accepted.txt"))?,
+        "accept-edits-ok"
+    );
+
+    // 2. Switch to DontAsk -> regular write under write=false is denied without prompting.
+    let set_dont_ask = client
+        .send_request_raw(
+            "session/set_config_option",
+            json!({
+                "sessionId": session_id,
+                "configId": "nexus_permissions",
+                "value": "dont_ask"
+            }),
+        )
+        .await?;
+    let (dont_ask_resp, _) = client
+        .read_until_response(set_dont_ask, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert!(dont_ask_resp.get("error").is_none(), "{dont_ask_resp}");
+
+    codex.set_mediated_fs_action(Some(MockFsAction::Write {
+        path: "blocked.txt".to_owned(),
+        content: "must-not-write".to_owned(),
+    }));
+    let p2 = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "write in dont_ask"}]
+            }),
+        )
+        .await?;
+    let (r2, _) = client.read_until_response(p2, DEFAULT_IO_TIMEOUT).await?;
+    assert!(
+        r2.get("error").is_some(),
+        "dont_ask must deny interactive write"
+    );
+    assert_eq!(dialogs.load(Ordering::SeqCst), 0);
+    assert!(!workspace.path().join("blocked.txt").exists());
+
+    // 3. Fork resets `nexus_permissions` back to `auto`.
+    let fork_req = client
+        .send_request_raw(
+            "session/fork",
+            json!({
+                "sessionId": session_id,
+                "cwd": workspace.path().to_str().ok_or("utf8")?
+            }),
+        )
+        .await?;
+    let (fork_resp, _) = client
+        .read_until_response(fork_req, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert!(fork_resp.get("error").is_none(), "{fork_resp}");
+    assert!(
+        fork_resp["result"]["configOptions"]
+            .as_array()
+            .is_some_and(|opts| opts
+                .iter()
+                .any(|opt| { opt["id"] == "nexus_permissions" && opt["currentValue"] == "auto" })),
+        "fork must reset nexus_permissions to auto: {fork_resp}"
+    );
+
+    client.close_and_join().await?;
+    Ok(())
+}

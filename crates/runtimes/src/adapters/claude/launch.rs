@@ -80,6 +80,8 @@ pub(super) fn args(
         "--no-chrome",
         "--permission-prompts",
         "host",
+        "--permission-prompt-tool",
+        "stdio",
         "--permission-mode",
         "manual",
         "--setting-sources",
@@ -262,6 +264,16 @@ impl<'a> Child<'a> {
         request: wire::Request<'_>,
         deadline: Instant,
     ) -> Result<Option<Value>, CoreError> {
+        self.control_with_sdk(id, request, deadline, None).await
+    }
+
+    pub(super) async fn control_with_sdk(
+        &mut self,
+        id: &str,
+        request: wire::Request<'_>,
+        deadline: Instant,
+        sdk: Option<(&SessionMcp, &kat0_nexus_core::runtime::PromptInput)>,
+    ) -> Result<Option<Value>, CoreError> {
         self.send(&wire::request(id, request), deadline).await?;
         loop {
             match self.receive(deadline).await? {
@@ -283,8 +295,17 @@ impl<'a> Child<'a> {
                     request_id,
                     request,
                 } => {
-                    self.send(&wire::deny(&request_id, &request), deadline)
-                        .await?;
+                    let response = if let Some((mcp, input)) = sdk {
+                        timeout_at(
+                            deadline,
+                            mcp.sdk_response(input, &request_id, &request, false),
+                        )
+                        .await
+                        .map_err(|_| Self::timed_out())?
+                    } else {
+                        wire::deny(&request_id, &request)
+                    };
+                    self.send(&response, deadline).await?;
                 }
                 wire::Frame::Result {
                     is_error: true,
@@ -385,6 +406,7 @@ mod tests {
                         assert_eq!(remaining.next(), Some("stream-json"))
                     }
                     "--permission-prompts" => assert_eq!(remaining.next(), Some("host")),
+                    "--permission-prompt-tool" => assert_eq!(remaining.next(), Some("stdio")),
                     "--permission-mode" => assert_eq!(remaining.next(), Some("manual")),
                     "--setting-sources" => {
                         let sources = remaining.next();
@@ -496,6 +518,7 @@ mod tests {
                 ephemeral_session_token: Some("synthetic-bearer".into()),
             }],
             McpAccessMode::LocalBroker,
+            false,
         )?;
 
         for (mcp, expect_disallowed_bash, expect_sandbox) in

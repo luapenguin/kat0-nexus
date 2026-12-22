@@ -586,6 +586,7 @@ pub(crate) async fn handle_session_fork(
             .get(&source_id)
             .map(|s| {
                 let mut sel = s.selection.clone();
+                sel.permission_mode = Default::default();
                 sel.force_fresh_handoff = false;
                 sel
             })

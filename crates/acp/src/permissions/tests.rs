@@ -251,6 +251,7 @@ async fn denials_without_a_dialog_send_one_redacted_bounded_notice()
         temp.path().join(".ssh/id_ed25519"),
         "protected-file-content",
     )?;
+    std::os::unix::fs::symlink("missing-target", temp.path().join("dangling"))?;
     let redactor = SharedRedactor::default();
     redactor.register(SECRET.into());
     let mut config = PermissionsConfig::default();
@@ -300,6 +301,8 @@ async fn denials_without_a_dialog_send_one_redacted_bounded_notice()
         (read(".ssh/id_ed25519"), "personal_credential_access"),
         (write(".git/config"), "git_metadata_write_blocked"),
         (write("../x"), "symlink_write_blocked"),
+        (read("dangling"), "path_resolution_not_found"),
+        (write("dangling"), "path_resolution_not_found"),
     ] {
         let label = format!("{operation:?}");
         let decision = authorize(operation).await?;
@@ -1043,5 +1046,529 @@ async fn mediated_command_uses_the_derived_timeout() -> Result<(), Box<dyn std::
     assert!(
         matches!(result, Err(CoreError::Runtime(message)) if message.contains("timed out after 1s"))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_session_grant_is_reused_and_revoked() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let session = SessionId::new("grant-session")?;
+    let runtime = RuntimeId::new("test-runtime")?;
+    let mut config = PermissionsConfig::default();
+    config.filesystem.write = false;
+    let (manager, mut out_rx) = test_manager(
+        AsyncSqliteStore::open_in_memory().await?,
+        SharedRedactor::default(),
+        ProtectedCredentialRoots::default(),
+        config,
+    );
+    manager
+        .session_trusts
+        .write()
+        .await
+        .insert((session.clone(), root.clone()), TrustScope::Session);
+    let authorize = |path: &str| {
+        manager.authorize_operation(
+            session.clone(),
+            root.clone(),
+            runtime.clone(),
+            OperationKind::FilesystemWrite {
+                path: path.to_owned(),
+            },
+            PermissionDecision::Allow,
+        )
+    };
+    let mut first = authorize("one.txt");
+    let request = tokio::select! {
+        frame = out_rx.recv() => frame.ok_or("permission channel closed")?,
+        result = &mut first => return Err(format!("expected an escalation, got {result:?}").into()),
+    };
+    assert_eq!(request["method"], "session/request_permission");
+    assert!(
+        request["params"]["options"]
+            .as_array()
+            .is_some_and(|options| {
+                options
+                    .iter()
+                    .any(|option| option["optionId"] == "allow_session")
+            })
+    );
+    manager.rpc.resolve_response(
+        request["id"].clone(),
+        Some(json!({"outcome":{"outcome":"selected","optionId":"allow_session"}})),
+        None,
+    );
+    assert_eq!(first.await?, PermissionDecision::Allow);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), authorize("two.txt")).await??,
+        PermissionDecision::Allow,
+    );
+    assert_eq!(authorize(".git/config").await?, PermissionDecision::Deny);
+    let _notice = out_rx.try_recv()?;
+    manager.clear_session_trust(&session).await;
+    assert_eq!(
+        manager.session_grants.read().await.lookup(
+            &session,
+            &root,
+            &session_grants::GrantKey::WorkspaceWriteDir(Default::default()),
+        ),
+        None
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_deny_overrides_accept_edits_and_auto_while_allow_survives_dont_ask()
+-> Result<(), Box<dyn std::error::Error>> {
+    use kat0_nexus_core::permissions::SessionPermissionMode;
+
+    let temp = tempfile::tempdir()?;
+    let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let session = SessionId::new("precedence-session")?;
+    let runtime = RuntimeId::new("test-runtime")?;
+    let config = PermissionsConfig::default();
+    let (manager, mut out_rx) = test_manager(
+        AsyncSqliteStore::open_in_memory().await?,
+        SharedRedactor::default(),
+        ProtectedCredentialRoots::default(),
+        config,
+    );
+    manager
+        .register_session_roots(
+            session.clone(),
+            WorkspaceRootSet::new(root.clone(), Vec::new())?,
+        )
+        .await;
+    manager
+        .session_trusts
+        .write()
+        .await
+        .insert((session.clone(), root.clone()), TrustScope::Session);
+    manager
+        .session_modes
+        .write()
+        .await
+        .insert(session.clone(), SessionPermissionMode::Ask);
+
+    // 1. Deny writes in `.` for this session while in Ask mode.
+    let mut denied_write = manager.authorize_operation(
+        session.clone(),
+        root.clone(),
+        runtime.clone(),
+        OperationKind::FilesystemWrite {
+            path: "a.txt".to_owned(),
+        },
+        PermissionDecision::Allow,
+    );
+    let req = tokio::select! {
+        frame = out_rx.recv() => frame.ok_or("channel closed")?,
+        res = &mut denied_write => return Err(format!("expected prompt, got {res:?}").into()),
+    };
+    manager.rpc.resolve_response(
+        req["id"].clone(),
+        Some(json!({"outcome":{"outcome":"selected","optionId":"deny_session"}})),
+        None,
+    );
+    assert_eq!(denied_write.await?, PermissionDecision::Deny);
+
+    // Switching to AcceptEdits or Auto must still enforce the session Deny.
+    for mode in [
+        SessionPermissionMode::AcceptEdits,
+        SessionPermissionMode::Auto,
+    ] {
+        manager
+            .session_modes
+            .write()
+            .await
+            .insert(session.clone(), mode);
+        assert_eq!(
+            manager
+                .authorize_operation(
+                    session.clone(),
+                    root.clone(),
+                    runtime.clone(),
+                    OperationKind::FilesystemWrite {
+                        path: "b.txt".to_owned(),
+                    },
+                    PermissionDecision::Allow,
+                )
+                .await?,
+            PermissionDecision::Deny,
+            "session Deny must hold in {mode:?}"
+        );
+        let _ = out_rx.try_recv();
+    }
+
+    // 2. Allow `cargo test ...` for this session, then switch to DontAsk.
+    manager
+        .session_modes
+        .write()
+        .await
+        .insert(session.clone(), SessionPermissionMode::Ask);
+    let mut allowed_cmd = manager.authorize_operation(
+        session.clone(),
+        root.clone(),
+        runtime.clone(),
+        OperationKind::TerminalCommand {
+            command: "cargo".to_owned(),
+            args: vec!["test".to_owned(), "unit".to_owned()],
+        },
+        PermissionDecision::Allow,
+    );
+    let req = tokio::select! {
+        frame = out_rx.recv() => frame.ok_or("channel closed")?,
+        res = &mut allowed_cmd => return Err(format!("expected prompt, got {res:?}").into()),
+    };
+    manager.rpc.resolve_response(
+        req["id"].clone(),
+        Some(json!({"outcome":{"outcome":"selected","optionId":"allow_session"}})),
+        None,
+    );
+    assert_eq!(allowed_cmd.await?, PermissionDecision::Allow);
+
+    manager
+        .session_modes
+        .write()
+        .await
+        .insert(session.clone(), SessionPermissionMode::DontAsk);
+    // Already-allowed CommandPrefix continues working in DontAsk without prompting.
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.authorize_operation(
+                session.clone(),
+                root.clone(),
+                runtime.clone(),
+                OperationKind::TerminalCommand {
+                    command: "cargo".to_owned(),
+                    args: vec!["test".to_owned(), "other".to_owned()],
+                },
+                PermissionDecision::Allow,
+            ),
+        )
+        .await??,
+        PermissionDecision::Allow
+    );
+    // Unapproved command is denied immediately in DontAsk.
+    assert_eq!(
+        manager
+            .authorize_operation(
+                session,
+                root,
+                runtime,
+                OperationKind::TerminalCommand {
+                    command: "python3".to_owned(),
+                    args: vec!["script.py".to_owned()],
+                },
+                PermissionDecision::Allow,
+            )
+            .await?,
+        PermissionDecision::Deny
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_grants_exclude_high_risk_support_relative_exact_paths_and_enforce_fifo_cap()
+-> Result<(), Box<dyn std::error::Error>> {
+    use kat0_nexus_core::permissions::SessionPermissionMode;
+
+    let temp = tempfile::tempdir()?;
+    let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let session = SessionId::new("scope-session")?;
+    let child = SessionId::new("child-scope-session")?;
+    let runtime = RuntimeId::new("test-runtime")?;
+    let mut config = PermissionsConfig::default();
+    config.filesystem.write = false;
+    config.terminal.build = PermissionDecision::Ask;
+    config.terminal.test = PermissionDecision::Ask;
+    config.terminal.lint = PermissionDecision::Ask;
+    let (manager, mut out_rx) = test_manager(
+        AsyncSqliteStore::open_in_memory().await?,
+        SharedRedactor::default(),
+        ProtectedCredentialRoots::default(),
+        config,
+    );
+    manager
+        .register_session_roots(
+            session.clone(),
+            WorkspaceRootSet::new(root.clone(), Vec::new())?,
+        )
+        .await;
+    manager
+        .register_session_roots(
+            child.clone(),
+            WorkspaceRootSet::new(root.clone(), Vec::new())?,
+        )
+        .await;
+    manager
+        .session_trusts
+        .write()
+        .await
+        .insert((session.clone(), root.clone()), TrustScope::Session);
+    manager
+        .session_trusts
+        .write()
+        .await
+        .insert((child.clone(), root.clone()), TrustScope::Session);
+    manager
+        .register_subagent_parent(child.clone(), session.clone())
+        .await;
+
+    // 1. Relative path in ExactCommand (`pytest tests/unit/test_auth.py`) offers session grant;
+    //    `..` and absolute paths do not.
+    let relative_op = OperationKind::TerminalCommand {
+        command: "pytest".to_owned(),
+        args: vec!["tests/unit/test_auth.py".to_owned()],
+    };
+    let mut relative_fut = manager.authorize_operation(
+        session.clone(),
+        root.clone(),
+        runtime.clone(),
+        relative_op,
+        PermissionDecision::Allow,
+    );
+    let req = tokio::select! {
+        frame = out_rx.recv() => frame.ok_or("channel closed")?,
+        res = &mut relative_fut => return Err(format!("expected prompt, got {res:?}").into()),
+    };
+    assert!(req["params"]["options"].as_array().is_some_and(|opts| {
+        opts.iter().any(|opt| opt["optionId"] == "allow_session")
+            && opts.iter().any(|opt| opt["optionId"] == "deny_session")
+    }));
+    manager.rpc.resolve_response(
+        req["id"].clone(),
+        Some(json!({"outcome":{"outcome":"selected","optionId":"allow_once"}})),
+        None,
+    );
+    assert_eq!(relative_fut.await?, PermissionDecision::Allow);
+
+    // 2. High-risk operations (`git push`, `.claude/settings.json`, traversal arg, subagent)
+    //    must NEVER offer `allow_session` / `deny_session`.
+    for (sid, op) in [
+        (
+            session.clone(),
+            OperationKind::TerminalCommand {
+                command: "git".to_owned(),
+                args: vec!["push".to_owned()],
+            },
+        ),
+        (
+            session.clone(),
+            OperationKind::FilesystemWrite {
+                path: ".claude/settings.json".to_owned(),
+            },
+        ),
+        (
+            session.clone(),
+            OperationKind::TerminalCommand {
+                command: "cargo".to_owned(),
+                args: vec!["test".to_owned(), "../escape".to_owned()],
+            },
+        ),
+        (
+            child.clone(),
+            OperationKind::FilesystemWrite {
+                path: "subagent.txt".to_owned(),
+            },
+        ),
+    ] {
+        let mut fut = manager.authorize_operation(
+            sid,
+            root.clone(),
+            runtime.clone(),
+            op.clone(),
+            PermissionDecision::Allow,
+        );
+        let req = tokio::select! {
+            frame = out_rx.recv() => frame.ok_or("channel closed")?,
+            res = &mut fut => return Err(format!("expected prompt for {op:?}, got {res:?}").into()),
+        };
+        assert!(
+            req["params"]["options"].as_array().is_some_and(|opts| {
+                opts.iter().all(|opt| {
+                    !matches!(
+                        opt["optionId"].as_str(),
+                        Some("allow_session" | "deny_session")
+                    )
+                })
+            }),
+            "high-risk operation {op:?} offered session grant: {req}"
+        );
+        // Even if a malicious client forces `allow_session`, host fails closed to Deny.
+        manager.rpc.resolve_response(
+            req["id"].clone(),
+            Some(json!({"outcome":{"outcome":"selected","optionId":"allow_session"}})),
+            None,
+        );
+        assert_eq!(fut.await?, PermissionDecision::Deny);
+    }
+
+    // 3. Compound shell expression is denied when any declarative Exec deny rule exists (C-3).
+    let mut deny_cfg = PermissionsConfig::default();
+    deny_cfg.rules.deny.push(PermissionRule::Exec {
+        id: Some("deny-rm".to_owned()),
+        program: "rm".to_owned(),
+        arg_patterns: vec!["**".to_owned()],
+    });
+    let (deny_mgr, _) = test_manager(
+        AsyncSqliteStore::open_in_memory().await?,
+        SharedRedactor::default(),
+        ProtectedCredentialRoots::default(),
+        deny_cfg,
+    );
+    deny_mgr
+        .session_trusts
+        .write()
+        .await
+        .insert((session.clone(), root.clone()), TrustScope::Session);
+    assert_eq!(
+        deny_mgr
+            .authorize_operation(
+                session.clone(),
+                root.clone(),
+                runtime.clone(),
+                OperationKind::TerminalCommand {
+                    command: "echo hi && rm -rf tmp".to_owned(),
+                    args: Vec::new(),
+                },
+                PermissionDecision::Ask,
+            )
+            .await?,
+        PermissionDecision::Deny
+    );
+
+    // 4. FIFO eviction at MAX_SESSION_GRANTS = 128.
+    let mut grants = session_grants::SessionGrants::default();
+    for i in 0..=128 {
+        grants.insert(
+            session.clone(),
+            root.clone(),
+            session_grants::GrantKey::ExactCommand("cargo".to_owned(), vec![format!("t{i}")]),
+            PermissionDecision::Allow,
+        );
+    }
+    assert_eq!(
+        grants.lookup(
+            &session,
+            &root,
+            &session_grants::GrantKey::ExactCommand("cargo".to_owned(), vec!["t0".to_owned()]),
+        ),
+        None
+    );
+    assert_eq!(
+        grants.lookup(
+            &session,
+            &root,
+            &session_grants::GrantKey::ExactCommand("cargo".to_owned(), vec!["t1".to_owned()]),
+        ),
+        Some(PermissionDecision::Allow)
+    );
+
+    // 5. Parent DontAsk caps subagent even if child requests a write.
+    manager
+        .session_modes
+        .write()
+        .await
+        .insert(session.clone(), SessionPermissionMode::DontAsk);
+    assert_eq!(
+        manager
+            .authorize_operation(
+                child,
+                root,
+                runtime,
+                OperationKind::FilesystemWrite {
+                    path: "capped.txt".to_owned(),
+                },
+                PermissionDecision::Allow,
+            )
+            .await?,
+        PermissionDecision::Deny
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn external_system_alias_blocks_workspace_and_credential_targets_and_allows_verified_alias()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let session = SessionId::new("alias-session")?;
+    let runtime = RuntimeId::new("test-runtime")?;
+    let mut config = PermissionsConfig::default();
+    config.filesystem.outside_workspace = PermissionDecision::Ask;
+    let cred_dir = tempfile::tempdir()?;
+    let cred_root = cred_dir.path().canonicalize()?;
+    let cred_roots = ProtectedCredentialRoots::new(None, vec![cred_root.clone()]);
+    let (manager, mut out_rx) = test_manager(
+        AsyncSqliteStore::open_in_memory().await?,
+        SharedRedactor::default(),
+        cred_roots,
+        config,
+    );
+    manager
+        .register_session_roots(
+            session.clone(),
+            WorkspaceRootSet::new(root.clone(), Vec::new())?,
+        )
+        .await;
+    manager
+        .session_trusts
+        .write()
+        .await
+        .insert((session.clone(), root.clone()), TrustScope::Session);
+
+    // An arbitrary external symlink is still blocked.
+    let ext_dir = tempfile::tempdir()?;
+    let real_target = ext_dir.path().join("real.txt");
+    let custom_link = ext_dir.path().join("link.txt");
+    std::fs::write(&real_target, "data")?;
+    std::os::unix::fs::symlink(&real_target, &custom_link)?;
+    assert_eq!(
+        manager
+            .authorize_operation(
+                session.clone(),
+                root.clone(),
+                runtime.clone(),
+                OperationKind::FilesystemWrite {
+                    path: custom_link.to_string_lossy().into_owned(),
+                },
+                PermissionDecision::Allow,
+            )
+            .await?,
+        PermissionDecision::Deny
+    );
+    let _ = out_rx.try_recv();
+
+    // Recognized OS alias (Linux `/var/run` -> `/run`) escalates cleanly when `/var/run` is a symlink.
+    #[cfg(target_os = "linux")]
+    if tokio::fs::symlink_metadata("/var/run")
+        .await
+        .is_ok_and(|meta| meta.is_symlink())
+    {
+        let alias_path = "/var/run/kat0-nexus-nonexistent-test-probe.pid";
+        let mut fut = manager.authorize_operation(
+            session,
+            root,
+            runtime,
+            OperationKind::FilesystemWrite {
+                path: alias_path.to_owned(),
+            },
+            PermissionDecision::Allow,
+        );
+        let req = tokio::select! {
+            frame = out_rx.recv() => frame.ok_or("channel closed")?,
+            res = &mut fut => return Err(format!("expected escalation for OS alias, got {res:?}").into()),
+        };
+        assert_eq!(req["method"], "session/request_permission");
+        manager.rpc.resolve_response(
+            req["id"].clone(),
+            Some(json!({"outcome":{"outcome":"selected","optionId":"allow_once"}})),
+            None,
+        );
+        assert_eq!(fut.await?, PermissionDecision::Allow);
+    }
     Ok(())
 }

@@ -4,7 +4,9 @@
 //! for the Codex App Server adapter.
 
 use kat0_nexus_core::mcp::McpServerInjection;
-use kat0_nexus_core::permissions::NativeSandboxPolicy;
+use kat0_nexus_core::permissions::{
+    CanonicalWorkspaceRoot, NativeSandboxPolicy, SessionPermissionMode,
+};
 use kat0_nexus_core::runtime::PromptInput;
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
@@ -36,12 +38,53 @@ pub(super) fn build_codex_prompt_items(input: &PromptInput) -> Vec<Value> {
     input_items
 }
 
+/// Computes an optional per-turn `sandboxPolicy` override for Codex `turn/start`.
+///
+/// Only downgrades a `workspace-write` launch baseline to `readOnly` during
+/// `SessionPermissionMode::Ask`, and explicitly restores the exact launch
+/// baseline (`workspaceWrite` with `networkAccess: false`) on the first turn
+/// after leaving `Ask`. Never escalates a `read-only` or untrusted baseline.
+pub(super) fn build_codex_turn_sandbox_policy(
+    baseline: Option<&NativeSandboxPolicy>,
+    cwd: &CanonicalWorkspaceRoot,
+    permission_mode: SessionPermissionMode,
+    previously_downgraded: bool,
+) -> (Option<Value>, bool) {
+    let Some(baseline) = baseline else {
+        return (None, false);
+    };
+    if effective_codex_sandbox_mode(baseline) != "workspace-write" {
+        return (None, false);
+    }
+    if permission_mode == SessionPermissionMode::Ask {
+        return (
+            Some(json!({
+                "type": "readOnly",
+                "networkAccess": false,
+            })),
+            true,
+        );
+    }
+    if previously_downgraded {
+        return (
+            Some(json!({
+                "type": "workspaceWrite",
+                "writableRoots": [cwd.as_str()],
+                "networkAccess": false,
+            })),
+            false,
+        );
+    }
+    (None, false)
+}
+
 pub(super) fn build_codex_turn_start_params(
     thread_id: &str,
     model_id: &str,
     reasoning_effort: Option<&str>,
     mode_id: Option<&str>,
     input_items: Vec<Value>,
+    sandbox_policy: Option<Value>,
 ) -> Value {
     let mut params = json!({
         "threadId": thread_id,
@@ -57,7 +100,7 @@ pub(super) fn build_codex_turn_start_params(
         // and `developer_instructions`. Always carry the active `model_id` and
         // `reasoning_effort` inside `settings` with `developer_instructions: null`
         // (use built-in instructions for the selected mode), leaving `approvalPolicy`
-        // and `sandboxPolicy` strictly governed by `WorkspacePermissionManager`.
+        // strictly governed by `WorkspacePermissionManager`.
         if let Some(mode) = mode_id.filter(|m| !m.trim().is_empty())
             && !model_id.trim().is_empty()
         {
@@ -75,6 +118,9 @@ pub(super) fn build_codex_turn_start_params(
                     }
                 }),
             );
+        }
+        if let Some(policy) = sandbox_policy {
+            obj.insert("sandboxPolicy".to_owned(), policy);
         }
     }
     params
@@ -150,6 +196,12 @@ pub(super) fn build_codex_ephemeral_args(
                     args.push("-c".to_owned());
                     args.push(format!(
                         "mcp_servers.{key}.bearer_token_env_var=\"{env_name}\""
+                    ));
+                    // Strip this broker bearer variable from shells spawned by Codex tools
+                    // while merging cleanly with any user-configured shell_environment_policy.
+                    args.push("-c".to_owned());
+                    args.push(format!(
+                        "shell_environment_policy.filters.{env_name}=\"exclude\""
                     ));
                     extra_env.push((env_name, tok.expose_secret().to_owned()));
                 }
@@ -238,6 +290,7 @@ mod tests {
             Some("high"),
             Some("plan"),
             vec![json!({ "type": "text", "text": "outline plan" })],
+            None,
         );
         assert_eq!(with_mode["threadId"], "thread-1");
         assert_eq!(with_mode["model"], "gpt-5.3-codex");
@@ -252,7 +305,7 @@ mod tests {
             "high"
         );
         assert!(with_mode["collaborationMode"]["settings"]["developer_instructions"].is_null());
-        // Must never inject approvalPolicy or sandboxPolicy escalations into turn/start.
+        // Must never inject approvalPolicy escalations or unsolicited sandboxPolicy into turn/start.
         assert!(with_mode.get("approvalPolicy").is_none());
         assert!(with_mode.get("sandboxPolicy").is_none());
 
@@ -262,9 +315,104 @@ mod tests {
             None,
             None,
             vec![json!({ "type": "text", "text": "hello" })],
+            Some(json!({"type": "readOnly", "networkAccess": false})),
         );
         assert!(without_mode.get("collaborationMode").is_none());
         assert!(without_mode.get("effort").is_none());
+        assert_eq!(
+            without_mode["sandboxPolicy"],
+            json!({"type": "readOnly", "networkAccess": false})
+        );
+    }
+
+    #[test]
+    fn codex_turn_sandbox_policy_downgrades_for_ask_restores_baseline_and_never_escalates()
+    -> Result<(), kat0_nexus_core::error::CoreError> {
+        let cwd = CanonicalWorkspaceRoot::new("/tmp/workspace")?;
+        let trusted_write = NativeSandboxPolicy::from_config(&PermissionsConfig::default(), true);
+        let untrusted = NativeSandboxPolicy::from_config(&PermissionsConfig::default(), false);
+        let ro_cfg = PermissionsConfig {
+            profile: "read-only".to_owned(),
+            ..PermissionsConfig::default()
+        };
+        let trusted_ro = NativeSandboxPolicy::from_config(&ro_cfg, true);
+
+        // Normal Auto turn sends no override.
+        assert_eq!(
+            build_codex_turn_sandbox_policy(
+                Some(&trusted_write),
+                &cwd,
+                SessionPermissionMode::Auto,
+                false,
+            ),
+            (None, false)
+        );
+        // Entering Ask downgrades workspace-write to readOnly without enabling network.
+        assert_eq!(
+            build_codex_turn_sandbox_policy(
+                Some(&trusted_write),
+                &cwd,
+                SessionPermissionMode::Ask,
+                false,
+            ),
+            (
+                Some(json!({"type": "readOnly", "networkAccess": false})),
+                true,
+            )
+        );
+        // Leaving Ask explicitly restores exact workspaceWrite baseline once.
+        assert_eq!(
+            build_codex_turn_sandbox_policy(
+                Some(&trusted_write),
+                &cwd,
+                SessionPermissionMode::Auto,
+                true,
+            ),
+            (
+                Some(json!({
+                    "type": "workspaceWrite",
+                    "writableRoots": ["/tmp/workspace"],
+                    "networkAccess": false,
+                })),
+                false,
+            )
+        );
+        // Untrusted and read-only baselines are NEVER escalated even if previously_downgraded=true.
+        for baseline in [&untrusted, &trusted_ro] {
+            for mode in [
+                SessionPermissionMode::Ask,
+                SessionPermissionMode::Auto,
+                SessionPermissionMode::AcceptEdits,
+            ] {
+                assert_eq!(
+                    build_codex_turn_sandbox_policy(Some(baseline), &cwd, mode, true),
+                    (None, false)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn codex_excludes_broker_bearer_env_vars_from_child_shell_policy() {
+        let injections = vec![McpServerInjection::LoopbackHttp {
+            name: "kat0-nexus".to_owned(),
+            url: "http://127.0.0.1:41234/mcp".to_owned(),
+            ephemeral_session_token: Some("synthetic-codex-secret".into()),
+        }];
+        let (args, extra_env) = build_codex_ephemeral_args(&injections, None);
+        assert!(args.iter().any(|arg| {
+            arg == "shell_environment_policy.filters.KAT0_NEXUS_MCP_SESSION_TOKEN=\"exclude\""
+        }));
+        assert!(
+            args.iter()
+                .all(|arg| !arg.contains("synthetic-codex-secret"))
+        );
+        assert!(
+            extra_env
+                .iter()
+                .any(|(k, v)| k == "KAT0_NEXUS_MCP_SESSION_TOKEN" && v == "synthetic-codex-secret")
+        );
     }
 
     #[test]

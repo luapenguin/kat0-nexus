@@ -58,6 +58,10 @@ pub enum McpApprovalOutcome {
     AllowOnce,
     /// Approve and persist a workspace-scoped `Allow` grant in `mcp_tool_grants`.
     AllowPersistent,
+    /// Approve this tool for the authenticated logical session.
+    AllowSession,
+    /// Deny this tool for the authenticated logical session.
+    DenySession,
     /// Reject this invocation (also returned when cancelled or timed out).
     Deny,
 }
@@ -144,7 +148,7 @@ pub struct McpBrokerServiceConfig {
 }
 
 #[derive(Debug, Clone)]
-struct BrokerSessionBinding {
+pub(crate) struct BrokerSessionBinding {
     identity: McpSessionIdentity,
     revoked: CancellationToken,
     _redaction: Arc<EphemeralRedaction>,
@@ -163,6 +167,7 @@ pub struct McpBrokerService {
     prompter: Arc<dyn McpPermissionPrompter>,
     recorder: Arc<dyn ToolEventRecorder>,
     revoked: Arc<AtomicBool>,
+    session_grants: Arc<tokio::sync::Mutex<crate::session_grants::SessionGrants>>,
 }
 
 impl fmt::Debug for McpBrokerService {
@@ -196,7 +201,16 @@ impl McpBrokerService {
             prompter,
             recorder,
             revoked: Arc::new(AtomicBool::new(false)),
+            session_grants: Arc::default(),
         }
+    }
+
+    pub(crate) fn with_session_grants(
+        mut self,
+        grants: Arc<tokio::sync::Mutex<crate::session_grants::SessionGrants>>,
+    ) -> Self {
+        self.session_grants = grants;
+        self
     }
 
     /// Immediately revokes this broker service instance so all subsequent tool

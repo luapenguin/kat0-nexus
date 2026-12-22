@@ -44,6 +44,7 @@ pub(crate) struct ClaudeLaunchOptions {
     pub(crate) blocked_env_vars: Vec<String>,
     pub(crate) config_override: Option<String>,
     pub(crate) mcp_mode: McpAccessMode,
+    pub(crate) use_sdk_broker: bool,
 }
 
 struct NativeSession {
@@ -130,7 +131,11 @@ impl RuntimeAdapter for ClaudeCodeAdapter {
         let logical_id = logical_session_id.clone();
         let cwd = cwd.clone();
         let sandbox = sandbox.clone();
-        let mcp = mcp::SessionMcp::new(mcp_servers, self.launch.mcp_mode);
+        let mcp = mcp::SessionMcp::new(
+            mcp_servers,
+            self.launch.mcp_mode,
+            self.launch.use_sdk_broker,
+        );
         Box::pin(async move {
             catalog::binary_version(self).await?;
             if !self.config.args.is_empty() {

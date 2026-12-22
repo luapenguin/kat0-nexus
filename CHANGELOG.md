@@ -4,6 +4,20 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+### Added
+
+- Select Ask, Accept edits, Auto, or Don't ask for host-mediated operations between turns.
+- Remember eligible workspace and local MCP permission answers for the current logical session.
+
+### Fixed
+
+- Pass `--permission-prompt-tool stdio` when launching Claude Code so host permission prompts reach `kat0-nexus` instead of being auto-denied.
+- Keep Bash available under the native sandbox in Claude automatic broker mode by dispatching MCP through the host control stream without a bearer in Claude.
+- Downgrade Codex's per-turn `sandboxPolicy` to `readOnly` in `Ask` mode and explicitly restore the launch baseline on exit, and exclude `KAT0_NEXUS_MCP_SESSION_TOKEN*` from Codex tool shell environments via `shell_environment_policy.filters`.
+- Validate Claude tool paths against registered workspace roots, allow missing paths with a verified ancestor, and show ACP notices for native permission denials.
+- Require explicit approval for compound Claude shell commands and revalidate recognized external system path aliases.
+- Report filesystem resolution failures separately from protected credential access in ACP permission notices.
+
 ## [0.2.1] - 2026-12-21
 
 ### Fixed

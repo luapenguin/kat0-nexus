@@ -29,7 +29,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mcp = Path::new(value("--mcp-config").ok_or("missing MCP config")?);
     let mcp_contents = std::fs::read_to_string(mcp)?;
     let broker_token = std::env::var("KAT0_NEXUS_MCP_SESSION_TOKEN_0").ok();
-    if let Some(token) = &broker_token {
+    let sdk = mcp_contents.contains(r#""type":"sdk""#);
+    if sdk {
+        assert!(matches!(
+            mcp_contents.as_str(),
+            r#"{"mcpServers":{"kat0-nexus":{"name":"kat0-nexus","type":"sdk"}}}"#
+                | r#"{"mcpServers":{"kat0-nexus":{"type":"sdk","name":"kat0-nexus"}}}"#
+        ));
+        assert!(!std::env::vars_os().any(|(name, _)| {
+            name.as_encoded_bytes().starts_with(b"KAT0_NEXUS_MCP_SESSION_TOKEN")
+        }));
+        assert_ne!(value("--disallowed-tools"), Some("Bash"));
+        assert!(value("--settings").is_some_and(|s| s.contains(r#""enabled":true"#)));
+    } else if let Some(token) = &broker_token {
         assert!(mcp_contents.contains(r#"Bearer ${KAT0_NEXUS_MCP_SESSION_TOKEN_0}"#));
         assert!(!mcp_contents.contains(token));
         assert!(args.iter().all(|arg| !arg.contains(token)));
@@ -70,6 +82,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 break;
             }
+            if sdk {
+                for (message, expected) in [
+                    (r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#, "2024-11-05"),
+                    (r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, "nexus_search_tools"),
+                ] {
+                    writeln!(out, r#"{{"type":"control_request","request_id":"sdk-init","request":{{"subtype":"mcp_message","server_name":"kat0-nexus","message":{message}}}}}"#)?;
+                    out.flush()?;
+                    let response = lines.next().transpose()?.ok_or("no SDK initialization response")?;
+                    assert!(response.contains(expected), "{response}");
+                }
+            }
             let source = if program.ends_with("-signed-out") {
                 "none"
             } else {
@@ -94,8 +117,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else if line.contains(r#""type":"user""#) {
             let id = session.ok_or("missing session ID")?;
             if line.contains("fixture-claude-mcp-") {
-                assert!(broker_token.is_some());
-                let expected = if line.contains("fixture-claude-mcp-broker") {
+                assert!(sdk || broker_token.is_some());
+                if sdk {
+                    writeln!(out, r#"{{"type":"control_request","request_id":"sdk-call","request":{{"subtype":"mcp_message","server_name":"kat0-nexus","message":{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"nexus_search_tools","arguments":{{"query":"no-match"}}}}}}}}}}"#)?;
+                    out.flush()?;
+                    let response = lines.next().transpose()?.ok_or("no SDK tool response")?;
+                    assert!(response.contains(r#""mcp_response""#) && response.contains(r#""content""#), "{response}");
+                }
+                let expected = if sdk || line.contains("fixture-claude-mcp-broker") {
                     "allow"
                 } else {
                     "deny"
@@ -103,7 +132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 for (tool, input, behavior) in [
                     ("mcp__kat0-nexus__probe", "{}", expected),
                     ("mcp__foreign__probe", "{}", "deny"),
-                    ("Bash", r#"{"command":"echo hello"}"#, "deny"),
+                    ("Bash", r#"{"command":"echo hello"}"#, if sdk { "allow" } else { "deny" }),
                 ] {
                     writeln!(
                         out,

@@ -10,6 +10,7 @@ use agent_client_protocol::v1::schema::{
 };
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::permissions::PolicyEvaluation;
+use kat0_nexus_core::runtime::RuntimePermissionDenial;
 use kat0_nexus_core::session::SessionId;
 use kat0_nexus_core::text::truncate_utf8;
 use kat0_nexus_core::unicode::escape_for_prompt_title;
@@ -50,6 +51,25 @@ impl PolicyDenial {
             "approval_unavailable",
             "the client did not answer the permission request",
         )
+    }
+}
+
+impl From<RuntimePermissionDenial> for PolicyDenial {
+    fn from(value: RuntimePermissionDenial) -> Self {
+        match value {
+            RuntimePermissionDenial::CommandSandboxRequired => Self::new(
+                "command_sandbox_required",
+                "Claude requires an active command sandbox and isolated broker credentials",
+            ),
+            RuntimePermissionDenial::InvalidWorkspacePath => Self::new(
+                "invalid_workspace_path",
+                "the native tool path failed workspace containment checks",
+            ),
+            RuntimePermissionDenial::UnsupportedToolRequest => Self::new(
+                "unsupported_tool_request",
+                "the native tool request could not be mediated safely",
+            ),
+        }
     }
 }
 

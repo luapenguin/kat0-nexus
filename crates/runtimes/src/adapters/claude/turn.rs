@@ -89,7 +89,8 @@ pub(super) async fn run(
         _ = cancel.wait_for(|value| *value) => None,
         result = async {
             let deadline = || total_deadline.min(Instant::now() + adapter.timeouts.idle);
-            let initialization = child.control("init", wire::Request::Initialize, deadline()).await
+            let sdk = Some((active_mcp, &input));
+            let initialization = child.control_with_sdk("init", wire::Request::Initialize, deadline(), sdk).await
                 .map_err(|e| match e {
                     CoreError::Runtime(detail) => events::classify_error(adapter, "", vec![detail], None),
                     CoreError::RuntimeExited(detail) => {
@@ -102,10 +103,10 @@ pub(super) async fn run(
                 })?;
             let bash_sandboxed = initialization.is_some_and(|value| value["sandbox_enabled"] == true);
             if !input.model_id.is_empty() {
-                child.control("model", wire::Request::SetModel { model: &input.model_id }, deadline()).await?;
+                child.control_with_sdk("model", wire::Request::SetModel { model: &input.model_id }, deadline(), sdk).await?;
             }
             if matches!(mode, wire::PermissionMode::Plan) {
-                child.control("mode", wire::Request::SetPermissionMode { mode }, deadline()).await?;
+                child.control_with_sdk("mode", wire::Request::SetPermissionMode { mode }, deadline(), sdk).await?;
             }
             let frame = prompt(&input);
             // Once a write starts, even a failed write can leave an ambiguous turn.
@@ -131,9 +132,23 @@ pub(super) async fn run(
                         events.tool_results(message, adapter, &mut sink);
                     }
                     wire::Frame::ControlRequest { request_id, request } => {
-                        let decision = tokio::time::timeout_at(total_deadline,
-                            super::approvals::respond(adapter, native, &input, &request_id, &request, bash_sandboxed),
-                        ).await.map_err(|_| CoreError::RuntimeTimedOut("Claude tool approval timed out".into()))?;
+                        let decision = tokio::time::timeout_at(total_deadline, async {
+                            if request["subtype"] == "mcp_message" {
+                                let tool_name = request["message"]["params"]["name"].as_str();
+                                let discovery = tool_name
+                                    .is_some_and(kat0_nexus_core::mcp::is_broker_discovery_tool);
+                                let read_only_builtin = tool_name.is_some_and(|name| {
+                                    matches!(name, "session_recall" | "resolve_payload_ref")
+                                });
+                                let tools_enabled = discovery
+                                    || (native.sandbox.workspace_trusted
+                                        && (!matches!(mode, wire::PermissionMode::Plan)
+                                            || read_only_builtin));
+                                active_mcp.sdk_response(&input, &request_id, &request, tools_enabled).await
+                            } else {
+                                super::approvals::respond(adapter, native, &input, &request_id, &request, bash_sandboxed).await
+                            }
+                        }).await.map_err(|_| CoreError::RuntimeTimedOut("Claude tool approval timed out".into()))?;
                         child.send(&decision, deadline()).await?;
                     }
                     wire::Frame::Result { subtype, is_error, usage, errors, result, session_id, model_usage } => {

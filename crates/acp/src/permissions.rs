@@ -11,6 +11,7 @@
 mod denial;
 mod mediation;
 mod prompts;
+mod session_grants;
 mod step_outputs;
 #[cfg(test)]
 mod tests;
@@ -24,8 +25,8 @@ use std::time::Duration;
 use kat0_nexus_core::capabilities::NegotiatedClientCapabilities;
 use kat0_nexus_core::config::{PayloadLimits, PermissionsConfig, WorkspaceConfig};
 use kat0_nexus_core::permissions::{
-    CanonicalWorkspaceRoot, PermissionAuditRecord, ProtectedCredentialRoots, StepOutputScope,
-    TrustScope, WorkspacePolicyEvaluator, WorkspaceRootSet,
+    CanonicalWorkspaceRoot, PermissionAuditRecord, ProtectedCredentialRoots, SessionPermissionMode,
+    StepOutputScope, TrustScope, WorkspacePolicyEvaluator, WorkspaceRootSet,
 };
 use kat0_nexus_core::redaction::SharedRedactor;
 use kat0_nexus_core::session::SessionId;
@@ -56,6 +57,7 @@ pub(crate) struct PermissionManagerInit {
 /// Centralized bidirectional Workspace Permission Manager mediating runtime
 /// approval callbacks, `cap-std` filesystem containment, and sandboxed commands.
 pub(crate) struct WorkspacePermissionManager {
+    pub(crate) mcp_manager: std::sync::OnceLock<std::sync::Weak<kat0_nexus_mcp::LocalMcpManager>>,
     evaluator: WorkspacePolicyEvaluator,
     command_timeout: Duration,
     credential_roots: ProtectedCredentialRoots,
@@ -69,7 +71,9 @@ pub(crate) struct WorkspacePermissionManager {
     client_fs: Option<Arc<dyn ClientFsDelegate>>,
     elicitation_broker: Arc<ElicitationBroker>,
     session_trusts: RwLock<HashMap<(SessionId, CanonicalWorkspaceRoot), TrustScope>>,
+    session_grants: RwLock<session_grants::SessionGrants>,
     session_roots: RwLock<HashMap<SessionId, WorkspaceRootSet>>,
+    pub(crate) session_modes: RwLock<HashMap<SessionId, SessionPermissionMode>>,
     session_parents: RwLock<HashMap<SessionId, SessionId>>,
     /// Step output exception of each session whose active runtime is `agy`.
     step_outputs: RwLock<HashMap<SessionId, StepOutputScope>>,
@@ -114,6 +118,7 @@ impl WorkspacePermissionManager {
             elicitation_broker,
         } = init;
         Self {
+            mcp_manager: std::sync::OnceLock::new(),
             evaluator: WorkspacePolicyEvaluator::new(permissions_cfg.clone())
                 .with_credential_roots(credential_roots.clone()),
             credential_roots,
@@ -128,7 +133,9 @@ impl WorkspacePermissionManager {
             client_fs,
             elicitation_broker,
             session_trusts: RwLock::new(HashMap::new()),
+            session_grants: RwLock::default(),
             session_roots: RwLock::new(HashMap::new()),
+            session_modes: RwLock::new(HashMap::new()),
             session_parents: RwLock::new(HashMap::new()),
             step_outputs: RwLock::new(HashMap::new()),
             prompt_seq: AtomicU64::new(1),

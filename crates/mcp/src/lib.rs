@@ -21,6 +21,7 @@ mod client;
 mod credentials;
 mod manager;
 mod output;
+mod session_grants;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
