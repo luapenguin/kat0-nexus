@@ -4,6 +4,10 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+### Added
+
+- Add opt-in local workspace memory for trusted roots. Cold handoffs can suggest verified paths from completed turns across sessions. SQLite upgrades to schema v13 even when memory is disabled.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added

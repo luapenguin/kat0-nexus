@@ -9,6 +9,7 @@ mod fork;
 mod policies;
 mod sessions;
 mod tasks;
+mod workspace_memory;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

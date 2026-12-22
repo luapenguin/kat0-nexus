@@ -125,6 +125,7 @@ pub(super) fn measure_workloads(iterations: usize) -> Result<Vec<WorkloadMeasure
                 .build_with_nonce(
                     HandoffInput {
                         active_files,
+                        workspace_hints: &[],
                         session_id: session.clone(),
                         target_runtime: runtime.clone(),
                         checkpoint: None,

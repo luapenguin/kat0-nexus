@@ -13,7 +13,7 @@ use rusqlite::{Connection, params};
 use tempfile::TempDir;
 
 /// Expected latest SQLite schema version supported by this release.
-pub(crate) const EXPECTED_LATEST_SCHEMA_VERSION: u32 = 12;
+pub(crate) const EXPECTED_LATEST_SCHEMA_VERSION: u32 = 13;
 
 /// Frozen historical `schema_migrations` ledger DDL for legacy migration tests.
 pub(crate) const LEGACY_SCHEMA_MIGRATIONS_DDL: &str = r#"

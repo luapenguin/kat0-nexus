@@ -375,6 +375,8 @@ async fn execute_reserved_prompt(
     //      mid-turn native reconstruction is guaranteed to be redacted.
     let persist_redactor = state.redactor.snapshot();
     persist_turn_outcomes(TurnOutcomePersistence {
+        root: plan.workspace_roots.primary(),
+        workspace: active_workspace.as_ref(),
         state,
         session_id: &session_id,
         turn_id: &turn_id,
@@ -467,6 +469,100 @@ mod tests {
     use crate::session_lifecycle::handle_session_close;
 
     use super::*;
+
+    #[tokio::test]
+    async fn workspace_memory_requires_opt_in_trust_and_existing_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kat0_nexus_core::permissions::{TrustScope, WorkspaceRootSet};
+        use kat0_nexus_core::session::files::{
+            FileTouchKind, FileTouchOutcome, SessionFileTouch, WorkspaceRelPath,
+        };
+        let dir = tempfile::tempdir()?;
+        let root = CanonicalWorkspaceRoot::new(dir.path().canonicalize()?.to_string_lossy())?;
+        let roots = WorkspaceRootSet::new(root.clone(), vec![])?;
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let redactor = SharedRedactor::default();
+        let sid = SessionId::new("cold")?;
+        let rt = RuntimeId::new("codex")?;
+        store
+            .ensure_session(sid.clone(), Some(root.clone()), 1)
+            .await?;
+        let file = dir.path().join("source.rs");
+        std::fs::write(&file, "")?;
+        store
+            .remember_workspace(
+                root.clone(),
+                Some("abc".into()),
+                vec![SessionFileTouch {
+                    session_id: SessionId::new("previous")?,
+                    event_id: None,
+                    turn_id: TurnId::new("t")?,
+                    runtime_id: rt.clone(),
+                    rel_path: WorkspaceRelPath::new("source.rs")?,
+                    line: None,
+                    touch_kind: FileTouchKind::Edit,
+                    status: FileTouchOutcome::Completed,
+                    created_at_ms: now_epoch_ms(),
+                }],
+                redactor.snapshot(),
+                32,
+            )
+            .await?;
+        for (enabled, trust, present) in [
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+            (true, true, false),
+        ] {
+            if trust {
+                store
+                    .set_workspace_trust(root.clone(), TrustScope::Persistent, 1)
+                    .await?;
+            }
+            if !present {
+                std::fs::remove_file(&file)?;
+            }
+            let mut config = NexusConfig::default();
+            config.mcp.enabled = false;
+            config.context.workspace_memory.enabled = enabled;
+            let server = AcpServer::new(
+                config,
+                store.clone(),
+                AgentRegistry::with_adapters(Vec::new(), 0, None),
+                redactor.clone(),
+                WireTracer::new(false, 512, redactor.clone())?,
+            );
+            let (tx, _rx) = mpsc::channel(16);
+            let rpc = Arc::new(OutboundClientRpc::new(tx.clone()));
+            server
+                .state
+                .set_services(server.start_connection_services(&tx, rpc).await);
+            let result = build_handoff_if_needed(
+                &server.state,
+                &tx,
+                HandoffBuildRequest {
+                    roots: Some(&roots),
+                    session_id: &sid,
+                    runtime_id: &rt,
+                    prompt_text: "start",
+                    active_workspace: None,
+                    force_reconstruct: false,
+                    ignore_checkpoint: false,
+                    compression_enabled: false,
+                    exclude_event_id: None,
+                },
+            )
+            .await
+            .map_err(|e| e.message)?;
+            assert_eq!(
+                result
+                    .as_ref()
+                    .is_some_and(|p| p.0.rendered.contains("source.rs")),
+                enabled && trust && present
+            );
+        }
+        Ok(())
+    }
 
     struct CountingCompressor {
         calls: Arc<AtomicUsize>,

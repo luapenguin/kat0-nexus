@@ -139,6 +139,21 @@ pub struct ActiveFileHint {
     pub disk_state: FileDiskState,
 }
 
+/// Aggregate metadata for one path in a single workspace.
+#[derive(Debug, Clone)]
+pub struct WorkspaceSignal {
+    /// Relative path requiring disk verification before use.
+    pub path: WorkspaceRelPath,
+    /// Most recently observed revision.
+    pub head: Option<String>,
+    /// Weighted edits and reads.
+    pub weight: f64,
+    /// Strongest co-access weight.
+    pub affinity: f64,
+    /// Last observation in Unix milliseconds.
+    pub seen: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

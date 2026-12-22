@@ -336,6 +336,7 @@ pub fn run_retrieval_benchmark(
         let full_pkg = builder_full.build(
             HandoffInput {
                 active_files: &[],
+                workspace_hints: &[],
                 session_id: sid.clone(),
                 target_runtime: runtime_dst.clone(),
                 checkpoint: None,
@@ -358,6 +359,7 @@ pub fn run_retrieval_benchmark(
         let no_ret_pkg = builder_opt.build(
             HandoffInput {
                 active_files: &[],
+                workspace_hints: &[],
                 session_id: sid.clone(),
                 target_runtime: runtime_dst.clone(),
                 checkpoint: Some(&checkpoint),
@@ -380,6 +382,7 @@ pub fn run_retrieval_benchmark(
         let with_ret_pkg = builder_opt.build(
             HandoffInput {
                 active_files: &[],
+                workspace_hints: &[],
                 session_id: sid,
                 target_runtime: runtime_dst.clone(),
                 checkpoint: Some(&checkpoint),

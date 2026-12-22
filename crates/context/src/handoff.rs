@@ -2,7 +2,7 @@
 
 //! Assembly of bounded, delimited cross-runtime handoff packages.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use kat0_nexus_core::framing::{generate_framing_nonce, neutralize_closing_tags};
@@ -30,6 +30,8 @@ use crate::count_tokens;
 /// cross-runtime handoff package.
 #[derive(Debug)]
 pub struct HandoffInput<'a> {
+    /// Verified paths from a trusted workspace, only used without a checkpoint.
+    pub workspace_hints: &'a [kat0_nexus_core::session::files::WorkspaceRelPath],
     /// Recent session activity, newest first, paired with trusted disk observations.
     pub active_files: &'a [(
         kat0_nexus_core::session::files::SessionFileTouch,
@@ -190,14 +192,40 @@ impl HandoffBuilder {
             failure_tokens = count_tokens(&failures);
         }
         let critical_tokens = verbatim_tokens + workspace_tokens + failure_tokens;
-        let mut active_files = files::render(
+        let (mut active_files, emitted_active_paths) = files::render(
             &input,
             nonce,
             (max_tokens / 10)
                 .min(320)
                 .min(max_tokens.saturating_sub(critical_tokens)),
         );
-        let fixed_tokens = critical_tokens + count_tokens(&active_files);
+        let used = critical_tokens + count_tokens(&active_files);
+        let mut hints = String::new();
+        if reconstructed {
+            let budget = max_tokens.saturating_sub(used).min(160);
+            let mut lines = Vec::new();
+            let mut seen_hints = BTreeSet::new();
+            for path in input.workspace_hints {
+                if emitted_active_paths.contains(path) || !seen_hints.insert(path) {
+                    continue;
+                }
+                if lines.len() == 16 {
+                    break;
+                }
+                let line = serde_json::json!({"rel_path":path})
+                    .to_string()
+                    .replace('<', "\\u003c")
+                    .replace('>', "\\u003e");
+                lines.push(line);
+                let candidate = Section::WorkspaceHints.render(nonce, &lines);
+                if count_tokens(&candidate) <= budget {
+                    hints = candidate;
+                } else {
+                    lines.pop();
+                }
+            }
+        }
+        let fixed_tokens = used + count_tokens(&hints);
         let remaining = max_tokens.saturating_sub(fixed_tokens);
 
         // Reserve a retrieval quota (~20%, at least 128 tokens) so the narrative
@@ -279,6 +307,7 @@ impl HandoffBuilder {
                     &workspace,
                     &failures,
                     &active_files,
+                    &hints,
                     &narrative,
                     &refs,
                 ],
@@ -288,6 +317,11 @@ impl HandoffBuilder {
             let actual_excess = actual_tokens.saturating_sub(max_tokens);
             if actual_excess == 0 {
                 break (rendered, actual_tokens);
+            }
+            if !hints.is_empty() {
+                fixed_body_tokens = fixed_body_tokens.saturating_sub(count_tokens(&hints));
+                hints.clear();
+                continue;
             }
             if ref_lines.pop() {
                 continue;

@@ -16,7 +16,7 @@ A session-centric, multi-provider agent orchestrator written in **Rust** (Editio
 
 | Pillar | Responsibility |
 |---|---|
-| **Shared Session Engine** | Maintains a shared logical session in SQLite WAL + FTS5 (`schema v12`, external-content `porter unicode61`), *append-only* history with per-turn `(runtime_id, model_id)` attribution, session titles and native ACP thread lifecycle (`session/list`, `session/resume`, `session/set_title`, `session/close`, `session/fork`), bounded parent-child subagent tracking (`subagent_update` + `ToolCallContent::Session`), stable `messageId` streaming, conservative per-runtime checkpoints, Git drift snapshots, `payload_blobs` spilling, and delimited incremental handoffs mapped to each agent's native sessions. |
+| **Shared Session Engine** | Maintains a shared logical session in SQLite WAL + FTS5 (`schema v13`, external-content `porter unicode61`), *append-only* history with per-turn `(runtime_id, model_id)` attribution, session titles and native ACP thread lifecycle (`session/list`, `session/resume`, `session/set_title`, `session/close`, `session/fork`), bounded parent-child subagent tracking (`subagent_update` + `ToolCallContent::Session`), stable `messageId` streaming, conservative per-runtime checkpoints, Git drift snapshots, `payload_blobs` spilling, and delimited incremental handoffs mapped to each agent's native sessions. |
 | **Centralized Local MCP Manager** | Manages zero, one, or many strictly local MCP servers — either **individual local servers** (STDIO or loopback Streamable HTTP) or a **local centralized MCP broker** (such as a local MCPHub instance) — without making MCPHub mandatory, keeping credentials isolated inside `kat0-nexus`, enforcing progressive/direct discovery, and injecting ephemeral endpoints per runtime. |
 | **Context Optimization Engine** | Reduces handoff size through mechanical compaction, including incremental checkpoints, `blake3` deduplication, selective SQLite FTS5 retrieval, `payload_ref` spilling, and progressive MCP discovery. These reductions apply with the default `"noop"` compression backend. The opt-in `"lexical"` backend uses deterministic local heuristics to compress narrative with no model inference, with verbatim span shielding and automatic fallback. `token_metrics` reports local estimates separately from runtime-reported usage. |
 | **Workspace Permission Manager** | Authorizes each project directory explicitly (including multi-root `additionalDirectories` up to 8 roots with zero implicit inheritance from `cwd` and selective per-root revocation), enforces `child_policy ⊆ parent_policy` for subagents, evaluates immutable declarative `[permissions.rules]` (`deny > confirm > allow` on tokenized `argv`, workspace-relative globs, and `mcp:<server>:<tool>`), uses descriptor-based `cap-std` confinement for host filesystem operations and mediates approvals bidirectionally for Codex, Antigravity, and Claude Code, blocks `sudo`, `AF_UNIX` Unix domain sockets, symlink escapes, `..` traversal, and personal credentials by default, and always computes effective permissions as the intersection `kat0-nexus ∩ runtime ∩ OS ∩ MCP`. |
@@ -30,6 +30,20 @@ A session-centric, multi-provider agent orchestrator written in **Rust** (Editio
   - Claude Code 2.1.353+ (`claude -p` over stream-JSON, with text and image turns, host-mediated tools, and scoped local MCP)
   - OpenCode (`opencode acp`, planned)
 - **Local MCP support (optional):** Individual local STDIO / loopback (`127.0.0.1`) Streamable HTTP MCP servers or a local centralized MCP broker.
+
+## Workspace memory (unreleased)
+
+Back up the SQLite database before opening it with this build. The v12 to v13 migration runs even when memory is disabled. Restore the backup to downgrade. Both configuration versions accept the optional settings below.
+
+```toml
+[context.workspace_memory]
+enabled = false
+max_hints = 6          # 1–16
+half_life_days = 14    # 1–180
+max_tracked_files = 500 # 32–2000 per primary root
+```
+
+Enable this to suggest files across sessions in trusted workspaces. Completed turns contribute file activity and co-access weights. Cold handoffs without a checkpoint can include up to 160 estimated tokens of verified paths in `<workspace_hints>`. Edits carry more weight than reads. Older activity and changes of Git HEAD reduce relevance.
 
 ## Upgrading to v0.4.0
 
