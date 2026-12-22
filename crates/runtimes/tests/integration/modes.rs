@@ -114,6 +114,8 @@ done
     let out1 = agy
         .run_turn(
             PromptInput {
+                service_tier_for_turn: None,
+                context_window: None,
                 session_id: SessionId::new("s-hot")?,
                 workspace_root: cwd.clone(),
                 turn_id: TurnId::new("t1")?,
@@ -138,6 +140,8 @@ done
     let out2 = agy
         .run_turn(
             PromptInput {
+                service_tier_for_turn: None,
+                context_window: None,
                 session_id: SessionId::new("s-hot")?,
                 workspace_root: cwd.clone(),
                 turn_id: TurnId::new("t2")?,
@@ -178,6 +182,8 @@ done
     let out3 = agy
         .run_turn(
             PromptInput {
+                service_tier_for_turn: None,
+                context_window: None,
                 session_id: SessionId::new("s-hot")?,
                 workspace_root: cwd,
                 turn_id: TurnId::new("t3")?,
@@ -337,6 +343,8 @@ done
     let out1 = codex
         .run_turn(
             PromptInput {
+                service_tier_for_turn: None,
+                context_window: None,
                 session_id: SessionId::new("s-codex-sw")?,
                 workspace_root: cwd.clone(),
                 turn_id: TurnId::new("t1")?,
@@ -376,6 +384,8 @@ done
     let out2 = codex
         .run_turn(
             PromptInput {
+                service_tier_for_turn: None,
+                context_window: None,
                 session_id: SessionId::new("s-codex-sw")?,
                 workspace_root: cwd,
                 turn_id: TurnId::new("t2")?,
@@ -560,6 +570,8 @@ done
     let out = agy_modern
         .run_turn(
             PromptInput {
+                service_tier_for_turn: None,
+                context_window: None,
                 session_id: SessionId::new("s-mode-modern")?,
                 workspace_root: cwd.clone(),
                 turn_id: TurnId::new("t1")?,
@@ -661,6 +673,8 @@ done
     let legacy_out = agy_legacy
         .run_turn(
             PromptInput {
+                service_tier_for_turn: None,
+                context_window: None,
                 session_id: SessionId::new("s-mode-legacy")?,
                 workspace_root: cwd,
                 turn_id: TurnId::new("t1")?,
@@ -801,6 +815,8 @@ done
     let out = codex
         .run_turn(
             PromptInput {
+                service_tier_for_turn: None,
+                context_window: None,
                 session_id: SessionId::new("s-codex-modes")?,
                 workspace_root: cwd,
                 turn_id: TurnId::new("t1")?,

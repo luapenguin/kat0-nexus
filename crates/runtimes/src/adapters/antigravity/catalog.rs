@@ -103,6 +103,8 @@ pub(super) fn parse_acp_session_models(
                 .unwrap_or(model_id)
                 .to_owned();
             models.push(ModelDescriptor {
+                fast_mode: None,
+                context_window_options: Vec::new(),
                 runtime_id: runtime_id.clone(),
                 provider: infer_provider(runtime_id.as_str(), model_id, None),
                 model_id: model_id.to_owned(),
@@ -321,6 +323,8 @@ fn push_model_descriptor(
 ) {
     let model_id = item.value.0.to_string();
     out.push(ModelDescriptor {
+        fast_mode: None,
+        context_window_options: Vec::new(),
         runtime_id: runtime_id.clone(),
         provider: infer_provider(runtime_id.as_str(), &model_id, group_name),
         model_id,

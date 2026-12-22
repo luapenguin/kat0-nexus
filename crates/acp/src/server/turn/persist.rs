@@ -412,12 +412,21 @@ pub(super) async fn emit_turn_usage_update(
     out_tx: &mpsc::Sender<Value>,
     session_id: &SessionId,
     model: &ModelDescriptor,
+    selected_context_window: Option<&str>,
     outcome: &TurnOutcome,
 ) {
+    let selected_window_tokens = selected_context_window.and_then(|id| {
+        model
+            .context_window_options
+            .iter()
+            .find(|option| option.id == id)
+            .map(|option| option.tokens)
+    });
     if let (Some(real_used), Some(window_size)) = (
         outcome.context_used_tokens,
         outcome
             .context_window_tokens
+            .or(selected_window_tokens)
             .or(model.context_window_tokens)
             .filter(|s| *s > 0),
     ) {

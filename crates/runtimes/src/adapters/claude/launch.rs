@@ -20,6 +20,8 @@ pub(super) const CHANNEL: &str = "claude";
 
 pub(super) struct Selection<'a> {
     pub(super) model: &'a str,
+    pub(super) fast_mode: bool,
+    pub(super) context_window: Option<&'a str>,
     pub(super) effort: Option<&'a str>,
     pub(super) native_id: &'a str,
     pub(super) resume: bool,
@@ -32,7 +34,13 @@ pub(super) fn effort_supported(value: &str) -> bool {
 }
 
 pub(super) fn validate_model_id(model: &str) -> Result<(), CoreError> {
-    if !model.is_empty() && (model.starts_with('-') || model.len() > 256) {
+    let base = model.strip_suffix("[1m]").unwrap_or(model);
+    if !model.is_empty()
+        && (base.is_empty()
+            || base.starts_with('-')
+            || model.len() > 256
+            || base.chars().any(|c| c == '[' || c == ']' || c.is_control()))
+    {
         return Err(CoreError::InvalidConfig(
             "invalid Claude model identifier".to_owned(),
         ));
@@ -49,6 +57,31 @@ pub(super) fn validate_effort(effort: Option<&str>) -> Result<(), CoreError> {
     Ok(())
 }
 
+pub(super) fn fast_mode_disabled_in_env(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(raw) = value.and_then(|v| v.to_str()) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && !matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false" | "off")
+}
+
+fn build_child_env(
+    blocked_env_vars: &[String],
+    config_override: Option<&str>,
+    narrow_context: bool,
+    extra_env: &mut Vec<(String, String)>,
+) -> Vec<String> {
+    let mut blocked_env = blocked_env_vars.to_vec();
+    blocked_env.push("CLAUDE_CODE_DISABLE_1M_CONTEXT".to_owned());
+    if narrow_context {
+        extra_env.push(("CLAUDE_CODE_DISABLE_1M_CONTEXT".to_owned(), "1".to_owned()));
+    }
+    if let Some(path) = config_override {
+        extra_env.push(("CLAUDE_CONFIG_DIR".to_owned(), path.to_owned()));
+    }
+    blocked_env
+}
+
 pub(super) fn args(
     selection: Option<Selection<'_>>,
     mcp_path: &str,
@@ -61,7 +94,7 @@ pub(super) fn args(
     let mediated = selection
         .as_ref()
         .is_some_and(|selection| selection.host_mediation);
-    let settings = json!({
+    let mut settings = json!({
         "disableAllHooks": true,
         "autoMemoryEnabled": false,
         "permissions": {"ask": tools.iter().map(|name| (*name).to_owned())
@@ -69,6 +102,12 @@ pub(super) fn args(
         "sandbox": {"enabled": mediated && !mcp.has_token(),
             "autoAllowBashIfSandboxed": false, "allowUnsandboxedCommands": false}
     });
+    if selection
+        .as_ref()
+        .is_some_and(|selection| selection.fast_mode)
+    {
+        settings["fastMode"] = json!(true);
+    }
     let mut args = [
         "-p",
         "--input-format",
@@ -162,16 +201,30 @@ impl<'a> Child<'a> {
         let mcp_path = mcp_path
             .to_str()
             .ok_or_else(|| CoreError::InvalidPath("Claude MCP path is not UTF-8".to_owned()))?;
+        let narrow_context = selection
+            .as_ref()
+            .is_some_and(|selection| selection.context_window == Some("200k"));
+        let fast_mode_disabled =
+            fast_mode_disabled_in_env(std::env::var_os("CLAUDE_CODE_DISABLE_FAST_MODE").as_deref());
+        let selection = selection.map(|mut s| {
+            if fast_mode_disabled {
+                s.fast_mode = false;
+            }
+            s
+        });
         let args = args(selection, mcp_path, mcp)?;
         let (mut extra_env, redactions) = mcp.credentials(&adapter.tracer.shared_redactor())?;
-        if let Some(path) = &adapter.launch.config_override {
-            extra_env.push(("CLAUDE_CONFIG_DIR".into(), path.clone()));
-        }
+        let blocked_env = build_child_env(
+            &adapter.launch.blocked_env_vars,
+            adapter.launch.config_override.as_deref(),
+            narrow_context,
+            &mut extra_env,
+        );
         let mut process = ManagedProcess::spawn_with_policy(ProcessSpawnSpec {
             program: &adapter.config.command,
             args: &args,
             current_dir: Some(cwd.unwrap_or_else(|| launch_dir.path())),
-            env_policy: ChildEnvPolicy::InheritExcluding(&adapter.launch.blocked_env_vars),
+            env_policy: ChildEnvPolicy::InheritExcluding(&blocked_env),
             extra_env: &extra_env,
             stdin: Stdio::piped(),
             stdout: Stdio::piped(),
@@ -359,6 +412,8 @@ mod tests {
             (None, "Bash,Read,Glob,Grep", false, false, false),
             (
                 Some(Selection {
+                    fast_mode: false,
+                    context_window: None,
                     model: "sonnet",
                     effort: None,
                     native_id: "session-new",
@@ -373,6 +428,8 @@ mod tests {
             ),
             (
                 Some(Selection {
+                    fast_mode: false,
+                    context_window: None,
                     model: "sonnet",
                     effort: Some("xhigh"),
                     native_id: "test-id",
@@ -525,6 +582,8 @@ mod tests {
             [(&empty_mcp, false, true), (&broker_mcp, true, false)]
         {
             let selection = Selection {
+                fast_mode: false,
+                context_window: None,
                 model: "sonnet",
                 effort: Some("high"),
                 native_id: "mediated-session",
@@ -566,6 +625,97 @@ mod tests {
                 assert!(args.get(idx + 2).is_none_or(|next| next.starts_with("--")));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fast_mode_settings_env_isolation_and_1m_model_validation() -> Result<(), CoreError> {
+        let rw_policy = NativeSandboxPolicy::from_config(&PermissionsConfig::default(), true);
+        let empty_mcp = SessionMcp::default();
+
+        let fast_args = args(
+            Some(Selection {
+                fast_mode: true,
+                context_window: None,
+                model: "claude-opus-4-6[1m]",
+                effort: None,
+                native_id: "fast-sess",
+                resume: false,
+                host_mediation: true,
+                sandbox: &rw_policy,
+            }),
+            "/tmp/mcp.json",
+            &empty_mcp,
+        )?;
+        let idx = fast_args
+            .iter()
+            .position(|a| a == "--settings")
+            .ok_or_else(|| CoreError::InvalidConfig("missing --settings".into()))?;
+        let settings: Value = serde_json::from_str(&fast_args[idx + 1])
+            .map_err(|e| CoreError::InvalidConfig(e.to_string()))?;
+        assert_eq!(settings["fastMode"], true);
+
+        let std_args = args(
+            Some(Selection {
+                fast_mode: false,
+                context_window: Some("200k"),
+                model: "opus",
+                effort: None,
+                native_id: "std-sess",
+                resume: false,
+                host_mediation: true,
+                sandbox: &rw_policy,
+            }),
+            "/tmp/mcp.json",
+            &empty_mcp,
+        )?;
+        let std_idx = std_args
+            .iter()
+            .position(|a| a == "--settings")
+            .ok_or_else(|| CoreError::InvalidConfig("missing --settings".into()))?;
+        let std_settings: Value = serde_json::from_str(&std_args[std_idx + 1])
+            .map_err(|e| CoreError::InvalidConfig(e.to_string()))?;
+        assert!(std_settings.get("fastMode").is_none());
+
+        assert!(fast_mode_disabled_in_env(Some(std::ffi::OsStr::new("1"))));
+        assert!(fast_mode_disabled_in_env(Some(std::ffi::OsStr::new(
+            "true"
+        ))));
+        assert!(!fast_mode_disabled_in_env(None));
+        assert!(!fast_mode_disabled_in_env(Some(std::ffi::OsStr::new(""))));
+        assert!(!fast_mode_disabled_in_env(Some(std::ffi::OsStr::new("0"))));
+        assert!(!fast_mode_disabled_in_env(Some(std::ffi::OsStr::new(
+            "false"
+        ))));
+
+        // Validate 1M suffix strictness.
+        assert!(validate_model_id("claude-opus-4-6[1m]").is_ok());
+        for bad in [
+            "[1m]",
+            "-opus[1m]",
+            "claude-opus-4-6[2m]",
+            "claude-opus-4-6[1m][1m]",
+            "opus\n[1m]",
+        ] {
+            assert!(validate_model_id(bad).is_err(), "should reject '{bad}'");
+        }
+
+        // Launch env always blocks inherited CLAUDE_CODE_DISABLE_1M_CONTEXT without mutating
+        // the caller's secret blocklist, and injects =1 only for 200k.
+        let secrets = vec!["CUSTOM_SECRET".to_owned()];
+        let mut extra_default = Vec::new();
+        let blocked_default = build_child_env(&secrets, None, false, &mut extra_default);
+        assert_eq!(secrets, vec!["CUSTOM_SECRET"]);
+        assert!(blocked_default.contains(&"CLAUDE_CODE_DISABLE_1M_CONTEXT".to_owned()));
+        assert!(extra_default.is_empty());
+
+        let mut extra_200k = Vec::new();
+        let blocked_200k = build_child_env(&secrets, None, true, &mut extra_200k);
+        assert!(blocked_200k.contains(&"CLAUDE_CODE_DISABLE_1M_CONTEXT".to_owned()));
+        assert_eq!(
+            extra_200k,
+            vec![("CLAUDE_CODE_DISABLE_1M_CONTEXT".to_owned(), "1".to_owned())]
+        );
         Ok(())
     }
 }

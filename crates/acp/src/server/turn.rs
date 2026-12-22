@@ -323,6 +323,7 @@ async fn execute_reserved_prompt(
     // 5. Execute turn with conservative single reconstruction on NativeSessionLost.
     let prompt_images: Arc<[PromptImage]> = Arc::from(payload.images);
     let prompt_resources: Arc<[PromptResource]> = Arc::from(payload.resources);
+    let selected_context_window = plan.context_window.clone();
     let exec_result = run_turn_with_single_reconstruction(
         TurnExecutionRequest {
             state,
@@ -333,6 +334,8 @@ async fn execute_reserved_prompt(
             cwd: &plan.cwd,
             model: &plan.model,
             reasoning: plan.reasoning,
+            service_tier_for_turn: plan.service_tier_for_turn,
+            context_window: plan.context_window,
             effective_mode: prepared.effective_mode,
             compression_enabled: plan.compression_enabled,
             active_workspace: active_workspace.as_ref(),
@@ -393,7 +396,14 @@ async fn execute_reserved_prompt(
     )
     .await;
 
-    emit_turn_usage_update(out_tx, &session_id, &plan.model, &outcome).await;
+    emit_turn_usage_update(
+        out_tx,
+        &session_id,
+        &plan.model,
+        selected_context_window.as_deref(),
+        &outcome,
+    )
+    .await;
 
     let stop_reason = match outcome.state {
         TurnState::Completed => StopReason::EndTurn,
@@ -562,6 +572,8 @@ mod tests {
         let activate = async |runtime: &str, native_session: &str| {
             let runtime_id = RuntimeId::new(runtime)?;
             let model = ModelDescriptor {
+                fast_mode: None,
+                context_window_options: Vec::new(),
                 runtime_id: runtime_id.clone(),
                 provider: "Test".to_owned(),
                 model_id: "test".to_owned(),

@@ -23,6 +23,8 @@ const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) struct ReservedTurnPlan {
     pub(super) cwd: CanonicalWorkspaceRoot,
     pub(super) model: ModelDescriptor,
+    pub(super) service_tier_for_turn: Option<String>,
+    pub(super) context_window: Option<String>,
     pub(super) reasoning: Option<String>,
     pub(super) mode: Option<String>,
     pub(super) compression_enabled: bool,
@@ -58,6 +60,17 @@ fn claim_slot(
     Ok(ReservedTurnPlan {
         cwd: session.cwd.clone(),
         existing_native: session.native_sessions.get(&model.runtime_id).cloned(),
+        service_tier_for_turn: session
+            .selection
+            .fast_mode
+            .then(|| model.fast_mode.as_ref().map(|cap| cap.tier_id.clone()))
+            .flatten(),
+        context_window: session.selection.context_window.clone().filter(|value| {
+            model
+                .context_window_options
+                .iter()
+                .any(|window| &window.id == value)
+        }),
         model,
         reasoning: session.selection.reasoning.clone(),
         mode: session.selection.mode.clone(),
@@ -225,6 +238,8 @@ mod tests {
             cwd,
             SessionSelection {
                 model: Some(ModelDescriptor {
+                    fast_mode: None,
+                    context_window_options: Vec::new(),
                     runtime_id: RuntimeId::new("test")?,
                     provider: "test".to_owned(),
                     model_id: "test".to_owned(),
@@ -236,6 +251,8 @@ mod tests {
                 reasoning: None,
                 mode: None,
                 permission_mode: Default::default(),
+                fast_mode: false,
+                context_window: None,
                 compression_enabled: false,
                 force_fresh_handoff: false,
             },

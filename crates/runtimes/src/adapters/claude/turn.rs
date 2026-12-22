@@ -2,6 +2,8 @@
 
 //! Claude prompt encoding and the bounded, cancelable turn loop.
 
+use std::borrow::Cow;
+
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::runtime::{PromptInput, TurnEventSink, TurnOutcome};
 use kat0_nexus_core::session::TurnState;
@@ -9,7 +11,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::{ClaudeCodeAdapter, NativeSession, events, launch, wire};
+use super::{ClaudeCodeAdapter, NativeSession, catalog, events, launch, wire};
 use crate::adapters::common::{extract_context_window, restrict_session_retry};
 use crate::supervisor::DEFAULT_SHUTDOWN_GRACE;
 
@@ -48,6 +50,19 @@ pub(super) fn permission_mode(mode: Option<&str>) -> Result<wire::PermissionMode
     }
 }
 
+pub(super) fn effective_claude_model<'a>(
+    model_id: &'a str,
+    context_window: Option<&str>,
+) -> Cow<'a, str> {
+    if context_window == Some("1m")
+        && catalog::context_mode(model_id, None, None) == catalog::ClaudeContextMode::Suffix1m
+    {
+        Cow::Owned(format!("{model_id}[1m]"))
+    } else {
+        Cow::Borrowed(model_id)
+    }
+}
+
 pub(super) async fn run(
     adapter: &ClaudeCodeAdapter,
     native: &mut NativeSession,
@@ -66,8 +81,11 @@ pub(super) async fn run(
             "Claude workspace root changed".to_owned(),
         ));
     }
+    let effective_model = effective_claude_model(&input.model_id, input.context_window.as_deref());
     let selection = launch::Selection {
-        model: &input.model_id,
+        fast_mode: input.service_tier_for_turn.as_deref() == Some("fast"),
+        context_window: input.context_window.as_deref(),
+        model: effective_model.as_ref(),
         effort: input.reasoning_effort.as_deref(),
         native_id: &native.id,
         resume: native.confirmed,
@@ -102,8 +120,8 @@ pub(super) async fn run(
                     typed => typed,
                 })?;
             let bash_sandboxed = initialization.is_some_and(|value| value["sandbox_enabled"] == true);
-            if !input.model_id.is_empty() {
-                child.control_with_sdk("model", wire::Request::SetModel { model: &input.model_id }, deadline(), sdk).await?;
+            if !effective_model.is_empty() {
+                child.control_with_sdk("model", wire::Request::SetModel { model: effective_model.as_ref() }, deadline(), sdk).await?;
             }
             if matches!(mode, wire::PermissionMode::Plan) {
                 child.control_with_sdk("mode", wire::Request::SetPermissionMode { mode }, deadline(), sdk).await?;
@@ -228,6 +246,8 @@ mod tests {
     #[test]
     fn image_only_prompt_omits_empty_text_block() -> Result<(), CoreError> {
         let input = PromptInput {
+            service_tier_for_turn: None,
+            context_window: None,
             session_id: SessionId::new("s1")?,
             workspace_root: CanonicalWorkspaceRoot::new("/tmp")?,
             turn_id: TurnId::new("t1")?,
@@ -253,5 +273,25 @@ mod tests {
         assert_eq!(blocks[0]["type"], "image");
         assert_eq!(blocks[0]["source"]["media_type"], "image/jpeg");
         Ok(())
+    }
+
+    #[test]
+    fn effective_claude_model_appends_1m_only_for_suffix_models() {
+        assert_eq!(
+            effective_claude_model("claude-opus-4-6", Some("1m")),
+            "claude-opus-4-6[1m]"
+        );
+        assert_eq!(
+            effective_claude_model("claude-opus-4-6", Some("200k")),
+            "claude-opus-4-6"
+        );
+        assert_eq!(
+            effective_claude_model("claude-opus-5-6", Some("1m")),
+            "claude-opus-5-6"
+        );
+        assert_eq!(
+            effective_claude_model("claude-haiku-5-5", Some("1m")),
+            "claude-haiku-5-5"
+        );
     }
 }

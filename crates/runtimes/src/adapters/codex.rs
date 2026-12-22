@@ -47,6 +47,7 @@ use self::events::{extract_codex_model, handle_codex_notification};
 use self::launch::{
     build_codex_ephemeral_args, build_codex_prompt_items, build_codex_turn_sandbox_policy,
     build_codex_turn_start_params, effective_codex_sandbox_mode, map_codex_approval_policy,
+    resolve_codex_turn_service_tier,
 };
 
 use self::turn::{TurnCompletion, TurnNotifications};
@@ -70,6 +71,7 @@ struct CodexControl {
     thread_id: String,
     sandbox: Option<NativeSandboxPolicy>,
     sandbox_downgraded_for_ask: bool,
+    fast_tier_active: bool,
     broker_alias: Option<Arc<str>>,
     supports_interrupt: bool,
     stdin: Option<ChildStdinHandle>,
@@ -180,7 +182,13 @@ impl CodexAppServerAdapter {
             .send_request("model/list", json!({}), CODEX_RPC_TIMEOUT, |_, _| {})
             .await?;
 
-        let models = parse_codex_models(&self.runtime_id, &result);
+        let mut models = parse_codex_models(&self.runtime_id, &result);
+        // The per-turn field is verified against the 0.179.0 schema.
+        if !supports_per_turn_service_tier(&version) {
+            for model in &mut models {
+                model.fast_mode = None;
+            }
+        }
         let has_reasoning = models.iter().any(|m| !m.reasoning_options.is_empty());
 
         let (modes, default_mode) = match client
@@ -203,6 +211,7 @@ impl CodexAppServerAdapter {
 
         client.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
         Ok(RuntimeCatalog {
+            catalog_format: kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT,
             runtime_id: self.runtime_id.clone(),
             binary_version: version,
             capabilities: RuntimeCapabilities {
@@ -366,6 +375,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                         thread_id: native_id.clone(),
                         sandbox: Some(sandbox),
                         sandbox_downgraded_for_ask: false,
+                        fast_tier_active: false,
                         broker_alias,
                         supports_interrupt,
                         stdin: Some(client.stdin_handle()),
@@ -444,7 +454,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                     }
                     None => SessionPermissionMode::Auto,
                 };
-                let (broker_alias, baseline_sandbox, previously_downgraded) = {
+                let (broker_alias, baseline_sandbox, previously_downgraded, previously_fast) = {
                     let mut control = slot.control.lock().unwrap_or_else(PoisonError::into_inner);
                     if control.thread_id != input.native_session.native_session_id {
                         return Err(CoreError::NativeSessionLost(
@@ -456,6 +466,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                         control.broker_alias.clone(),
                         control.sandbox.clone(),
                         control.sandbox_downgraded_for_ask,
+                        control.fast_tier_active,
                     )
                 };
                 let _reset_turn = ResetTurn(&slot.control);
@@ -466,6 +477,11 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                     permission_mode,
                     previously_downgraded,
                 );
+                let (effective_service_tier, next_fast_tier_active) =
+                    resolve_codex_turn_service_tier(
+                        input.service_tier_for_turn.as_deref(),
+                        previously_fast,
+                    );
                 let params = build_codex_turn_start_params(
                     &input.native_session.native_session_id,
                     &input.model_id,
@@ -473,6 +489,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                     input.mode_id.as_deref(),
                     build_codex_prompt_items(&input),
                     turn_sandbox_policy,
+                    effective_service_tier,
                 );
 
                 let session_id = input.session_id.clone();
@@ -528,10 +545,10 @@ impl RuntimeAdapter for CodexAppServerAdapter {
 
                 let start_result = match start_res {
                     Ok(res) => {
-                        slot.control
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .sandbox_downgraded_for_ask = next_downgraded;
+                        let mut control =
+                            slot.control.lock().unwrap_or_else(PoisonError::into_inner);
+                        control.sandbox_downgraded_for_ask = next_downgraded;
+                        control.fast_tier_active = next_fast_tier_active;
                         res
                     }
                     Err(err) => {
@@ -724,4 +741,51 @@ impl RuntimeAdapter for CodexAppServerAdapter {
 
 fn classify_codex_session_error(err: CoreError) -> CoreError {
     classify_session_error("codex", err, CODEX_LOST_SESSION_NEEDLES)
+}
+
+fn supports_per_turn_service_tier(version: &str) -> bool {
+    version.split_whitespace().any(|token| {
+        let trimmed = token.trim_start_matches('v');
+        let Some((major, rest)) = trimmed.split_once('.') else {
+            return false;
+        };
+        let Some(minor_raw) = rest.split(['.', '-', '+']).next() else {
+            return false;
+        };
+        matches!(
+            (major.parse::<u64>(), minor_raw.parse::<u64>()),
+            (Ok(maj), Ok(min)) if (maj, min) >= (0, 179)
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::supports_per_turn_service_tier;
+
+    #[test]
+    fn codex_per_turn_tier_version_gate_handles_real_and_prerelease_strings() {
+        for accepted in [
+            "codex-cli 0.179.0",
+            "codex-cli 0.179.0-alpha.1",
+            "codex-cli v0.180.2 (build 12)",
+            "1.0.0",
+        ] {
+            assert!(
+                supports_per_turn_service_tier(accepted),
+                "should accept '{accepted}'"
+            );
+        }
+        for rejected in [
+            "codex-cli 0.178.9",
+            "codex-cli 0.175.0",
+            "codex-cli unknown",
+            "",
+        ] {
+            assert!(
+                !supports_per_turn_service_tier(rejected),
+                "should reject '{rejected}'"
+            );
+        }
+    }
 }

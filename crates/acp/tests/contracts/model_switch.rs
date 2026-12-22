@@ -56,6 +56,7 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
             let rt = self.runtime_id.clone();
             Box::pin(async move {
                 Ok(RuntimeCatalog {
+                    catalog_format: kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT,
                     runtime_id: rt.clone(),
                     binary_version: "1.5.27".to_owned(),
                     capabilities: RuntimeCapabilities {
@@ -66,6 +67,8 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
                     },
                     models: vec![
                         ModelDescriptor {
+                            fast_mode: None,
+                            context_window_options: Vec::new(),
                             runtime_id: rt.clone(),
                             provider: "Anthropic".to_owned(),
                             model_id: "claude-opus-5-5".to_owned(),
@@ -86,6 +89,8 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
                             context_window_tokens: None,
                         },
                         ModelDescriptor {
+                            fast_mode: None,
+                            context_window_options: Vec::new(),
                             runtime_id: rt.clone(),
                             provider: "Google".to_owned(),
                             model_id: "gemini-4-neon".to_owned(),
@@ -106,6 +111,8 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
                             context_window_tokens: None,
                         },
                         ModelDescriptor {
+                            fast_mode: None,
+                            context_window_options: Vec::new(),
                             runtime_id: rt,
                             provider: "Google".to_owned(),
                             model_id: "broken-model".to_owned(),
@@ -476,6 +483,7 @@ async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
             let rt = self.runtime_id.clone();
             Box::pin(async move {
                 Ok(RuntimeCatalog {
+                    catalog_format: kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT,
                     runtime_id: rt.clone(),
                     binary_version: "agy-1.5.28-mock".to_owned(),
                     capabilities: RuntimeCapabilities {
@@ -486,6 +494,8 @@ async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
                     },
                     models: vec![
                         ModelDescriptor {
+                            fast_mode: None,
+                            context_window_options: Vec::new(),
                             runtime_id: rt.clone(),
                             provider: "Anthropic".to_owned(),
                             model_id: "claude-opus-5-5".to_owned(),
@@ -499,6 +509,8 @@ async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
                             context_window_tokens: None,
                         },
                         ModelDescriptor {
+                            fast_mode: None,
+                            context_window_options: Vec::new(),
                             runtime_id: rt,
                             provider: "Google".to_owned(),
                             model_id: "gemini-4-neon".to_owned(),
@@ -837,6 +849,7 @@ async fn native_mode_selector_syncs_switches_across_runtimes_supports_set_mode_a
             let default_mode = self.default_mode.clone();
             Box::pin(async move {
                 Ok(RuntimeCatalog {
+                    catalog_format: kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT,
                     runtime_id: rt.clone(),
                     binary_version: "mode-test-1.0".to_owned(),
                     capabilities: RuntimeCapabilities {
@@ -846,6 +859,8 @@ async fn native_mode_selector_syncs_switches_across_runtimes_supports_set_mode_a
                         mcp_injection: true,
                     },
                     models: vec![ModelDescriptor {
+                        fast_mode: None,
+                        context_window_options: Vec::new(),
                         runtime_id: rt,
                         provider,
                         model_id: model_id.clone(),
@@ -1374,6 +1389,263 @@ async fn acp_sequence_s1_default_config_options_burst_after_session_new() -> Tes
     assert_eq!(recorded[0].reasoning.as_deref(), Some("fast"));
     assert_eq!(recorded[0].mode.as_deref(), Some("plan"));
     assert_eq!(recorded[0].prompt, "confirm burst selection");
+
+    client.close_and_join().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stage2_model_controls_usage_fallback_and_fork_reset() -> TestResult<()> {
+    type RecordedTurnControls = Arc<std::sync::Mutex<Vec<(Option<String>, Option<String>)>>>;
+
+    struct Stage2ControlRuntime {
+        runtime_id: RuntimeId,
+        recorded: RecordedTurnControls,
+    }
+
+    impl RuntimeAdapter for Stage2ControlRuntime {
+        fn runtime_id(&self) -> &RuntimeId {
+            &self.runtime_id
+        }
+
+        fn binary_version(&self) -> BoxFuture<'_, Result<String, CoreError>> {
+            Box::pin(async { Ok("codex-cli 0.179.0".to_owned()) })
+        }
+
+        fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
+            let rt = self.runtime_id.clone();
+            Box::pin(async move {
+                Ok(RuntimeCatalog {
+                    catalog_format: kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT,
+                    runtime_id: rt.clone(),
+                    binary_version: "codex-cli 0.179.0".to_owned(),
+                    capabilities: RuntimeCapabilities::default(),
+                    models: vec![
+                        ModelDescriptor {
+                            fast_mode: Some(kat0_nexus_core::runtime::FastModeCapability {
+                                tier_id: "priority".to_owned(),
+                            }),
+                            context_window_options: vec![
+                                kat0_nexus_core::runtime::ContextWindowOption {
+                                    id: "1m".to_owned(),
+                                    tokens: 1_000_000,
+                                },
+                                kat0_nexus_core::runtime::ContextWindowOption {
+                                    id: "200k".to_owned(),
+                                    tokens: 200_000,
+                                },
+                            ],
+                            runtime_id: rt.clone(),
+                            provider: "OpenAI".to_owned(),
+                            model_id: "gpt-fast".to_owned(),
+                            display_name: "GPT Fast".to_owned(),
+                            reasoning_options: Vec::new(),
+                            default_reasoning: None,
+                            context_window_tokens: Some(1_000_000),
+                        },
+                        ModelDescriptor {
+                            fast_mode: None,
+                            context_window_options: Vec::new(),
+                            runtime_id: rt,
+                            provider: "OpenAI".to_owned(),
+                            model_id: "gpt-plain".to_owned(),
+                            display_name: "GPT Plain".to_owned(),
+                            reasoning_options: Vec::new(),
+                            default_reasoning: None,
+                            context_window_tokens: Some(128_000),
+                        },
+                    ],
+                    modes: Vec::new(),
+                    default_mode: None,
+                    discovered_at_ms: 1_750_000_000_000,
+                })
+            })
+        }
+
+        fn start_session(
+            &self,
+            _logical_session_id: &SessionId,
+            _cwd: &CanonicalWorkspaceRoot,
+            _model_id: &str,
+            _reasoning_effort: Option<&str>,
+            _mcp_servers: &[McpServerInjection],
+            _sandbox: &NativeSandboxPolicy,
+        ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
+            let rt = self.runtime_id.clone();
+            Box::pin(async move {
+                Ok(NativeSessionHandle {
+                    runtime_id: rt,
+                    native_session_id: "native-s2".to_owned(),
+                })
+            })
+        }
+
+        fn run_turn(
+            &self,
+            input: PromptInput,
+            mut sink: TurnEventSink,
+        ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>> {
+            if let Ok(mut guard) = self.recorded.lock() {
+                guard.push((
+                    input.service_tier_for_turn.clone(),
+                    input.context_window.clone(),
+                ));
+            }
+            Box::pin(async move {
+                sink(TurnEvent::TextDelta("ok".to_owned()));
+                Ok(TurnOutcome {
+                    state: TurnState::Completed,
+                    final_text: "ok".to_owned(),
+                    real_input_tokens: Some(1234),
+                    real_output_tokens: Some(10),
+                    cache_tokens: None,
+                    context_used_tokens: Some(1234),
+                    context_window_tokens: None,
+                    error: None,
+                    confirmed_model_id: Some(input.model_id),
+                })
+            })
+        }
+
+        fn cancel_turn(
+            &self,
+            _logical_session_id: &SessionId,
+            _native_session: &NativeSessionHandle,
+        ) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let runtime = Arc::new(Stage2ControlRuntime {
+        runtime_id: RuntimeId::new("codex")?,
+        recorded: Arc::clone(&recorded),
+    });
+    let dir = TempDir::new()?;
+    let cwd = dir.path().canonicalize()?.to_string_lossy().into_owned();
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let mut cfg = NexusConfig::default();
+    cfg.orchestrator.default_agent = "codex".to_owned();
+    let server = build_test_server(
+        cfg,
+        store,
+        vec![runtime as Arc<dyn RuntimeAdapter>],
+        SecretRedactor::new(),
+        false,
+    )
+    .await?;
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+
+    let _ = client.initialize().await?;
+    let new_resp = client.session_new(dir.path(), json!([])).await?;
+    let session_id = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+    let find_opt_val = |resp: &serde_json::Value, id: &str| {
+        resp["result"]["configOptions"]
+            .as_array()
+            .and_then(|opts| opts.iter().find(|opt| opt["id"] == id))
+            .map(|opt| opt["currentValue"].clone())
+    };
+    assert_eq!(
+        find_opt_val(&new_resp, "nexus_fast_mode"),
+        Some(json!(false))
+    );
+    assert_eq!(
+        extract_config_value(&new_resp, "nexus_context_window"),
+        Some("1m")
+    );
+
+    let (r_fast, _) = client
+        .set_config_option(&session_id, "nexus_fast_mode", "on")
+        .await?;
+    assert_eq!(find_opt_val(&r_fast, "nexus_fast_mode"), Some(json!(true)));
+    let (r_ctx, _) = client
+        .set_config_option(&session_id, "nexus_context_window", "200k")
+        .await?;
+    assert_eq!(
+        extract_config_value(&r_ctx, "nexus_context_window"),
+        Some("200k")
+    );
+
+    let p1 = client
+        .send_request_raw(
+            "session/prompt",
+            json!({"sessionId": session_id, "prompt": [{"type": "text", "text": "turn 1"}]}),
+        )
+        .await?;
+    let (resp1, updates1) = client.read_until_response(p1, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(resp1["result"]["stopReason"], "end_turn");
+    let usage1 = updates1
+        .iter()
+        .find(|n| n["params"]["update"]["sessionUpdate"] == "usage_update")
+        .ok_or("missing usage_update")?;
+    assert_eq!(usage1["params"]["update"]["used"], 1234);
+    assert_eq!(usage1["params"]["update"]["size"], 200_000);
+
+    // Turning Fast Mode off sends None for service_tier_for_turn.
+    let (r_off, _) = client
+        .set_config_option(&session_id, "nexus_fast_mode", "off")
+        .await?;
+    assert_eq!(find_opt_val(&r_off, "nexus_fast_mode"), Some(json!(false)));
+    let p2 = client
+        .send_request_raw(
+            "session/prompt",
+            json!({"sessionId": session_id, "prompt": [{"type": "text", "text": "turn 2"}]}),
+        )
+        .await?;
+    let (resp2, _) = client.read_until_response(p2, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(resp2["result"]["stopReason"], "end_turn");
+
+    {
+        let guard = recorded.lock().map_err(|_| "lock poisoned")?;
+        assert_eq!(
+            *guard,
+            vec![
+                (Some("priority".to_owned()), Some("200k".to_owned())),
+                (None, Some("200k".to_owned())),
+            ]
+        );
+    }
+
+    // Re-enable Fast Mode, then fork: forked session resets both controls.
+    let _ = client
+        .set_config_option(&session_id, "nexus_fast_mode", "on")
+        .await?;
+    let fork_id = client
+        .send_request_raw("session/fork", json!({"sessionId": session_id, "cwd": cwd}))
+        .await?;
+    let (fork_resp, _) = client
+        .read_until_response(fork_id, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert_eq!(
+        find_opt_val(&fork_resp, "nexus_fast_mode"),
+        Some(json!(false))
+    );
+    assert_eq!(
+        extract_config_value(&fork_resp, "nexus_context_window"),
+        Some("1m")
+    );
+
+    // Unsupported model rejects nexus_fast_mode with a clear error message.
+    let _ = client
+        .set_config_option(&session_id, "model", "codex:gpt-plain")
+        .await?;
+    let (err_fast, _) = client
+        .set_config_option(&session_id, "nexus_fast_mode", "on")
+        .await?;
+    assert_eq!(err_fast["error"]["code"], ERR_INVALID_PARAMS);
+    assert!(
+        err_fast["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("unavailable")),
+        "expected unavailable message, got {err_fast}"
+    );
 
     client.close_and_join().await?;
     Ok(())

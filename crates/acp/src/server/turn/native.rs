@@ -58,6 +58,8 @@ pub(super) struct TurnExecutionRequest<'a> {
     pub(super) cwd: &'a CanonicalWorkspaceRoot,
     pub(super) model: &'a ModelDescriptor,
     pub(super) reasoning: Option<String>,
+    pub(super) service_tier_for_turn: Option<String>,
+    pub(super) context_window: Option<String>,
     pub(super) effective_mode: Option<String>,
     pub(super) compression_enabled: bool,
     pub(super) active_workspace: Option<&'a WorkspaceSnapshot>,
@@ -666,6 +668,8 @@ pub(super) async fn run_turn_with_single_reconstruction(
     let negotiated_caps = *req.state.client_capabilities.read().await;
 
     let input = PromptInput {
+        service_tier_for_turn: req.service_tier_for_turn.clone(),
+        context_window: req.context_window.clone(),
         session_id: req.session_id.clone(),
         workspace_root: req.cwd.clone(),
         turn_id: req.turn_id.clone(),
@@ -799,6 +803,8 @@ async fn reconstruct_and_retry_turn(
     *active_handoff = reconstructed;
 
     let retry_input = PromptInput {
+        service_tier_for_turn: req.service_tier_for_turn.clone(),
+        context_window: req.context_window.clone(),
         session_id: req.session_id.clone(),
         workspace_root: req.cwd.clone(),
         turn_id: req.turn_id.clone(),

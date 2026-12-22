@@ -21,6 +21,31 @@ use kat0_nexus_core::session::{TaskStatus, TurnState};
 use secrecy::ExposeSecret;
 use serde_json::Value;
 
+#[derive(Default)]
+pub(super) struct ContextUsage {
+    pub(super) used: Option<u64>,
+    pub(super) size: Option<u64>,
+}
+
+impl ContextUsage {
+    pub(super) fn observe(&mut self, params: &Value, session_id: &str) {
+        let update = &params["update"];
+        if params["sessionId"] != session_id || update["sessionUpdate"] != "usage_update" {
+            return;
+        }
+        const MAX_TOKENS: u64 = u32::MAX as u64;
+        if let Some(used) = update["used"].as_u64().filter(|used| *used <= MAX_TOKENS) {
+            self.used = Some(used);
+        }
+        if let Some(size) = update["size"]
+            .as_u64()
+            .filter(|size| (1..=MAX_TOKENS).contains(size))
+        {
+            self.size = Some(size);
+        }
+    }
+}
+
 pub(super) fn handle_acp_session_update(
     params: &Value,
     accumulated: &mut String,
@@ -349,6 +374,23 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn context_usage_is_bounded_and_scoped_to_the_active_session() {
+        let mut usage = super::ContextUsage::default();
+        usage.observe(&json!({"sessionId":"other","update":{"sessionUpdate":"usage_update","used":5,"size":10}}), "active");
+        assert_eq!((usage.used, usage.size), (None, None));
+        usage.observe(&json!({"sessionId":"active","update":{"sessionUpdate":"usage_update","used":0,"size":200000,"future":true}}), "active");
+        assert_eq!((usage.used, usage.size), (Some(0), Some(200000)));
+        usage.observe(&json!({"sessionId":"active","update":{"sessionUpdate":"usage_update","used":-1,"size":4294967296_u64}}), "active");
+        assert_eq!((usage.used, usage.size), (Some(0), Some(200000)));
+        let mut partial = super::ContextUsage::default();
+        partial.observe(
+            &json!({"sessionId":"active","update":{"sessionUpdate":"usage_update","used":12}}),
+            "active",
+        );
+        assert_eq!((partial.used, partial.size), (Some(12), None));
+    }
 
     #[test]
     fn handle_acp_session_update_preserves_structured_diff_and_locations() {

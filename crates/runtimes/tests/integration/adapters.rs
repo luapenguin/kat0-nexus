@@ -93,10 +93,13 @@ impl RuntimeAdapter for StubAdapter {
             }
             let ver = self.version.lock().await.clone();
             Ok(RuntimeCatalog {
+                catalog_format: kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT,
                 runtime_id: self.id.clone(),
                 binary_version: ver,
                 capabilities: RuntimeCapabilities::default(),
                 models: vec![ModelDescriptor {
+                    fast_mode: None,
+                    context_window_options: Vec::new(),
                     runtime_id: self.id.clone(),
                     provider: "OpenAI".to_owned(),
                     model_id: "gpt-mock".to_owned(),
@@ -406,6 +409,8 @@ done
     let codex_outcome = codex
         .run_turn(
             PromptInput {
+                service_tier_for_turn: None,
+                context_window: None,
                 session_id: SessionId::new("s1")?,
                 workspace_root: cwd.clone(),
                 turn_id: TurnId::new("t1")?,
@@ -467,6 +472,8 @@ done
     let agy_outcome = agy
         .run_turn(
             PromptInput {
+                service_tier_for_turn: None,
+                context_window: None,
                 session_id: SessionId::new("s1")?,
                 workspace_root: cwd,
                 turn_id: TurnId::new("t2")?,
@@ -851,6 +858,8 @@ done
     let codex_out = codex
         .run_turn(
             PromptInput {
+                service_tier_for_turn: None,
+                context_window: None,
                 session_id: SessionId::new("s-med")?,
                 workspace_root: cwd.clone(),
                 turn_id: TurnId::new("t1")?,
@@ -895,6 +904,8 @@ done
     let agy_out = agy
         .run_turn(
             PromptInput {
+                service_tier_for_turn: None,
+                context_window: None,
                 session_id: SessionId::new("s-med")?,
                 workspace_root: cwd,
                 turn_id: TurnId::new("t2")?,
@@ -1013,6 +1024,8 @@ done
     let codex_out = codex
         .run_turn(
             PromptInput {
+                service_tier_for_turn: None,
+                context_window: None,
                 session_id: SessionId::new("s-img")?,
                 workspace_root: cwd.clone(),
                 turn_id: TurnId::new("t-img-1")?,
@@ -1057,6 +1070,8 @@ done
     let agy_out = agy
         .run_turn(
             PromptInput {
+                service_tier_for_turn: None,
+                context_window: None,
                 session_id: SessionId::new("s-img")?,
                 workspace_root: cwd,
                 turn_id: TurnId::new("t-img-2")?,
@@ -1209,6 +1224,8 @@ done
         assert_eq!(native_a.native_session_id, native_b.native_session_id);
         let turn_input = |session_id: &SessionId, native: &NativeSessionHandle, prompt: &str| {
             Ok::<_, CoreError>(PromptInput {
+                service_tier_for_turn: None,
+                context_window: None,
                 session_id: session_id.clone(),
                 workspace_root: cwd.clone(),
                 turn_id: TurnId::new("turn")?,
@@ -1363,6 +1380,8 @@ done
     let res = codex
         .run_turn(
             PromptInput {
+                service_tier_for_turn: None,
+                context_window: None,
                 session_id: SessionId::new("s-err")?,
                 workspace_root: cwd,
                 turn_id: TurnId::new("t-err")?,
@@ -1391,5 +1410,250 @@ done
         ),
         "expected typed quota error from final error notification, got {res:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_catalog_cache_without_format_version_forces_refresh()
+-> Result<(), Box<dyn std::error::Error>> {
+    let adapter = StubAdapter::new("codex", "0.179.0", StubDiscovery::Succeeds)?;
+    let cache = Arc::new(InMemoryCatalogCache::default());
+    let now_ms = kat0_nexus_core::time::now_epoch_ms();
+    let legacy_json = r#"{
+        "runtime_id": "codex",
+        "binary_version": "0.179.0",
+        "capabilities": {
+            "load_session": true,
+            "resume_session": true,
+            "reasoning_options": false,
+            "mcp_injection": true
+        },
+        "models": [],
+        "discovered_at_ms": 1750000000000
+    }"#;
+    cache
+        .put_cached_catalog(CachedCatalogRecord {
+            runtime_id: RuntimeId::new("codex")?,
+            binary_version: "0.179.0".to_owned(),
+            models_json: legacy_json.to_owned(),
+            cached_at_ms: now_ms,
+            ttl_secs: 3600,
+        })
+        .await?;
+
+    let registry = AgentRegistry::with_adapters(
+        vec![Arc::clone(&adapter) as Arc<dyn RuntimeAdapter>],
+        3600,
+        Some(cache as Arc<dyn CatalogCache>),
+    );
+
+    let first = registry.discover_all(false).await;
+    assert_eq!(first.runtimes.len(), 1);
+    assert!(
+        !first.runtimes[0].from_cache,
+        "legacy format 0 cache must trigger live refresh"
+    );
+    assert_eq!(
+        first.runtimes[0].catalog.catalog_format,
+        kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT
+    );
+    assert_eq!(adapter.discover_calls.load(Ordering::SeqCst), 1);
+
+    let second = registry.discover_all(false).await;
+    assert!(second.runtimes[0].from_cache);
+    assert_eq!(adapter.discover_calls.load(Ordering::SeqCst), 1);
+    registry.shutdown_all().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn antigravity_usage_update_and_codex_per_turn_tier_lifecycle()
+-> Result<(), Box<dyn std::error::Error>> {
+    use kat0_nexus_core::config::{PermissionsConfig, RuntimeType};
+    use kat0_nexus_core::permissions::NativeSandboxPolicy;
+    use kat0_nexus_core::session::TurnId;
+
+    use crate::integration::support::{build_adapter, write_executable_script};
+
+    let dir = tempfile::tempdir()?;
+    let cwd = CanonicalWorkspaceRoot::new(
+        dir.path()
+            .canonicalize()?
+            .to_str()
+            .ok_or("non-utf8 tempdir")?,
+    )?;
+
+    // 1. Antigravity ACP usage_update propagation (with and without `size`).
+    let agy_script = dir.path().join("fake-agy-usage.sh");
+    write_executable_script(
+        &agy_script,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "1.6.2"
+  exit 0
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-u1","models":{"currentModelId":"gemini-4-neon","availableModels":[{"modelId":"gemini-4-neon","name":"Gemini 4 Neon"}]}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      if printf '%s' "$line" | grep -q 'no-size'; then
+        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-u1","update":{"sessionUpdate":"usage_update","used":555}}}'
+      else
+        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-u1","update":{"sessionUpdate":"usage_update","used":4321,"size":1048576}}}'
+      fi
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-u1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+    )?;
+    let agy = build_adapter(
+        "antigravity",
+        RuntimeType::Acp,
+        &agy_script,
+        vec!["acp".to_owned()],
+        None,
+    )?;
+    let sandbox = NativeSandboxPolicy::from_config(&PermissionsConfig::default(), true);
+    let agy_sid = SessionId::new("s-agy-usage")?;
+    let agy_native = agy
+        .start_session(&agy_sid, &cwd, "gemini-4-neon", None, &[], &sandbox)
+        .await?;
+    let out_full = agy
+        .run_turn(
+            PromptInput {
+                service_tier_for_turn: None,
+                context_window: None,
+                session_id: agy_sid.clone(),
+                workspace_root: cwd.clone(),
+                turn_id: TurnId::new("t-agy-1")?,
+                native_session: agy_native.clone(),
+                model_id: "gemini-4-neon".to_owned(),
+                reasoning_effort: None,
+                mode_id: None,
+                handoff_context: None,
+                prompt: "with-size".to_owned(),
+                images: Arc::from([]),
+                embedded_resources: Arc::from([]),
+                host_mediator: None,
+                traceparent: None,
+            },
+            Box::new(|_| {}),
+        )
+        .await?;
+    assert_eq!(out_full.context_used_tokens, Some(4321));
+    assert_eq!(out_full.context_window_tokens, Some(1_048_576));
+
+    let out_partial = agy
+        .run_turn(
+            PromptInput {
+                service_tier_for_turn: None,
+                context_window: None,
+                session_id: agy_sid,
+                workspace_root: cwd.clone(),
+                turn_id: TurnId::new("t-agy-2")?,
+                native_session: agy_native,
+                model_id: "gemini-4-neon".to_owned(),
+                reasoning_effort: None,
+                mode_id: None,
+                handoff_context: None,
+                prompt: "no-size".to_owned(),
+                images: Arc::from([]),
+                embedded_resources: Arc::from([]),
+                host_mediator: None,
+                traceparent: None,
+            },
+            Box::new(|_| {}),
+        )
+        .await?;
+    assert_eq!(out_partial.context_used_tokens, Some(555));
+    assert_eq!(out_partial.context_window_tokens, None);
+    agy.shutdown().await?;
+
+    // 2. Codex per-turn serviceTierForTurn lifecycle: omit -> priority -> default -> omit.
+    let turn_log = dir.path().join("codex-turns.log");
+    let codex_script = dir.path().join("fake-codex-tier.sh");
+    write_executable_script(
+        &codex_script,
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "codex-cli 0.179.0"
+  exit 0
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"serverInfo":{{"name":"mock-codex"}}}}}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"thread-tier-1"}}}}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' "$line" >> "{}"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turn":{{"id":"turn-%s"}}}}}}\n' "$id" "$id"
+      printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thread-tier-1","turn":{{"id":"turn-%s","status":"completed"}}}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            turn_log.display()
+        ),
+    )?;
+    let codex = build_adapter(
+        "codex",
+        RuntimeType::CodexAppServer,
+        &codex_script,
+        vec!["app-server".to_owned()],
+        None,
+    )?;
+    let codex_sid = SessionId::new("s-codex-tier")?;
+    let codex_native = codex
+        .start_session(&codex_sid, &cwd, "gpt-6.3-astra", None, &[], &sandbox)
+        .await?;
+    for (idx, tier) in [None, Some("priority"), None, None].into_iter().enumerate() {
+        let out = codex
+            .run_turn(
+                PromptInput {
+                    service_tier_for_turn: tier.map(str::to_owned),
+                    context_window: None,
+                    session_id: codex_sid.clone(),
+                    workspace_root: cwd.clone(),
+                    turn_id: TurnId::new(format!("t-codex-{idx}"))?,
+                    native_session: codex_native.clone(),
+                    model_id: "gpt-6.3-astra".to_owned(),
+                    reasoning_effort: None,
+                    mode_id: None,
+                    handoff_context: None,
+                    prompt: format!("turn-{idx}"),
+                    images: Arc::from([]),
+                    embedded_resources: Arc::from([]),
+                    host_mediator: None,
+                    traceparent: None,
+                },
+                Box::new(|_| {}),
+            )
+            .await?;
+        assert_eq!(out.state, TurnState::Completed);
+    }
+    codex.shutdown().await?;
+
+    let logged: Vec<serde_json::Value> = std::fs::read_to_string(&turn_log)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(logged.len(), 4);
+    assert!(logged[0]["params"].get("serviceTierForTurn").is_none());
+    assert_eq!(logged[1]["params"]["serviceTierForTurn"], "priority");
+    assert_eq!(logged[2]["params"]["serviceTierForTurn"], "default");
+    assert!(logged[3]["params"].get("serviceTierForTurn").is_none());
     Ok(())
 }

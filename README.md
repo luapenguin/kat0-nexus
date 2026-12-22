@@ -4,7 +4,7 @@
 
 A session-centric, multi-provider agent orchestrator written in **Rust** (Edition 2024) for **Zed Editor** and any **ACP (Agent Client Protocol)**-compatible client.
 
-> **Status:** `v0.2.1` release — all four pillars are implemented, verified with `kat0-pipeline` and security/resilience contract tests, and packaged as a single native Rust binary with no Node.js, Python, or Go runtime dependencies in the core.
+> **Status:** `v0.3.0` release — all four pillars are implemented, verified with `kat0-pipeline` and security/resilience contract tests, and packaged as a single native Rust binary with no Node.js, Python, or Go runtime dependencies in the core. Includes session permission modes and scoped session grants, Antigravity context usage forwarding, and capability-gated Fast Mode and Context Window controls.
 
 ## What problem does it solve?
 
@@ -28,8 +28,14 @@ A session-centric, multi-provider agent orchestrator written in **Rust** (Editio
   - OpenAI Codex CLI (`codex app-server`)
   - Google Antigravity CLI (`agy acp --process-per-session`)
   - Claude Code 2.1.353+ (`claude -p` over stream-JSON, with text and image turns, host-mediated tools, and scoped local MCP)
-  - OpenCode (`opencode acp`, planned for `v0.3.0`)
+  - OpenCode (`opencode acp`, planned)
 - **Local MCP support (optional):** Individual local STDIO / loopback (`127.0.0.1`) Streamable HTTP MCP servers or a local centralized MCP broker.
+
+## Upgrading to v0.3.0
+
+This release keeps SQLite schema `v11` and configuration schema versions `1` and `2`
+with no database migration. Existing `model_cache` entries from earlier releases
+refresh automatically on startup to populate model capability metadata.
 
 ## Upgrading to v0.2.1
 
