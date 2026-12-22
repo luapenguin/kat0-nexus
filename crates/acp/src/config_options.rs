@@ -25,6 +25,10 @@ pub(crate) const CONFIG_ID_REASONING: &str = "reasoning";
 pub(crate) const CONFIG_ID_MODE: &str = "mode";
 /// Config option ID for local permission mediation.
 pub(crate) const CONFIG_ID_PERMISSION_MODE: &str = "nexus_permissions";
+/// Local per-session Fast Mode selector.
+pub(crate) const CONFIG_ID_FAST_MODE: &str = "nexus_fast_mode";
+/// Local per-session context window selector.
+pub(crate) const CONFIG_ID_CONTEXT_WINDOW: &str = "nexus_context_window";
 /// Config option ID toggling lexical handoff compression for the active session.
 pub(crate) const CONFIG_ID_COMPRESSION: &str = "nexus_compression";
 /// Config option ID requesting a full clean handoff reconstruction on the next turn.
@@ -39,6 +43,10 @@ pub(crate) struct SessionSelection {
     pub(crate) reasoning: Option<String>,
     /// Selected native mode identifier for the current runtime, if supported.
     pub(crate) mode: Option<String>,
+    /// Whether the model's fast tier is selected.
+    pub(crate) fast_mode: bool,
+    /// User-selected context window, or the model default.
+    pub(crate) context_window: Option<String>,
     /// Local permission mediation mode.
     pub(crate) permission_mode: SessionPermissionMode,
     /// Whether lexical context compression is enabled for this session.
@@ -72,6 +80,8 @@ impl SessionSelection {
             reasoning,
             mode,
             permission_mode: SessionPermissionMode::Auto,
+            fast_mode: false,
+            context_window: None,
             compression_enabled: default_compression_enabled,
             force_fresh_handoff: false,
         }
@@ -80,6 +90,17 @@ impl SessionSelection {
     /// Applies a validated boolean config option mutation (`type: "boolean"`).
     pub(crate) fn apply_bool(&mut self, config_id: &str, value: bool) -> Result<(), String> {
         match config_id {
+            CONFIG_ID_FAST_MODE => {
+                if !self
+                    .model
+                    .as_ref()
+                    .is_some_and(|model| model.fast_mode.is_some())
+                {
+                    return Err("fast mode is unavailable for this model".to_owned());
+                }
+                self.fast_mode = value;
+                Ok(())
+            }
             CONFIG_ID_COMPRESSION => {
                 self.compression_enabled = value;
                 Ok(())
@@ -130,6 +151,12 @@ impl SessionSelection {
                     .filter(|curr| target_modes.iter().any(|opt| opt.id == *curr))
                     .map(str::to_owned)
                     .or_else(|| default_mode_for(catalog, &found.runtime_id));
+                if self.model.as_ref().is_none_or(|model| {
+                    model.runtime_id != found.runtime_id || model.model_id != found.model_id
+                }) {
+                    self.fast_mode = false;
+                    self.context_window = None;
+                }
                 self.model = Some(found);
                 self.reasoning = next_reasoning;
                 self.mode = next_mode;
@@ -162,7 +189,20 @@ impl SessionSelection {
                 self.mode = Some(value.to_owned());
                 Ok(())
             }
-            CONFIG_ID_COMPRESSION | CONFIG_ID_FRESH_HANDOFF => {
+            CONFIG_ID_CONTEXT_WINDOW => {
+                let valid = self.model.as_ref().is_some_and(|model| {
+                    model
+                        .context_window_options
+                        .iter()
+                        .any(|option| option.id == value)
+                });
+                if !valid {
+                    return Err("context window is unavailable for this model".into());
+                }
+                self.context_window = Some(value.to_owned());
+                Ok(())
+            }
+            CONFIG_ID_COMPRESSION | CONFIG_ID_FRESH_HANDOFF | CONFIG_ID_FAST_MODE => {
                 let parsed = parse_bool_toggle(value).ok_or_else(|| {
                     format!(
                         "invalid toggle value '{value}' for '{config_id}' (expected 'on'/'off' or 'true'/'false')"
@@ -347,6 +387,37 @@ pub(crate) fn build_config_options(
             "Controls host approvals. In Ask mode, Codex downgrades its turn sandbox to read-only so workspace writes request approval.",
         ),
     );
+    if let Some(model) = &selection.model
+        && model.context_window_options.len() >= 2
+        && let Some(default) = model.context_window_options.first()
+    {
+        let current = selection.context_window.as_deref().unwrap_or(&default.id);
+        options.push(
+            SessionConfigOption::select(
+                SessionConfigId::new(CONFIG_ID_CONTEXT_WINDOW),
+                "Context Window",
+                SessionConfigValueId::new(current.to_owned()),
+                SessionConfigSelectOptions::Ungrouped(
+                    model
+                        .context_window_options
+                        .iter()
+                        .map(|window| {
+                            let label = match window.id.as_str() {
+                                "1m" => "1M",
+                                "200k" => "200K",
+                                id => id,
+                            };
+                            SessionConfigSelectOption::new(
+                                SessionConfigValueId::new(window.id.clone()),
+                                label.to_owned(),
+                            )
+                        })
+                        .collect(),
+                ),
+            )
+            .description("Select the context window for this model (applies on the next turn)."),
+        );
+    }
     options
 }
 
@@ -365,6 +436,19 @@ pub(crate) fn build_config_options_json(
         .filter_map(|opt| serde_json::to_value(&opt).ok())
         .collect();
 
+    if selection
+        .model
+        .as_ref()
+        .is_some_and(|model| model.fast_mode.is_some())
+    {
+        out.push(build_toggle_option_json(
+            CONFIG_ID_FAST_MODE,
+            "Fast Mode",
+            "Use the faster tier, which may cost more.",
+            selection.fast_mode,
+            caps.config_options_boolean,
+        ));
+    }
     if selection.model.is_some() {
         out.push(build_toggle_option_json(
             CONFIG_ID_COMPRESSION,
@@ -438,10 +522,13 @@ mod tests {
             runtimes: vec![
                 RuntimeCatalogEntry {
                     catalog: RuntimeCatalog {
+                        catalog_format: kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT,
                         runtime_id: agy_rt.clone(),
                         binary_version: "1.5.28".to_owned(),
                         capabilities: RuntimeCapabilities::default(),
                         models: vec![ModelDescriptor {
+                            fast_mode: None,
+                            context_window_options: Vec::new(),
                             runtime_id: agy_rt,
                             provider: "Google".to_owned(),
                             model_id: "gemini-4-neon".to_owned(),
@@ -474,10 +561,13 @@ mod tests {
                 },
                 RuntimeCatalogEntry {
                     catalog: RuntimeCatalog {
+                        catalog_format: kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT,
                         runtime_id: codex_rt.clone(),
                         binary_version: "0.175.0".to_owned(),
                         capabilities: RuntimeCapabilities::default(),
                         models: vec![ModelDescriptor {
+                            fast_mode: None,
+                            context_window_options: Vec::new(),
                             runtime_id: codex_rt,
                             provider: "OpenAI".to_owned(),
                             model_id: "gpt-5.3-codex".to_owned(),
@@ -505,10 +595,13 @@ mod tests {
                 },
                 RuntimeCatalogEntry {
                     catalog: RuntimeCatalog {
+                        catalog_format: kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT,
                         runtime_id: minimal_rt.clone(),
                         binary_version: "0.1.0".to_owned(),
                         capabilities: RuntimeCapabilities::default(),
                         models: vec![ModelDescriptor {
+                            fast_mode: None,
+                            context_window_options: Vec::new(),
                             runtime_id: minimal_rt,
                             provider: "Local".to_owned(),
                             model_id: "plain-1".to_owned(),
@@ -526,6 +619,57 @@ mod tests {
             ],
             failures: Vec::new(),
         })
+    }
+
+    #[test]
+    fn model_controls_are_conditional_and_reset_on_model_switch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let catalog = sample_catalog()?;
+        let mut selection = SessionSelection::initial(&catalog, "codex", true);
+        assert!(selection.apply_bool(CONFIG_ID_FAST_MODE, true).is_err());
+        let model = selection.model.as_mut().ok_or("missing model")?;
+        model.fast_mode = Some(kat0_nexus_core::runtime::FastModeCapability {
+            tier_id: "priority".into(),
+        });
+        model.context_window_options = vec![
+            kat0_nexus_core::runtime::ContextWindowOption {
+                id: "1m".into(),
+                tokens: 1_000_000,
+            },
+            kat0_nexus_core::runtime::ContextWindowOption {
+                id: "200k".into(),
+                tokens: 200_000,
+            },
+        ];
+        selection.apply_bool(CONFIG_ID_FAST_MODE, true)?;
+        selection.apply(&catalog, CONFIG_ID_CONTEXT_WINDOW, "200k")?;
+        let options = build_config_options_json(
+            &catalog,
+            &selection,
+            NegotiatedClientCapabilities::default(),
+        );
+        assert!(options.iter().any(|option| option["id"] == CONFIG_ID_FAST_MODE && option["currentValue"] == "on"));
+        assert!(
+            options
+                .iter()
+                .any(|option| option["id"] == CONFIG_ID_CONTEXT_WINDOW
+                    && option["currentValue"] == "200k")
+        );
+        selection.apply(&catalog, CONFIG_ID_MODEL, "minimal:plain-1")?;
+        assert!(!selection.fast_mode);
+        assert!(selection.context_window.is_none());
+        let options = build_config_options_json(
+            &catalog,
+            &selection,
+            NegotiatedClientCapabilities::default(),
+        );
+        assert!(
+            !options
+                .iter()
+                .any(|option| option["id"] == CONFIG_ID_FAST_MODE
+                    || option["id"] == CONFIG_ID_CONTEXT_WINDOW)
+        );
+        Ok(())
     }
 
     #[test]

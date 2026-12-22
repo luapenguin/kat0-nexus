@@ -78,6 +78,23 @@ pub(super) fn build_codex_turn_sandbox_policy(
     (None, false)
 }
 
+/// Resolves the per-turn `serviceTierForTurn` field for Codex `turn/start`.
+///
+/// Omits the field when Fast Mode was never activated on the thread so user
+/// defaults remain untouched, sends the requested fast tier while active, and
+/// emits `"default"` once when returning from Fast Mode to prevent persistence.
+pub(super) fn resolve_codex_turn_service_tier(
+    requested: Option<&str>,
+    previously_fast: bool,
+) -> (Option<&str>, bool) {
+    match requested {
+        Some(tier @ ("priority" | "fast")) => (Some(tier), true),
+        Some("default") => (Some("default"), false),
+        None if previously_fast => (Some("default"), false),
+        _ => (None, previously_fast),
+    }
+}
+
 pub(super) fn build_codex_turn_start_params(
     thread_id: &str,
     model_id: &str,
@@ -85,6 +102,7 @@ pub(super) fn build_codex_turn_start_params(
     mode_id: Option<&str>,
     input_items: Vec<Value>,
     sandbox_policy: Option<Value>,
+    service_tier_for_turn: Option<&str>,
 ) -> Value {
     let mut params = json!({
         "threadId": thread_id,
@@ -92,6 +110,9 @@ pub(super) fn build_codex_turn_start_params(
         "input": input_items,
     });
     if let Some(obj) = params.as_object_mut() {
+        if let Some(tier @ ("priority" | "fast" | "default")) = service_tier_for_turn {
+            obj.insert("serviceTierForTurn".into(), json!(tier));
+        }
         if let Some(effort) = reasoning_effort.filter(|e| !e.trim().is_empty()) {
             obj.insert("effort".to_owned(), Value::String(effort.to_owned()));
         }
@@ -291,7 +312,10 @@ mod tests {
             Some("plan"),
             vec![json!({ "type": "text", "text": "outline plan" })],
             None,
+            Some("priority"),
         );
+        assert_eq!(with_mode["serviceTierForTurn"], "priority");
+        assert!(with_mode.get("serviceTier").is_none());
         assert_eq!(with_mode["threadId"], "thread-1");
         assert_eq!(with_mode["model"], "gpt-5.3-codex");
         assert_eq!(with_mode["effort"], "high");
@@ -316,7 +340,9 @@ mod tests {
             None,
             vec![json!({ "type": "text", "text": "hello" })],
             Some(json!({"type": "readOnly", "networkAccess": false})),
+            Some("default"),
         );
+        assert_eq!(without_mode["serviceTierForTurn"], "default");
         assert!(without_mode.get("collaborationMode").is_none());
         assert!(without_mode.get("effort").is_none());
         assert_eq!(
@@ -401,9 +427,8 @@ mod tests {
             ephemeral_session_token: Some("synthetic-codex-secret".into()),
         }];
         let (args, extra_env) = build_codex_ephemeral_args(&injections, None);
-        assert!(args.iter().any(|arg| {
-            arg == "shell_environment_policy.filters.KAT0_NEXUS_MCP_SESSION_TOKEN=\"exclude\""
-        }));
+        assert!(args.iter().any(|arg| arg
+            == "shell_environment_policy.filters.KAT0_NEXUS_MCP_SESSION_TOKEN=\"exclude\""));
         assert!(
             args.iter()
                 .all(|arg| !arg.contains("synthetic-codex-secret"))
@@ -412,6 +437,24 @@ mod tests {
             extra_env
                 .iter()
                 .any(|(k, v)| k == "KAT0_NEXUS_MCP_SESSION_TOKEN" && v == "synthetic-codex-secret")
+        );
+    }
+
+    #[test]
+    fn resolve_codex_turn_service_tier_avoids_noise_and_resets_after_fast_turn() {
+        assert_eq!(resolve_codex_turn_service_tier(None, false), (None, false));
+        assert_eq!(
+            resolve_codex_turn_service_tier(Some("priority"), false),
+            (Some("priority"), true)
+        );
+        assert_eq!(
+            resolve_codex_turn_service_tier(None, true),
+            (Some("default"), false)
+        );
+        assert_eq!(resolve_codex_turn_service_tier(None, false), (None, false));
+        assert_eq!(
+            resolve_codex_turn_service_tier(Some("unknown"), true),
+            (None, true)
         );
     }
 

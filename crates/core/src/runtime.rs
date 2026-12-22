@@ -67,9 +67,34 @@ pub struct ModeOption {
     pub description: Option<String>,
 }
 
+/// Current version of the serialized model discovery cache.
+pub const CURRENT_CATALOG_FORMAT: u32 = 2;
+
+/// Fast service tier advertised for a model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastModeCapability {
+    /// Native tier identifier.
+    pub tier_id: String,
+}
+
+/// Selectable context window for a model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextWindowOption {
+    /// Stable selector value.
+    pub id: String,
+    /// Context capacity in tokens.
+    pub tokens: u64,
+}
+
 /// Single discovered model tied explicitly to its owning runtime and provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelDescriptor {
+    /// Fast mode available for this model, if verified.
+    #[serde(default)]
+    pub fast_mode: Option<FastModeCapability>,
+    /// Context windows available for this model.
+    #[serde(default)]
+    pub context_window_options: Vec<ContextWindowOption>,
     /// Logical runtime adapter owning this model (for example `codex`, `antigravity`).
     pub runtime_id: RuntimeId,
     /// Provider display name (for example `"OpenAI"`, `"Google"`).
@@ -120,6 +145,9 @@ impl ModelDescriptor {
 /// Catalog of models and capabilities discovered from a single runtime adapter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeCatalog {
+    /// Format version. Older cached entries deserialize as version zero.
+    #[serde(default)]
+    pub catalog_format: u32,
     /// Owning runtime adapter identifier.
     pub runtime_id: RuntimeId,
     /// Binary version string observed during discovery (cache invalidation key).
@@ -683,6 +711,10 @@ pub fn classify_runtime_error(runtime: &str, detail: String) -> CoreError {
 /// Request payload passed to [`RuntimeAdapter::run_turn`].
 #[derive(Clone)]
 pub struct PromptInput {
+    /// Per-turn service tier for the selected model, when advertised.
+    pub service_tier_for_turn: Option<String>,
+    /// Selected context window identifier for the turn.
+    pub context_window: Option<String>,
     /// Logical session identifier owned by `kat0-nexus`.
     pub session_id: SessionId,
     /// Canonical workspace root bound to this turn.
@@ -1043,6 +1075,8 @@ mod tests {
     fn qualified_model_id_roundtrips_and_rejects_malformed_values()
     -> Result<(), Box<dyn std::error::Error>> {
         let desc = ModelDescriptor {
+            fast_mode: None,
+            context_window_options: Vec::new(),
             runtime_id: RuntimeId::new("codex")?,
             provider: "OpenAI".to_owned(),
             model_id: "gpt-5.3-codex".to_owned(),
@@ -1141,10 +1175,12 @@ mod tests {
             "discovered_at_ms": 1750000000000
         }"#;
         let legacy: RuntimeCatalog = serde_json::from_str(legacy_json)?;
+        assert_eq!(legacy.catalog_format, 0);
         assert!(legacy.modes.is_empty());
         assert_eq!(legacy.default_mode, None);
 
         let modern = RuntimeCatalog {
+            catalog_format: CURRENT_CATALOG_FORMAT,
             runtime_id: RuntimeId::new("antigravity")?,
             binary_version: "1.5.28".to_owned(),
             capabilities: RuntimeCapabilities {

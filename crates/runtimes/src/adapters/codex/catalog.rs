@@ -76,7 +76,17 @@ pub(super) fn parse_codex_models(runtime_id: &RuntimeId, result: &Value) -> Vec<
                 .or_else(|| reasoning_options.first().map(|opt| opt.id.clone()));
         let context_window_tokens = extract_context_window(item);
 
+        let supports_fast = item["serviceTiers"]
+            .as_array()
+            .is_some_and(|tiers| tiers.iter().any(|tier| tier["id"] == "priority"))
+            || item["additionalSpeedTiers"]
+                .as_array()
+                .is_some_and(|tiers| tiers.iter().any(|tier| tier == "fast"));
         out.push(ModelDescriptor {
+            fast_mode: supports_fast.then(|| kat0_nexus_core::runtime::FastModeCapability {
+                tier_id: "priority".to_owned(),
+            }),
+            context_window_options: Vec::new(),
             runtime_id: runtime_id.clone(),
             provider: "OpenAI".to_owned(),
             model_id,
@@ -159,5 +169,41 @@ mod tests {
         let (empty_modes, empty_default) = parse_codex_collaboration_modes(&json!({ "data": [] }));
         assert!(empty_modes.is_empty());
         assert_eq!(empty_default, None);
+    }
+
+    #[test]
+    fn parse_codex_models_detects_service_tiers_and_normalizes_legacy_fast()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rt = RuntimeId::new("codex")?;
+        let payload = json!({
+            "data": [
+                {
+                    "id": "gpt-6.3-astra",
+                    "displayName": "GPT-6.3-Astra",
+                    "serviceTiers": [{"id": "priority", "name": "Fast"}],
+                    "additionalSpeedTiers": ["fast"]
+                },
+                {
+                    "id": "gpt-legacy-fast",
+                    "additionalSpeedTiers": ["fast"]
+                },
+                {
+                    "id": "gpt-standard",
+                    "serviceTiers": [{"id": "flex"}]
+                }
+            ]
+        });
+        let models = parse_codex_models(&rt, &payload);
+        assert_eq!(models.len(), 3);
+        assert_eq!(
+            models[0].fast_mode.as_ref().map(|c| c.tier_id.as_str()),
+            Some("priority")
+        );
+        assert_eq!(
+            models[1].fast_mode.as_ref().map(|c| c.tier_id.as_str()),
+            Some("priority")
+        );
+        assert!(models[2].fast_mode.is_none());
+        Ok(())
     }
 }

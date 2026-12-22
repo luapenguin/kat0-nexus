@@ -338,6 +338,8 @@ pub(crate) async fn handle_subagent_spawn(
 
     let mut child_selection: SessionSelection = parent_selection;
     child_selection.force_fresh_handoff = false;
+    child_selection.fast_mode = false;
+    child_selection.context_window = None;
     let config_options = build_config_options_json(&catalog, &child_selection, negotiated_caps);
 
     {

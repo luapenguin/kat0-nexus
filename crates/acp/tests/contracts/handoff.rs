@@ -1150,6 +1150,7 @@ async fn rich_turn_events_stream_to_zed_and_populate_task_state_and_tool_summary
         fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
             Box::pin(async move {
                 Ok(RuntimeCatalog {
+                    catalog_format: kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT,
                     runtime_id: self.runtime_id.clone(),
                     binary_version: "rich-1.0".to_owned(),
                     capabilities: RuntimeCapabilities {
@@ -1159,6 +1160,8 @@ async fn rich_turn_events_stream_to_zed_and_populate_task_state_and_tool_summary
                         mcp_injection: false,
                     },
                     models: vec![ModelDescriptor {
+                        fast_mode: None,
+                        context_window_options: Vec::new(),
                         runtime_id: self.runtime_id.clone(),
                         provider: "OpenAI".to_owned(),
                         model_id: "gpt-5.3-codex".to_owned(),
@@ -2025,10 +2028,13 @@ async fn turn_outcome_error_emits_typed_rpc_error_notice_and_redacted_cancel_met
             let runtime_id = self.runtime_id.clone();
             Box::pin(async move {
                 Ok(RuntimeCatalog {
+                    catalog_format: kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT,
                     runtime_id: runtime_id.clone(),
                     binary_version: "codex-cli 0.179.0".to_owned(),
                     capabilities: RuntimeCapabilities::default(),
                     models: vec![ModelDescriptor {
+                        fast_mode: None,
+                        context_window_options: Vec::new(),
                         runtime_id,
                         provider: "OpenAI".to_owned(),
                         model_id: "gpt-5.3-codex".to_owned(),

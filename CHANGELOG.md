@@ -4,8 +4,14 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
 ### Added
 
+- Report Antigravity context usage to ACP when the runtime sends a `usage_update` notification, falling back to the catalog window when size is omitted.
+- Offer per-session Fast Mode on supported Codex and Claude models (selecting Codex's per-turn `serviceTierForTurn` without persisting paid tiers on the thread, and passing ephemeral `fastMode` settings in Claude while honoring `CLAUDE_CODE_DISABLE_FAST_MODE`).
+- Offer a per-session `Context Window` (`1M` / `200K`) selector on supported Claude models while isolating `CLAUDE_CODE_DISABLE_1M_CONTEXT` from the parent environment.
+- Automatically refresh older `model_cache` entries (`catalog_format = 0`) without a SQLite schema migration.
 - Select Ask, Accept edits, Auto, or Don't ask for host-mediated operations between turns.
 - Remember eligible workspace and local MCP permission answers for the current logical session.
 

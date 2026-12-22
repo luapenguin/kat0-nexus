@@ -93,3 +93,31 @@ Validados con cuenta real en Codex CLI 0.179.0 en workspaces descartables:
   `kat0-codex-bearer-present` para `KAT0_NEXUS_MCP_SESSION_TOKEN` (solo presencia,
   sin volcar valores). Al añadir `-c shell_environment_policy.filters.<env>="exclude"`
   en `codex/launch.rs`, la re-ejecución devolvió `kat0-codex-bearer-absent`.
+
+## Etapa 2. Uso de contexto y selectores de modelo
+
+Validados con cuentas reales en workspaces descartables (sin modificar
+`~/.claude`, `~/.codex`, `~/.gemini` ni Zed):
+
+- **S2 (`agy` 1.6.2 — positivo):** `agy acp --process-per-session` emitió
+  `session/update` con `sessionUpdate = "usage_update"` (`used: 13792`,
+  `size: 1048576`) durante un turno autenticado. `AntigravityAcpAdapter`
+  propaga `used`/`size` acotados a `TurnOutcome` y conserva el fallback de
+  ventana del catálogo cuando `size` falta.
+- **S3 (`claude` 2.1.353 — positivo):** `initialize` devolvió
+  `supportsFastMode: true` en los modelos compatibles (`fable`,
+  `claude-opus-5-5`, `claude-opus-5`, `claude-opus-4-8`),
+  `fast_mode_disabled_reason = "sdk_opt_in_required"` sin `fastMode`,
+  `fast_mode_state = "on"` al pasar `--settings '{"fastMode":true,...}'`, y
+  `fast_mode_disabled_reason = "disabled_by_env"` con
+  `CLAUDE_CODE_DISABLE_FAST_MODE=1`. En el turno autenticado en una cuenta sin
+  extra usage, Claude degradó limpiamente con `extra_usage_disabled`.
+- **S4 (`claude` 2.1.353 — positivo):** `initialize` no lista variantes `[1m]`
+  duplicadas y devuelve `resolvedModel`. En un turno autenticado sobre
+  `claude-opus-5-6`, `modelUsage.contextWindow` reportó `1000000` por defecto y
+  bajó a `200000` al inyectar `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`.
+- **S5 (`codex` 0.179.0 — positivo):** `model/list` anunció
+  `serviceTiers: [{ "id": "priority" }]` y `additionalSpeedTiers: ["fast"]`.
+  Un turno autenticado con `serviceTierForTurn = "priority"` completó sin error
+  y un segundo turno en el mismo hilo con `serviceTierForTurn = "default"`
+  completó limpiamente restableciendo la velocidad estándar.

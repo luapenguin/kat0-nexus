@@ -106,6 +106,7 @@ mod tests {
         let catalog = UnifiedCatalog {
             runtimes: vec![RuntimeCatalogEntry {
                 catalog: RuntimeCatalog {
+                    catalog_format: kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT,
                     runtime_id: runtime_id.clone(),
                     binary_version: "1".to_owned(),
                     capabilities: RuntimeCapabilities {
@@ -115,6 +116,8 @@ mod tests {
                         mcp_injection: false,
                     },
                     models: vec![ModelDescriptor {
+                        fast_mode: None,
+                        context_window_options: Vec::new(),
                         runtime_id: runtime_id.clone(),
                         provider: "OpenAI".to_owned(),
                         model_id: "known".to_owned(),

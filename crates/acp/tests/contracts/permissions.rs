@@ -136,6 +136,7 @@ async fn concurrent_codex_sessions_scope_mcp_permissions_and_record_tool_events(
         fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
             Box::pin(async move {
                 Ok(RuntimeCatalog {
+                    catalog_format: kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT,
                     runtime_id: self.runtime_id.clone(),
                     binary_version: "mock-mcp-1.0".to_owned(),
                     capabilities: RuntimeCapabilities {
@@ -145,6 +146,8 @@ async fn concurrent_codex_sessions_scope_mcp_permissions_and_record_tool_events(
                         mcp_injection: true,
                     },
                     models: vec![ModelDescriptor {
+                        fast_mode: None,
+                        context_window_options: Vec::new(),
                         runtime_id: self.runtime_id.clone(),
                         provider: "OpenAI".to_owned(),
                         model_id: "gpt-5.3-codex".to_owned(),
@@ -755,6 +758,7 @@ async fn stage4_workspace_trust_reuse_and_negative_security_suite()
         fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
             Box::pin(async move {
                 Ok(RuntimeCatalog {
+                    catalog_format: kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT,
                     runtime_id: self.runtime_id.clone(),
                     binary_version: "sec-1.0".to_owned(),
                     capabilities: RuntimeCapabilities {
@@ -764,6 +768,8 @@ async fn stage4_workspace_trust_reuse_and_negative_security_suite()
                         mcp_injection: true,
                     },
                     models: vec![ModelDescriptor {
+                        fast_mode: None,
+                        context_window_options: Vec::new(),
                         runtime_id: self.runtime_id.clone(),
                         provider: self.provider.to_owned(),
                         model_id: self.model_id.to_owned(),

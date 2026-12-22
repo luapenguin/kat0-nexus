@@ -343,6 +343,8 @@ mod tests {
         let cwd = CanonicalWorkspaceRoot::new(dir.path().canonicalize()?.to_string_lossy())?;
         let mediator = Arc::new(StubBrokerMediator(AtomicUsize::new(0)));
         let prompt = PromptInput {
+            service_tier_for_turn: None,
+            context_window: None,
             session_id: SessionId::new("sdk-gate")?,
             workspace_root: cwd,
             turn_id: TurnId::new("t-1")?,

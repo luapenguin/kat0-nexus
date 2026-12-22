@@ -420,6 +420,8 @@ mod tests {
         )?);
         let mediator = Arc::new(CountingMediator(AtomicUsize::new(0)));
         let prompt = PromptInput {
+            service_tier_for_turn: None,
+            context_window: None,
             session_id: SessionId::new("claude-mcp-untrusted")?,
             workspace_root: cwd.clone(),
             turn_id: TurnId::new("t-1")?,
@@ -615,6 +617,8 @@ mod tests {
             denials: StdMutex::new(Vec::new()),
         });
         let prompt = PromptInput {
+            service_tier_for_turn: None,
+            context_window: None,
             session_id: SessionId::new("claude-p2b")?,
             workspace_root: primary.clone(),
             turn_id: TurnId::new("t-1")?,

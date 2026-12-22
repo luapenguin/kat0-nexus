@@ -64,10 +64,13 @@ impl RuntimeAdapter for SwitchableRuntime {
                 return Err(self.auth_error());
             }
             Ok(RuntimeCatalog {
+                catalog_format: kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT,
                 runtime_id: self.id.clone(),
                 binary_version: "1.0.0".to_owned(),
                 capabilities: RuntimeCapabilities::default(),
                 models: vec![ModelDescriptor {
+                    fast_mode: None,
+                    context_window_options: Vec::new(),
                     runtime_id: self.id.clone(),
                     provider: "Mock".to_owned(),
                     model_id: "model".to_owned(),

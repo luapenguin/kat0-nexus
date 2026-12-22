@@ -166,6 +166,7 @@ impl AntigravityAcpAdapter {
             reasoning_config_id.is_some() || models.iter().any(|m| !m.reasoning_options.is_empty());
 
         Ok(RuntimeCatalog {
+            catalog_format: kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT,
             runtime_id: self.runtime_id.clone(),
             binary_version: version,
             capabilities: caps,
@@ -411,6 +412,7 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                 let broker_alias = active.broker_alias.clone();
 
                 let mut accumulated = String::new();
+                let mut context_usage = events::ContextUsage::default();
                 let callback_started = AtomicBool::new(false);
                 let callback_started_ref = &callback_started;
                 let raw_resp_res = active
@@ -421,6 +423,8 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                         self.turn_timeouts,
                         |method, notif| {
                             if method == "session/update" {
+                                context_usage
+                                    .observe(notif, &input.native_session.native_session_id);
                                 handle_acp_session_update(notif, &mut accumulated, sink.as_mut());
                             }
                         },
@@ -477,8 +481,8 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                     real_input_tokens: None,
                     real_output_tokens: None,
                     cache_tokens: None,
-                    context_used_tokens: None,
-                    context_window_tokens: None,
+                    context_used_tokens: context_usage.used,
+                    context_window_tokens: context_usage.size,
                     error: None,
                     confirmed_model_id,
                 })

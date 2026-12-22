@@ -190,6 +190,8 @@ done
     let out1 = agy
         .run_turn(
             PromptInput {
+                service_tier_for_turn: None,
+                context_window: None,
                 session_id: SessionId::new("s-idle")?,
                 workspace_root: cwd.clone(),
                 turn_id: TurnId::new("t1")?,
@@ -240,6 +242,8 @@ done
     let err = agy
         .run_turn(
             PromptInput {
+                service_tier_for_turn: None,
+                context_window: None,
                 session_id: SessionId::new("s-idle")?,
                 workspace_root: cwd.clone(),
                 turn_id: TurnId::new("t2")?,
@@ -279,6 +283,8 @@ done
     let out3 = agy
         .run_turn(
             PromptInput {
+                service_tier_for_turn: None,
+                context_window: None,
                 session_id: SessionId::new("s-idle")?,
                 workspace_root: cwd,
                 turn_id: TurnId::new("t3")?,

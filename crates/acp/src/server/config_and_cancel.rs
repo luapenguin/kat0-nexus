@@ -23,8 +23,8 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::config_options::{
-    CONFIG_ID_COMPRESSION, CONFIG_ID_FRESH_HANDOFF, CONFIG_ID_MODE, CONFIG_ID_PERMISSION_MODE,
-    SessionSelection, build_config_options_json,
+    CONFIG_ID_COMPRESSION, CONFIG_ID_CONTEXT_WINDOW, CONFIG_ID_FAST_MODE, CONFIG_ID_FRESH_HANDOFF,
+    CONFIG_ID_MODE, CONFIG_ID_PERMISSION_MODE, SessionSelection, build_config_options_json,
 };
 use crate::errors::core_to_rpc;
 
@@ -95,7 +95,11 @@ async fn validate_config_candidate(
 ) -> Result<(SessionSelection, Option<NativeSessionHandle>), JsonRpcError> {
     let is_local_toggle = matches!(
         config_id,
-        CONFIG_ID_COMPRESSION | CONFIG_ID_FRESH_HANDOFF | CONFIG_ID_PERMISSION_MODE
+        CONFIG_ID_COMPRESSION
+            | CONFIG_ID_FRESH_HANDOFF
+            | CONFIG_ID_PERMISSION_MODE
+            | CONFIG_ID_FAST_MODE
+            | CONFIG_ID_CONTEXT_WINDOW
     );
     let sessions = state.sessions.lock().await;
     let Some(session) = sessions.get(session_id) else {

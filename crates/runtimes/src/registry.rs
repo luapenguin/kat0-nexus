@@ -331,6 +331,7 @@ async fn discover_single_runtime(
         && let Ok(Some(cached)) = cache_handle.get_cached_catalog(runtime_id.clone()).await
         && cached.is_fresh(&current_version, now_ms)
         && let Ok(parsed) = serde_json::from_str::<RuntimeCatalog>(&cached.models_json)
+        && parsed.catalog_format == kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT
     {
         return Ok(RuntimeCatalogEntry {
             catalog: parsed,

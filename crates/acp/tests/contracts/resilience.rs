@@ -79,6 +79,7 @@ impl RuntimeAdapter for ResilienceMockAdapter {
     fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
         Box::pin(async move {
             Ok(RuntimeCatalog {
+                catalog_format: kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT,
                 runtime_id: self.runtime_id.clone(),
                 binary_version: "resilience-1.0".to_owned(),
                 capabilities: RuntimeCapabilities {
@@ -88,6 +89,8 @@ impl RuntimeAdapter for ResilienceMockAdapter {
                     mcp_injection: true,
                 },
                 models: vec![ModelDescriptor {
+                    fast_mode: None,
+                    context_window_options: Vec::new(),
                     runtime_id: self.runtime_id.clone(),
                     provider: self.provider.to_owned(),
                     model_id: self.model_id.to_owned(),
@@ -597,6 +600,7 @@ async fn mid_turn_mcp_upstream_crash_degrades_cleanly_without_secret_leak()
         fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
             Box::pin(async move {
                 Ok(RuntimeCatalog {
+                    catalog_format: kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT,
                     runtime_id: self.runtime_id.clone(),
                     binary_version: "obs-1.0".to_owned(),
                     capabilities: RuntimeCapabilities {
@@ -606,6 +610,8 @@ async fn mid_turn_mcp_upstream_crash_degrades_cleanly_without_secret_leak()
                         mcp_injection: true,
                     },
                     models: vec![ModelDescriptor {
+                        fast_mode: None,
+                        context_window_options: Vec::new(),
                         runtime_id: self.runtime_id.clone(),
                         provider: "OpenAI".to_owned(),
                         model_id: "gpt-5.3-codex".to_owned(),
@@ -949,6 +955,7 @@ async fn runtime_timeout_and_startup_failure_emit_ephemeral_notices_by_client_ca
         fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
             Box::pin(async move {
                 Ok(RuntimeCatalog {
+                    catalog_format: kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT,
                     runtime_id: self.runtime_id.clone(),
                     binary_version: "timeout-1.0".to_owned(),
                     capabilities: RuntimeCapabilities {
@@ -958,6 +965,8 @@ async fn runtime_timeout_and_startup_failure_emit_ephemeral_notices_by_client_ca
                         mcp_injection: false,
                     },
                     models: vec![ModelDescriptor {
+                        fast_mode: None,
+                        context_window_options: Vec::new(),
                         runtime_id: self.runtime_id.clone(),
                         provider: "OpenAI".to_owned(),
                         model_id: "gpt-timeout".to_owned(),
@@ -1162,6 +1171,7 @@ async fn mid_session_workspace_trust_change_reconstructs_native_session_at_turn_
         fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
             Box::pin(async move {
                 Ok(RuntimeCatalog {
+                    catalog_format: kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT,
                     runtime_id: self.runtime_id.clone(),
                     binary_version: "trust-1.0".to_owned(),
                     capabilities: RuntimeCapabilities {
@@ -1171,6 +1181,8 @@ async fn mid_session_workspace_trust_change_reconstructs_native_session_at_turn_
                         mcp_injection: true,
                     },
                     models: vec![ModelDescriptor {
+                        fast_mode: None,
+                        context_window_options: Vec::new(),
                         runtime_id: self.runtime_id.clone(),
                         provider: "Anthropic".to_owned(),
                         model_id: "claude-sonnet".to_owned(),
