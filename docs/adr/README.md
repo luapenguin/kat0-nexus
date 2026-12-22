@@ -17,3 +17,4 @@ Registro vivo de decisiones arquitectónicas relevantes del proyecto.
 | [ADR-0011](0011-runtime-claude-code-stdio.md) | Runtime Claude Code por STDIO | Aceptada |
 | [ADR-0012](0012-pipeline-redaccion-limite-spill.md) | Redacción, límites y persistencia de salidas | Aceptada |
 | [ADR-0013](0013-permisos-sesion-y-modos-interactivos.md) | Permisos de sesión y modos interactivos | Aceptada |
+| [ADR-0014](0014-mapa-archivos-handoff-e-indice-coacceso-workspace.md) | Mapa de archivos del handoff e índice de coacceso por workspace | Aceptada |

@@ -10,6 +10,7 @@ use crate::permissions::{
     CanonicalWorkspaceRoot, PermissionAuditRecord, TrustScope, WorkspaceTrustRecord,
 };
 use crate::runtime::{BoxFuture, CachedCatalogRecord, NativeSessionHandle, PlanStep};
+use crate::session::files::SessionFileTouch;
 use crate::session::{
     Checkpoint, ContentHash, EventId, OpaqueListCursor, PayloadBlob, RuntimeId,
     RuntimeSessionStatus, SessionEvent, SessionId, SessionListPage, SessionSummary, SessionTitle,
@@ -63,6 +64,31 @@ pub struct NewSessionEvent {
 
 /// Persistence boundary for logical sessions, checkpoints, and workspace trust.
 pub trait SessionStore {
+    /// Atomically appends one session's batch.
+    ///
+    /// Rejects batches larger than `limit` in full, rejects batches with mixed
+    /// `session_id` values or `event_id` references not belonging to that
+    /// session, and treats an empty batch as a no-op (even when `limit == 0`).
+    /// Stores without file activity support return an error.
+    fn append_file_activity(
+        &self,
+        _batch: &[SessionFileTouch],
+        _limit: usize,
+    ) -> Result<(), CoreError> {
+        Err(CoreError::Storage("file activity is unsupported".into()))
+    }
+
+    /// Returns at most `limit` touches ordered by descending event and activity
+    /// ID (`limit == 0` returns an empty list). Stores without file activity
+    /// support return an error.
+    fn recent_file_activity(
+        &self,
+        _session_id: &SessionId,
+        _limit: usize,
+    ) -> Result<Vec<SessionFileTouch>, CoreError> {
+        Err(CoreError::Storage("file activity is unsupported".into()))
+    }
+
     /// Ensures a logical session exists in storage.
     fn ensure_session(
         &self,
