@@ -7,7 +7,7 @@ use kat0_nexus_core::time::now_epoch_ms;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 /// Latest SQLite schema version supported by this build.
-pub(crate) const LATEST_SCHEMA_VERSION: u32 = 12;
+pub(crate) const LATEST_SCHEMA_VERSION: u32 = 13;
 
 /// DDL creating the `schema_migrations` ledger table.
 const SCHEMA_MIGRATIONS_DDL: &str = r#"
@@ -339,6 +339,35 @@ CREATE INDEX idx_session_file_activity_session_path
     ON session_file_activity(session_id, rel_path);
 "#;
 
+const MIGRATION_V13: &str = r#"
+CREATE TABLE workspace_file_signals (
+    workspace_root TEXT NOT NULL,
+    rel_path TEXT NOT NULL CHECK (length(CAST(rel_path AS BLOB)) BETWEEN 1 AND 1024),
+    last_git_head TEXT,
+    edit_weight REAL NOT NULL CHECK (edit_weight >= 0),
+    read_weight REAL NOT NULL CHECK (read_weight >= 0),
+    last_seen_at_ms INTEGER NOT NULL,
+    terms_redacted TEXT NOT NULL CHECK (length(CAST(terms_redacted AS BLOB)) <= 256),
+    PRIMARY KEY (workspace_root, rel_path)
+) STRICT;
+CREATE INDEX idx_workspace_signals_recent
+    ON workspace_file_signals(workspace_root, last_seen_at_ms DESC, rel_path ASC);
+CREATE TABLE workspace_file_cooccurrence (
+    workspace_root TEXT NOT NULL,
+    path_a TEXT NOT NULL CHECK (length(CAST(path_a AS BLOB)) BETWEEN 1 AND 1024),
+    path_b TEXT NOT NULL CHECK (length(CAST(path_b AS BLOB)) BETWEEN 1 AND 1024),
+    weight REAL NOT NULL CHECK (weight >= 0),
+    last_seen_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (workspace_root, path_a, path_b),
+    CHECK (path_a < path_b),
+    FOREIGN KEY(workspace_root,path_a) REFERENCES workspace_file_signals(workspace_root,rel_path) ON DELETE CASCADE,
+    FOREIGN KEY(workspace_root,path_b) REFERENCES workspace_file_signals(workspace_root,rel_path) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX idx_workspace_cooccurrence_weight
+    ON workspace_file_cooccurrence(workspace_root, path_a, weight DESC);
+CREATE INDEX idx_workspace_pair_b ON workspace_file_cooccurrence(workspace_root,path_b,weight DESC);
+"#;
+
 const MIGRATIONS: &[(u32, &str)] = &[
     (1, MIGRATION_V1),
     (2, MIGRATION_V2),
@@ -352,6 +381,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (10, MIGRATION_V10),
     (11, MIGRATION_V11),
     (12, MIGRATION_V12),
+    (13, MIGRATION_V13),
 ];
 
 /// Applies pending SQLite schema migrations atomically up to [`LATEST_SCHEMA_VERSION`]
@@ -438,12 +468,12 @@ mod tests {
     }
 
     #[test]
-    fn file_backed_v9_through_v11_upgrade_to_v12_and_preserve_metrics() -> TestResult {
+    fn file_backed_v9_through_v12_upgrade_to_v13_and_preserve_metrics() -> TestResult {
         use crate::sqlite::SqliteStore;
         use kat0_nexus_core::session::{CacheTokenUsage, SessionId};
         use kat0_nexus_core::traits::SessionStore;
 
-        for initial in [9, 10, 11] {
+        for initial in [9, 10, 11, 12] {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("legacy.db");
             let conn = Connection::open(&path)?;
@@ -495,11 +525,21 @@ mod tests {
                 created_at_ms: 2,
             };
             reopened.append_file_activity(std::slice::from_ref(&touch), 10)?;
-            assert_eq!(reopened.recent_file_activity(&session, 10)?, vec![touch]);
+            assert_eq!(
+                reopened.recent_file_activity(&session, 10)?,
+                vec![touch.clone()]
+            );
+            // Verify v13 workspace memory tables work after upgrade.
+            let redactor = kat0_nexus_core::redaction::SecretRedactor::new();
+            reopened.remember("/ws", Some("head-1"), &[touch], &redactor, 32)?;
+            let signals = reopened.signals("/ws", 32)?;
+            assert_eq!(signals.len(), 1);
+            assert_eq!(signals[0].path.as_str(), "src/main.rs");
             drop(reopened);
 
-            // Idempotency: running apply_migrations again on v12 is a no-op and STRICT rejects bad data.
+            // Idempotency: running apply_migrations again on v13 is a no-op and STRICT/CHECK/FK reject bad data.
             let mut verify_conn = Connection::open(&path)?;
+            verify_conn.pragma_update(None, "foreign_keys", "ON")?;
             apply_migrations(&mut verify_conn)?;
             let version: u32 =
                 verify_conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
@@ -526,6 +566,44 @@ mod tests {
                     )
                     .is_err()
             );
+            for bad_signal_sql in [
+                "INSERT INTO workspace_file_signals VALUES ('/ws', '', NULL, 1.0, 0.0, 1, '')",
+                "INSERT INTO workspace_file_signals VALUES ('/ws', 'bad', NULL, -1.0, 0.0, 1, '')",
+                "INSERT INTO workspace_file_signals VALUES ('/ws', 'bad', NULL, 0.0, -0.5, 1, '')",
+                "INSERT INTO workspace_file_signals VALUES ('/ws', 'bad', NULL, 'nan', 0.0, 1, '')",
+            ] {
+                assert!(
+                    verify_conn.execute(bad_signal_sql, []).is_err(),
+                    "{bad_signal_sql}"
+                );
+            }
+            assert!(
+                verify_conn
+                    .execute(
+                        "INSERT INTO workspace_file_signals VALUES ('/ws', ?1, NULL, 1.0, 0.0, 1, '')",
+                        params!["x".repeat(1025)],
+                    )
+                    .is_err()
+            );
+            assert!(
+                verify_conn
+                    .execute(
+                        "INSERT INTO workspace_file_signals VALUES ('/ws', 'ok.rs', NULL, 1.0, 0.0, 1, ?1)",
+                        params!["a".repeat(257)],
+                    )
+                    .is_err()
+            );
+            for bad_pair_sql in [
+                "INSERT INTO workspace_file_cooccurrence VALUES ('/ws', 'src/main.rs', 'src/main.rs', 1.0, 1)",
+                "INSERT INTO workspace_file_cooccurrence VALUES ('/ws', 'z.rs', 'src/main.rs', 1.0, 1)",
+                "INSERT INTO workspace_file_cooccurrence VALUES ('/ws', 'a.rs', 'src/main.rs', -1.0, 1)",
+                "INSERT INTO workspace_file_cooccurrence VALUES ('/ws', 'orphan.rs', 'src/main.rs', 1.0, 1)",
+            ] {
+                assert!(
+                    verify_conn.execute(bad_pair_sql, []).is_err(),
+                    "{bad_pair_sql}"
+                );
+            }
         }
         Ok(())
     }

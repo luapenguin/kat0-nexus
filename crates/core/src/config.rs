@@ -215,6 +215,13 @@ impl NexusConfig {
                 self.session.max_queued_prompts
             )));
         }
+        let memory = self.context.workspace_memory;
+        if !(1..=16).contains(&memory.max_hints)
+            || !(1..=180).contains(&memory.half_life_days)
+            || !(32..=2000).contains(&memory.max_tracked_files)
+        {
+            return Err(CoreError::InvalidConfig("context.workspace_memory requires max_hints 1..=16, half_life_days 1..=180 and max_tracked_files 32..=2000".into()));
+        }
         if self.context.max_handoff_tokens == 0 || self.context.max_handoff_tokens > 128_000 {
             return Err(CoreError::InvalidConfig(
                 "context.max_handoff_tokens must be in 1..=128000".to_owned(),
@@ -925,6 +932,9 @@ pub struct ContextConfig {
     /// Selection strategy (`incremental`).
     #[serde(default = "default_incremental")]
     pub strategy: String,
+    /// Opt-in cross-session file hints.
+    #[serde(default)]
+    pub workspace_memory: WorkspaceMemoryConfig,
     /// Upper bound on estimated tokens per handoff package.
     #[serde(default = "default_max_handoff_tokens")]
     pub max_handoff_tokens: usize,
@@ -943,10 +953,35 @@ impl Default for ContextConfig {
     fn default() -> Self {
         Self {
             strategy: default_incremental(),
+            workspace_memory: WorkspaceMemoryConfig::default(),
             max_handoff_tokens: default_max_handoff_tokens(),
             deduplicate: true,
             retrieval: ContextRetrievalConfig::default(),
             compression: ContextCompressionConfig::default(),
+        }
+    }
+}
+
+/// Limits for local per-workspace file memory.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkspaceMemoryConfig {
+    /// Collect and suggest paths in trusted workspaces.
+    pub enabled: bool,
+    /// Maximum number of verified paths per cold handoff.
+    pub max_hints: usize,
+    /// Age at which a signal loses half its weight.
+    pub half_life_days: u32,
+    /// Maximum retained paths per root.
+    pub max_tracked_files: usize,
+}
+impl Default for WorkspaceMemoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_hints: 6,
+            half_life_days: 14,
+            max_tracked_files: 500,
         }
     }
 }
@@ -2042,6 +2077,34 @@ require_session_auth = false
             NexusConfig::from_toml_str("schema_version = 2\n[mcp]\ntool_discovery = \"magic\"\n")
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_memory_config_is_strict_and_opt_in() -> Result<(), CoreError> {
+        for version in [1, 2] {
+            let config = |fields: &str| {
+                NexusConfig::from_toml_str(&format!(
+                    "schema_version={version}\n[context.workspace_memory]\n{fields}"
+                ))
+            };
+            assert_eq!(
+                config("")?.context.workspace_memory,
+                WorkspaceMemoryConfig::default()
+            );
+            assert!(config("enabled=true")?.context.workspace_memory.enabled);
+            for invalid in [
+                "unknown=true",
+                "max_hints=0",
+                "max_hints=17",
+                "half_life_days=0",
+                "half_life_days=181",
+                "max_tracked_files=31",
+                "max_tracked_files=2001",
+            ] {
+                assert!(config(invalid).is_err());
+            }
+        }
         Ok(())
     }
 }

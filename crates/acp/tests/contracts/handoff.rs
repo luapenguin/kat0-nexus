@@ -2481,3 +2481,411 @@ async fn verified_active_files_follow_runtime_switches_and_recheck_disk() -> Tes
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn workspace_memory_end_to_end_lifecycle_trust_isolation_and_checkpoints() -> TestResult<()> {
+    use crate::support::fake_acp_client::{ConfigurableMockRuntime, MockModelSpec};
+    use kat0_nexus_core::runtime::{ToolCallEventKind, ToolCallEventStatus, ToolLocation};
+
+    let ws_a = TempDir::new()?;
+    let root_a = ws_a.path().canonicalize()?;
+    let ws_b = TempDir::new()?;
+    let root_b = ws_b.path().canonicalize()?;
+    let ws_untrusted = TempDir::new()?;
+    let root_untrusted = ws_untrusted.path().canonicalize()?;
+
+    for name in ["core.rs", "helper.rs", "gone.rs", "failed.rs"] {
+        std::fs::write(root_a.join(name), "content never copied")?;
+    }
+    std::fs::write(root_b.join("other.rs"), "workspace b")?;
+    std::fs::write(root_untrusted.join("secret_ws.rs"), "untrusted")?;
+    for args in [
+        vec!["init", "-q"],
+        vec!["add", "core.rs", "helper.rs"],
+        vec![
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "v1",
+        ],
+    ] {
+        assert!(
+            StdCommand::new("git")
+                .args(args)
+                .current_dir(&root_a)
+                .status()?
+                .success()
+        );
+    }
+
+    let db_dir = TempDir::new()?;
+    let db_path = db_dir.path().join("workspace-memory.db");
+    let store = AsyncSqliteStore::open(&db_path).await?;
+    store
+        .set_workspace_trust(
+            CanonicalWorkspaceRoot::new(root_a.to_string_lossy())?,
+            TrustScope::Persistent,
+            1,
+        )
+        .await?;
+    store
+        .set_workspace_trust(
+            CanonicalWorkspaceRoot::new(root_b.to_string_lossy())?,
+            TrustScope::Persistent,
+            1,
+        )
+        .await?;
+
+    let make_runtimes = || -> TestResult<Vec<Arc<ConfigurableMockRuntime>>> {
+        let mut out = Vec::new();
+        for id in ["codex", "antigravity"] {
+            out.push(Arc::new(ConfigurableMockRuntime::new(
+                id,
+                id,
+                vec![MockModelSpec {
+                    model_id: "test",
+                    display_name: "Test",
+                    reasoning: vec![],
+                    context_window_tokens: None,
+                }],
+                vec![],
+                None,
+                id,
+            )?));
+        }
+        Ok(out)
+    };
+
+    // Phase 1: workspace_memory.enabled = true.
+    let runtimes = make_runtimes()?;
+    let mut cfg_enabled = NexusConfig::default();
+    cfg_enabled.context.workspace_memory.enabled = true;
+    let server = build_test_server(
+        cfg_enabled,
+        store.clone(),
+        runtimes
+            .iter()
+            .map(|r| r.clone() as Arc<dyn RuntimeAdapter>)
+            .collect(),
+        SecretRedactor::new(),
+        false,
+    )
+    .await?;
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    client.initialize().await?;
+
+    // 1a. Completed turn in trusted workspace A records Edit/Read signals and ignores Delete.
+    let s1 = client.session_new(&root_a, json!([])).await?["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing s1")?
+        .to_owned();
+    runtimes[0].set_extra_turn_events(vec![
+        TurnEvent::ToolCallStarted {
+            call_id: "c1".into(),
+            title: "Edit core".into(),
+            kind: ToolCallEventKind::Edit,
+            status: ToolCallEventStatus::Completed,
+            locations: vec![ToolLocation {
+                path: "core.rs".into(),
+                line: Some(1),
+            }],
+            diff: None,
+        },
+        TurnEvent::ToolCallStarted {
+            call_id: "c2".into(),
+            title: "Read helper".into(),
+            kind: ToolCallEventKind::Read,
+            status: ToolCallEventStatus::Completed,
+            locations: vec![ToolLocation {
+                path: "helper.rs".into(),
+                line: Some(1),
+            }],
+            diff: None,
+        },
+        TurnEvent::ToolCallStarted {
+            call_id: "c3".into(),
+            title: "Delete gone".into(),
+            kind: ToolCallEventKind::Delete,
+            status: ToolCallEventStatus::Completed,
+            locations: vec![ToolLocation {
+                path: "gone.rs".into(),
+                line: None,
+            }],
+            diff: None,
+        },
+    ]);
+    let id = client
+        .send_request_raw(
+            "session/prompt",
+            json!({"sessionId": s1, "prompt": [{"type": "text", "text": "seed memory"}]}),
+        )
+        .await?;
+    let (reply, _) = client.read_until_response(id, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(reply["result"]["stopReason"], "end_turn");
+
+    // 1b. Failed turn in trusted workspace A must NOT record signals.
+    runtimes[0].set_extra_turn_events(vec![TurnEvent::ToolCallStarted {
+        call_id: "c4".into(),
+        title: "Read failed".into(),
+        kind: ToolCallEventKind::Edit,
+        status: ToolCallEventStatus::Completed,
+        locations: vec![ToolLocation {
+            path: "failed.rs".into(),
+            line: Some(1),
+        }],
+        diff: None,
+    }]);
+    runtimes[0].set_forced_error(Some(CoreError::Runtime("boom".into())));
+    let id = client
+        .send_request_raw(
+            "session/prompt",
+            json!({"sessionId": s1, "prompt": [{"type": "text", "text": "fail turn"}]}),
+        )
+        .await?;
+    let (err_reply, _) = client.read_until_response(id, DEFAULT_IO_TIMEOUT).await?;
+    assert!(!err_reply["error"].is_null());
+
+    // 1c. Untrusted workspace must neither write nor read workspace memory.
+    let s_untrusted = client.session_new(&root_untrusted, json!([])).await?["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing s_untrusted")?
+        .to_owned();
+    runtimes[0].set_extra_turn_events(vec![TurnEvent::ToolCallStarted {
+        call_id: "c5".into(),
+        title: "Edit untrusted".into(),
+        kind: ToolCallEventKind::Edit,
+        status: ToolCallEventStatus::Completed,
+        locations: vec![ToolLocation {
+            path: "secret_ws.rs".into(),
+            line: Some(1),
+        }],
+        diff: None,
+    }]);
+    let id = client
+        .send_request_raw(
+            "session/prompt",
+            json!({"sessionId": s_untrusted, "prompt": [{"type": "text", "text": "untrusted"}]}),
+        )
+        .await?;
+    let (reply, _) = client.read_until_response(id, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(reply["result"]["stopReason"], "end_turn");
+    assert!(
+        store
+            .workspace_signals(
+                CanonicalWorkspaceRoot::new(root_untrusted.to_string_lossy())?,
+                32
+            )
+            .await?
+            .is_empty()
+    );
+
+    // Advance Git HEAD and delete gone.rs before opening cold session 2.
+    std::fs::remove_file(root_a.join("gone.rs"))?;
+    std::fs::write(root_a.join("core.rs"), "updated")?;
+    for args in [
+        vec!["add", "core.rs"],
+        vec![
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "v2",
+        ],
+    ] {
+        assert!(
+            StdCommand::new("git")
+                .args(args)
+                .current_dir(&root_a)
+                .status()?
+                .success()
+        );
+    }
+
+    // 2a. Cold session in workspace A receives verified hints; Turn 2 (checkpointed) does not.
+    let s2 = client.session_new(&root_a, json!([])).await?["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing s2")?
+        .to_owned();
+    runtimes[0].set_extra_turn_events(vec![TurnEvent::ToolCallStarted {
+        call_id: "c6".into(),
+        title: "Touch core".into(),
+        kind: ToolCallEventKind::Edit,
+        status: ToolCallEventStatus::Completed,
+        locations: vec![ToolLocation {
+            path: "core.rs".into(),
+            line: Some(1),
+        }],
+        diff: None,
+    }]);
+    let id = client
+        .send_request_raw(
+            "session/prompt",
+            json!({"sessionId": s2, "prompt": [{"type": "text", "text": "cold start"}]}),
+        )
+        .await?;
+    let (reply, _) = client.read_until_response(id, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(reply["result"]["stopReason"], "end_turn");
+    let prompts_r0 = runtimes[0].recorded_prompts();
+    let cold_handoff = prompts_r0
+        .last()
+        .and_then(|p| p.handoff_context.as_deref())
+        .ok_or("expected cold workspace_hints handoff")?;
+    let cold_hints = cold_handoff
+        .split_once("<workspace_hints ")
+        .and_then(|(_, rest)| rest.split_once("</workspace_hints>"))
+        .ok_or_else(|| format!("expected <workspace_hints> in {cold_handoff}"))?
+        .0;
+    assert!(cold_hints.contains("core.rs"), "{cold_hints}");
+    assert!(cold_hints.contains("helper.rs"), "{cold_hints}");
+    assert!(!cold_hints.contains("gone.rs"), "{cold_hints}");
+    assert!(!cold_hints.contains("failed.rs"), "{cold_hints}");
+    assert!(!cold_hints.contains("secret_ws.rs"), "{cold_hints}");
+    let stored_a: Vec<String> = store
+        .workspace_signals(CanonicalWorkspaceRoot::new(root_a.to_string_lossy())?, 32)
+        .await?
+        .into_iter()
+        .map(|s| s.path.as_str().to_owned())
+        .collect();
+    assert!(stored_a.iter().any(|p| p == "core.rs"));
+    assert!(stored_a.iter().any(|p| p == "helper.rs"));
+    assert!(!stored_a.iter().any(|p| p == "gone.rs"));
+    assert!(!stored_a.iter().any(|p| p == "failed.rs"));
+
+    // 2b. Warm Turn 2 on same runtime has a checkpoint -> no handoff, no workspace_hints.
+    let id = client
+        .send_request_raw(
+            "session/prompt",
+            json!({"sessionId": s2, "prompt": [{"type": "text", "text": "warm follow-up"}]}),
+        )
+        .await?;
+    let (reply, _) = client.read_until_response(id, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(reply["result"]["stopReason"], "end_turn");
+    let prompts_r0 = runtimes[0].recorded_prompts();
+    assert!(
+        prompts_r0
+            .last()
+            .and_then(|p| p.handoff_context.as_deref())
+            .is_none()
+    );
+
+    // 2c. Switch to antigravity (cold for antigravity, with core.rs in <active_files>):
+    // core.rs must appear in <active_files> and must NOT be duplicated in <workspace_hints>.
+    let (chg, _) = client
+        .set_config_option(&s2, "model", "antigravity:test")
+        .await?;
+    assert!(chg["error"].is_null());
+    let id = client
+        .send_request_raw(
+            "session/prompt",
+            json!({"sessionId": s2, "prompt": [{"type": "text", "text": "switch runtime"}]}),
+        )
+        .await?;
+    let (reply, _) = client.read_until_response(id, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(reply["result"]["stopReason"], "end_turn");
+    let prompts_r1 = runtimes[1].recorded_prompts();
+    let switch_handoff = prompts_r1
+        .last()
+        .and_then(|p| p.handoff_context.as_deref())
+        .ok_or("expected switch handoff")?;
+    let active_sec = switch_handoff
+        .split_once("<active_files ")
+        .and_then(|(_, rest)| rest.split_once("</active_files>"))
+        .ok_or("missing active_files")?
+        .0;
+    let hints_sec = switch_handoff
+        .split_once("<workspace_hints ")
+        .and_then(|(_, rest)| rest.split_once("</workspace_hints>"))
+        .ok_or("missing workspace_hints")?
+        .0;
+    assert!(active_sec.contains("core.rs"));
+    assert!(!hints_sec.contains("core.rs"));
+    assert!(hints_sec.contains("helper.rs"));
+
+    // 3. Isolated trusted workspace B receives NO hints from workspace A.
+    let s_b = client.session_new(&root_b, json!([])).await?["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing s_b")?
+        .to_owned();
+    let id = client
+        .send_request_raw(
+            "session/prompt",
+            json!({"sessionId": s_b, "prompt": [{"type": "text", "text": "workspace b"}]}),
+        )
+        .await?;
+    let (reply, _) = client.read_until_response(id, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(reply["result"]["stopReason"], "end_turn");
+    assert!(
+        runtimes[0]
+            .recorded_prompts()
+            .last()
+            .and_then(|p| p.handoff_context.as_deref())
+            .is_none()
+    );
+    client.close_and_join().await?;
+
+    // Phase 2: enabled = false on workspace A (which already has signals in SQLite)
+    // behaves identically to v0.4.0: no cold handoff on Turn 1 and no <workspace_hints> on switch.
+    let store_off = AsyncSqliteStore::open(&db_path).await?;
+    let runtimes_off = make_runtimes()?;
+    let server_off = build_test_server(
+        NexusConfig::default(),
+        store_off,
+        runtimes_off
+            .iter()
+            .map(|r| r.clone() as Arc<dyn RuntimeAdapter>)
+            .collect(),
+        SecretRedactor::new(),
+        false,
+    )
+    .await?;
+    let mut client_off = FakeAcpClient::connect(server_off, ClientProfile::FullV1);
+    client_off.initialize().await?;
+    let s_off = client_off.session_new(&root_a, json!([])).await?["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing s_off")?
+        .to_owned();
+    let id = client_off
+        .send_request_raw(
+            "session/prompt",
+            json!({"sessionId": s_off, "prompt": [{"type": "text", "text": "disabled turn 1"}]}),
+        )
+        .await?;
+    let (reply, _) = client_off
+        .read_until_response(id, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert_eq!(reply["result"]["stopReason"], "end_turn");
+    assert!(
+        runtimes_off[0]
+            .recorded_prompts()
+            .last()
+            .and_then(|p| p.handoff_context.as_deref())
+            .is_none()
+    );
+    let (chg, _) = client_off
+        .set_config_option(&s_off, "model", "antigravity:test")
+        .await?;
+    assert!(chg["error"].is_null());
+    let id = client_off
+        .send_request_raw(
+            "session/prompt",
+            json!({"sessionId": s_off, "prompt": [{"type": "text", "text": "disabled switch"}]}),
+        )
+        .await?;
+    let (reply, _) = client_off
+        .read_until_response(id, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert_eq!(reply["result"]["stopReason"], "end_turn");
+    let off_prompts = runtimes_off[1].recorded_prompts();
+    let off_handoff = off_prompts
+        .last()
+        .and_then(|p| p.handoff_context.as_deref())
+        .ok_or("expected switch handoff when disabled")?;
+    assert!(!off_handoff.contains("workspace_hints"));
+    client_off.close_and_join().await?;
+    Ok(())
+}

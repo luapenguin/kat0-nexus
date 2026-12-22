@@ -62,6 +62,27 @@ impl fmt::Debug for AsyncSqliteStore {
 }
 
 impl AsyncSqliteStore {
+    /// Record a trusted completed turn in the optional workspace index.
+    pub async fn remember_workspace(
+        &self,
+        root: CanonicalWorkspaceRoot,
+        head: Option<String>,
+        batch: Vec<SessionFileTouch>,
+        redactor: Arc<kat0_nexus_core::redaction::SecretRedactor>,
+        limit: usize,
+    ) -> Result<(), CoreError> {
+        self.run(move |s| s.remember(root.as_str(), head.as_deref(), &batch, &redactor, limit))
+            .await
+    }
+    /// Read recent signals for one canonical workspace.
+    pub async fn workspace_signals(
+        &self,
+        root: CanonicalWorkspaceRoot,
+        limit: usize,
+    ) -> Result<Vec<kat0_nexus_core::session::files::WorkspaceSignal>, CoreError> {
+        self.run(move |s| s.signals(root.as_str(), limit)).await
+    }
+
     /// Persists a bounded activity batch on the SQLite worker.
     pub async fn append_file_activity(
         &self,

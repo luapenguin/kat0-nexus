@@ -185,6 +185,8 @@ pub(super) async fn persist_user_prompt_with_attachments(
 }
 
 pub(super) struct TurnOutcomePersistence<'a> {
+    pub(super) root: &'a CanonicalWorkspaceRoot,
+    pub(super) workspace: Option<&'a WorkspaceSnapshot>,
     pub(super) state: &'a Arc<ServerState>,
     pub(super) session_id: &'a SessionId,
     pub(super) turn_id: &'a TurnId,
@@ -200,6 +202,8 @@ pub(super) async fn persist_turn_outcomes(
     req: TurnOutcomePersistence<'_>,
 ) -> Result<(), JsonRpcError> {
     let TurnOutcomePersistence {
+        root,
+        workspace,
         state,
         session_id,
         turn_id,
@@ -259,6 +263,30 @@ pub(super) async fn persist_turn_outcomes(
             .map_err(|err| core_to_rpc(&err, &state.redactor))?;
         last_event_id = tool_summary_event.event_id;
         let batch = snapshot.file_activity(&tool_summary_event);
+        let memory = state.config.context.workspace_memory;
+        if memory.enabled
+            && outcome.state == TurnState::Completed
+            && !batch.is_empty()
+            && super::file_verify::trusted(state, session_id, root).await
+        {
+            let head = super::file_verify::revision(state, session_id, root, workspace).await;
+            if let Err(err) = state
+                .store
+                .remember_workspace(
+                    root.clone(),
+                    head,
+                    batch.clone(),
+                    Arc::clone(turn_redactor),
+                    memory.max_tracked_files,
+                )
+                .await
+            {
+                tracing::warn!(
+                    error = %turn_redactor.redact(&err.to_string()),
+                    "workspace memory update failed"
+                );
+            }
+        }
         if !batch.is_empty()
             && let Err(err) = state
                 .store

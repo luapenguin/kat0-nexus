@@ -2,7 +2,7 @@
 
 //! Metadata-only file verification for trusted handoffs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 use std::time::Duration;
@@ -33,9 +33,6 @@ pub(super) async fn verified_activity(
     roots: &WorkspaceRootSet,
     snapshot: Option<&WorkspaceSnapshot>,
 ) -> Vec<VerifiedTouch> {
-    let Some(manager) = state.permission_manager() else {
-        return Vec::new();
-    };
     let Ok(batch) = state.store.recent_file_activity(session.clone(), 128).await else {
         return Vec::new();
     };
@@ -43,12 +40,112 @@ pub(super) async fn verified_activity(
         return Vec::new();
     }
     // v12 stores only primary-root activity. Never search other roots for a missing file.
-    if !matches!(
-        manager.effective_trust(session, roots.primary()).await,
-        Ok(Some(TrustScope::Session | TrustScope::Persistent))
-    ) {
+    if !trusted(state, session, roots.primary()).await {
         return Vec::new();
     }
+    verified(state, roots, snapshot, batch, |touch| &touch.rel_path, None).await
+}
+
+pub(super) async fn trusted(
+    state: &ServerState,
+    session: &SessionId,
+    root: &CanonicalWorkspaceRoot,
+) -> bool {
+    let Some(manager) = state.permission_manager() else {
+        return false;
+    };
+    matches!(
+        manager.effective_trust(session, root).await,
+        Ok(Some(TrustScope::Session | TrustScope::Persistent))
+    )
+}
+
+pub(super) async fn revision(
+    state: &ServerState,
+    session: &SessionId,
+    root: &CanonicalWorkspaceRoot,
+    snapshot: Option<&WorkspaceSnapshot>,
+) -> Option<String> {
+    if let Some(head) = snapshot.and_then(|s| s.git_head.clone()) {
+        return Some(head);
+    }
+    if state
+        .store
+        .get_session_workspace(session.clone())
+        .await
+        .ok()
+        .flatten()
+        .as_ref()
+        != Some(root)
+    {
+        return None;
+    }
+    state
+        .store
+        .latest_workspace_snapshot(session.clone())
+        .await
+        .ok()
+        .flatten()?
+        .git_head
+}
+
+pub(super) async fn hints(
+    state: &ServerState,
+    session: &SessionId,
+    roots: &WorkspaceRootSet,
+    snapshot: Option<&WorkspaceSnapshot>,
+    exclude: &BTreeSet<WorkspaceRelPath>,
+) -> Vec<WorkspaceRelPath> {
+    let config = state.config.context.workspace_memory;
+    let root = roots.primary();
+    if !config.enabled || !trusted(state, session, root).await {
+        return Vec::new();
+    }
+    let Ok(signals) = state
+        .store
+        .workspace_signals(root.clone(), config.max_tracked_files)
+        .await
+    else {
+        return Vec::new();
+    };
+    if signals.is_empty() {
+        return Vec::new();
+    }
+    let head = revision(state, session, root, snapshot).await;
+    let mut paths = kat0_nexus_context::workspace_memory::rank(
+        signals,
+        head.as_deref(),
+        super::now_epoch_ms(),
+        config.half_life_days,
+    );
+    if !exclude.is_empty() {
+        paths.retain(|path| !exclude.contains(path));
+    }
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    verified(
+        state,
+        roots,
+        None,
+        paths,
+        |path| path,
+        Some(config.max_hints),
+    )
+    .await
+    .into_iter()
+    .map(|(path, _)| path)
+    .collect()
+}
+
+async fn verified<T: Send + 'static>(
+    state: &ServerState,
+    roots: &WorkspaceRootSet,
+    snapshot: Option<&WorkspaceSnapshot>,
+    batch: Vec<T>,
+    path_of: fn(&T) -> &WorkspaceRelPath,
+    max_present: Option<usize>,
+) -> Vec<(T, FileDiskState)> {
     let Ok(permit) = VERIFIERS.try_acquire() else {
         return Vec::new();
     };
@@ -64,19 +161,30 @@ pub(super) async fn verified_activity(
             return Vec::new();
         };
         let mut cache = BTreeMap::new();
-        let verified = batch
-            .into_iter()
-            .filter_map(|touch| {
-                let path = &touch.rel_path;
-                if redactor.contains_secret(path.as_str()) {
-                    return None;
+        let mut verified = Vec::new();
+        let mut present_count = 0_usize;
+        for touch in batch {
+            let path = path_of(&touch);
+            if redactor.contains_secret(path.as_str()) {
+                continue;
+            }
+            let observed = *cache
+                .entry(path.clone())
+                .or_insert_with(|| verify(&roots, &dir, &credentials, path, &status));
+            let Some(disk) = observed else {
+                continue;
+            };
+            if max_present.is_some() && disk == FileDiskState::Missing {
+                continue;
+            }
+            verified.push((touch, disk));
+            if disk != FileDiskState::Missing {
+                present_count += 1;
+                if max_present.is_some_and(|cap| present_count >= cap) {
+                    break;
                 }
-                let observed = *cache
-                    .entry(path.clone())
-                    .or_insert_with(|| verify(&roots, &dir, &credentials, path, &status));
-                observed.map(|disk| (touch, disk))
-            })
-            .collect();
+            }
+        }
         if !same_root(roots.primary(), &dir) {
             return Vec::new();
         }
@@ -223,6 +331,66 @@ mod tests {
         std::fs::rename(&root, base.join("replaced"))?;
         std::fs::create_dir(&root)?;
         assert!(!same_root(roots.primary(), &dir));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revision_falls_back_only_for_matching_session_workspace()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::AcpServer;
+        use kat0_nexus_core::config::NexusConfig;
+        use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
+        use kat0_nexus_core::session::TurnId;
+        use kat0_nexus_runtimes::AgentRegistry;
+        use kat0_nexus_store::AsyncSqliteStore;
+
+        let dir = tempfile::tempdir()?;
+        let root_a = CanonicalWorkspaceRoot::new(dir.path().canonicalize()?.to_string_lossy())?;
+        let other = tempfile::tempdir()?;
+        let root_b = CanonicalWorkspaceRoot::new(other.path().canonicalize()?.to_string_lossy())?;
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let sid = SessionId::new("rev-test")?;
+        store
+            .ensure_session(sid.clone(), Some(root_a.clone()), 1)
+            .await?;
+        let persisted = WorkspaceSnapshot::new(
+            sid.clone(),
+            TurnId::new("t-1")?,
+            Some("persisted-head".into()),
+            String::new(),
+            String::new(),
+            1,
+        );
+        store.record_workspace_snapshot(persisted).await?;
+        let redactor = SecretRedactor::new();
+        let server = AcpServer::new(
+            NexusConfig::default(),
+            store,
+            AgentRegistry::with_adapters(Vec::new(), 0, None),
+            redactor.clone(),
+            WireTracer::new(false, 512, redactor)?,
+        );
+        let live = WorkspaceSnapshot::new(
+            sid.clone(),
+            TurnId::new("t-2")?,
+            Some("live-head".into()),
+            String::new(),
+            String::new(),
+            2,
+        );
+        assert_eq!(
+            revision(&server.state, &sid, &root_a, Some(&live))
+                .await
+                .as_deref(),
+            Some("live-head")
+        );
+        assert_eq!(
+            revision(&server.state, &sid, &root_a, None)
+                .await
+                .as_deref(),
+            Some("persisted-head")
+        );
+        assert_eq!(revision(&server.state, &sid, &root_b, None).await, None);
         Ok(())
     }
 }

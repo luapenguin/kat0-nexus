@@ -3,7 +3,7 @@
 //! Incremental handoff building, CPU-offloaded token counting/compression,
 //! and collection of the payloads owned by the session.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -143,7 +143,32 @@ pub(super) async fn build_handoff_if_needed(
     let has_meaningful_delta = delta
         .iter()
         .any(|ev| !matches!(ev.kind, EventKind::Handoff | EventKind::PermissionDecision));
-    if !has_meaningful_delta {
+    let budget = TokenBudget::new(state.config.context.max_handoff_tokens)
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
+    let active_files = match roots {
+        Some(roots) if has_meaningful_delta && budget.max_tokens() >= 640 => {
+            super::file_verify::verified_activity(state, session_id, roots, active_workspace).await
+        }
+        _ => Vec::new(),
+    };
+    let workspace_hints = match roots {
+        Some(roots)
+            if checkpoint.is_none()
+                && state.config.context.workspace_memory.enabled
+                && budget.max_tokens() >= 640 =>
+        {
+            let exclude: BTreeSet<_> = active_files
+                .iter()
+                .filter(|(_, disk)| {
+                    *disk != kat0_nexus_core::session::files::FileDiskState::Missing
+                })
+                .map(|(touch, _)| touch.rel_path.clone())
+                .collect();
+            super::file_verify::hints(state, session_id, roots, active_workspace, &exclude).await
+        }
+        _ => Vec::new(),
+    };
+    if !has_meaningful_delta && workspace_hints.is_empty() {
         return Ok(None);
     }
 
@@ -187,21 +212,14 @@ pub(super) async fn build_handoff_if_needed(
     let payload_ref_count = tool_output_refs.len();
     let delta_has_workspace_diff = delta.iter().any(|ev| ev.kind == EventKind::WorkspaceDiff);
 
-    let budget = TokenBudget::new(state.config.context.max_handoff_tokens)
-        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
     let backend = state
         .config
         .context
         .compression
         .backend_for(compression_enabled);
-    let active_files = match roots {
-        Some(roots) if budget.max_tokens() >= 640 => {
-            super::file_verify::verified_activity(state, session_id, roots, active_workspace).await
-        }
-        _ => Vec::new(),
-    };
     let sources = Arc::new(HandoffSources {
         active_files,
+        workspace_hints,
         builder: HandoffBuilder::new(budget, state.config.context.deduplicate),
         compressor: if backend == CompressionBackend::Noop {
             Arc::new(NoopCompressor)
@@ -260,6 +278,7 @@ pub(super) async fn build_handoff_if_needed(
 
 /// Owned inputs shared by the successive builds of a single handoff.
 struct HandoffSources {
+    workspace_hints: Vec<kat0_nexus_core::session::files::WorkspaceRelPath>,
     active_files: Vec<super::file_verify::VerifiedTouch>,
     builder: HandoffBuilder,
     compressor: Arc<dyn PromptCompressor>,
@@ -281,6 +300,7 @@ impl HandoffSources {
         self.builder.build(
             HandoffInput {
                 active_files: &self.active_files,
+                workspace_hints: &self.workspace_hints,
                 session_id: self.session_id.clone(),
                 target_runtime: self.target_runtime.clone(),
                 checkpoint: self.checkpoint.as_ref(),

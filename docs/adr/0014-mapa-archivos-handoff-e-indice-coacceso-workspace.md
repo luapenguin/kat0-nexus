@@ -99,7 +99,7 @@ CREATE TABLE workspace_file_signals (
     PRIMARY KEY (workspace_root, rel_path)
 ) STRICT;
 CREATE INDEX idx_workspace_signals_recent
-    ON workspace_file_signals(workspace_root, last_seen_at_ms DESC);
+    ON workspace_file_signals(workspace_root, last_seen_at_ms DESC, rel_path ASC);
 CREATE TABLE workspace_file_cooccurrence (
     workspace_root TEXT NOT NULL,
     path_a TEXT NOT NULL CHECK (length(CAST(path_a AS BLOB)) BETWEEN 1 AND 1024),
@@ -107,11 +107,21 @@ CREATE TABLE workspace_file_cooccurrence (
     weight REAL NOT NULL CHECK (weight >= 0),
     last_seen_at_ms INTEGER NOT NULL,
     PRIMARY KEY (workspace_root, path_a, path_b),
-    CHECK (path_a < path_b)
+    CHECK (path_a < path_b),
+    FOREIGN KEY (workspace_root, path_a)
+        REFERENCES workspace_file_signals(workspace_root, rel_path) ON DELETE CASCADE,
+    FOREIGN KEY (workspace_root, path_b)
+        REFERENCES workspace_file_signals(workspace_root, rel_path) ON DELETE CASCADE
 ) STRICT;
 CREATE INDEX idx_workspace_cooccurrence_weight
     ON workspace_file_cooccurrence(workspace_root, path_a, weight DESC);
+CREATE INDEX idx_workspace_pair_b
+    ON workspace_file_cooccurrence(workspace_root, path_b, weight DESC);
 ```
+
+Las claves foráneas `ON DELETE CASCADE` internas entre `workspace_file_cooccurrence`
+y `workspace_file_signals` operan bajo `PRAGMA foreign_keys = ON` (fijado al abrir
+la conexión) e indexan ambos extremos para retirar pares huérfanos sin barridos.
 
 En schema_version 1 y 2, [context.workspace_memory] será opcional, con
 valores por defecto por campo y tabla, rechazo de claves desconocidas y

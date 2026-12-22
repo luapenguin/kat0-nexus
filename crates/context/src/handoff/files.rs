@@ -7,14 +7,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{EventKind, HandoffInput, Section, count_tokens};
 use kat0_nexus_core::session::files::{
-    ActiveFileHint, FileDiskState, FileTouchKind, FileTouchOutcome,
+    ActiveFileHint, FileDiskState, FileTouchKind, FileTouchOutcome, WorkspaceRelPath,
 };
 
 const MAX_ACTIVE_FILES_PER_HANDOFF: usize = 20;
 
-pub(super) fn render(input: &HandoffInput<'_>, nonce: &str, budget: usize) -> String {
+pub(super) fn render<'a>(
+    input: &'a HandoffInput<'a>,
+    nonce: &str,
+    budget: usize,
+) -> (String, BTreeSet<&'a WorkspaceRelPath>) {
     if input.active_files.is_empty() || budget == 0 {
-        return String::new();
+        return (String::new(), BTreeSet::new());
     }
     // Bound mention matching independently of the size of the event store.
     let mentions: BTreeSet<_> = input
@@ -72,6 +76,7 @@ pub(super) fn render(input: &HandoffInput<'_>, nonce: &str, budget: usize) -> St
     let mut ranked: Vec<_> = paths.into_values().collect();
     ranked.sort_unstable_by_key(|entry| entry.0);
     let mut lines = Vec::new();
+    let mut emitted = BTreeSet::new();
     let mut remaining =
         budget.saturating_sub(Section::ActiveFiles.reference_delimiter_tokens(nonce));
     for (_, touch, state) in ranked {
@@ -92,8 +97,9 @@ pub(super) fn render(input: &HandoffInput<'_>, nonce: &str, budget: usize) -> St
         let cost = count_tokens(&format!("{line}\n"));
         if cost <= remaining {
             lines.push(line);
+            emitted.insert(&touch.rel_path);
             remaining -= cost;
         }
     }
-    Section::ActiveFiles.render(nonce, &lines)
+    (Section::ActiveFiles.render(nonce, &lines), emitted)
 }
