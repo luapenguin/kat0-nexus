@@ -4,6 +4,11 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+### Changed
+
+- Show Claude file locations in ACP and record validated relative file activity for Codex, Antigravity and Claude. Session forks retain activity through the selected event.
+- Opening the database upgrades SQLite schema v11 to v12 irreversibly. Back up the database before upgrading if you need to return to a previous version.
+
 ## [0.3.0] - 2026-12-22
 
 ### Added

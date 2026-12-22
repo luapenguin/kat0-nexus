@@ -14,6 +14,7 @@ use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, PermissionAuditRecord, TrustScope, WorkspaceTrustRecord,
 };
 use kat0_nexus_core::runtime::{BoxFuture, CachedCatalogRecord, NativeSessionHandle, PlanStep};
+use kat0_nexus_core::session::files::SessionFileTouch;
 use kat0_nexus_core::session::{
     Checkpoint, ContentHash, EventId, MAX_EVENT_PAGE_SIZE, OpaqueListCursor, PayloadBlob,
     RuntimeId, RuntimeSessionStatus, SessionEvent, SessionId, SessionListPage, SessionSummary,
@@ -61,6 +62,34 @@ impl fmt::Debug for AsyncSqliteStore {
 }
 
 impl AsyncSqliteStore {
+    /// Persists a bounded activity batch on the SQLite worker.
+    pub async fn append_file_activity(
+        &self,
+        batch: Vec<SessionFileTouch>,
+        limit: usize,
+    ) -> Result<(), CoreError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        if batch.len() > limit.min(MAX_EVENT_PAGE_SIZE) {
+            return Err(CoreError::Storage(
+                "file activity batch exceeds limit".into(),
+            ));
+        }
+        self.run(move |s| s.append_file_activity(&batch, limit))
+            .await
+    }
+
+    /// Reads a bounded page of the most recent file touches.
+    pub async fn recent_file_activity(
+        &self,
+        session_id: SessionId,
+        limit: usize,
+    ) -> Result<Vec<SessionFileTouch>, CoreError> {
+        self.run(move |s| s.recent_file_activity(&session_id, limit))
+            .await
+    }
+
     /// Opens a file-backed SQLite store on a dedicated worker thread.
     pub async fn open(path: &Path) -> Result<Self, CoreError> {
         Self::spawn_worker(Some(path.to_path_buf())).await

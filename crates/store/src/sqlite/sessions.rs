@@ -8,6 +8,7 @@ use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, PermissionAuditRecord, TrustScope, WorkspaceTrustRecord,
 };
 use kat0_nexus_core::runtime::{CachedCatalogRecord, NativeSessionHandle, PlanStep};
+use kat0_nexus_core::session::files::SessionFileTouch;
 use kat0_nexus_core::session::{
     CacheTokenUsage, Checkpoint, ContentHash, EventId, MAX_LIST_PAGE_SIZE, OpaqueListCursor,
     PayloadBlob, RuntimeId, RuntimeSessionStatus, SessionEvent, SessionId, SessionListPage,
@@ -186,6 +187,22 @@ fn map_session_summary_row(row: &rusqlite::Row<'_>) -> Result<SessionSummary, Co
 }
 
 impl SessionStore for SqliteStore {
+    fn append_file_activity(
+        &self,
+        batch: &[SessionFileTouch],
+        limit: usize,
+    ) -> Result<(), CoreError> {
+        super::file_activity::append(&mut *self.lock_conn()?, batch, limit)
+    }
+
+    fn recent_file_activity(
+        &self,
+        session_id: &SessionId,
+        limit: usize,
+    ) -> Result<Vec<SessionFileTouch>, CoreError> {
+        super::file_activity::recent(&*self.lock_conn()?, session_id, limit)
+    }
+
     fn ensure_session(
         &self,
         session_id: &SessionId,

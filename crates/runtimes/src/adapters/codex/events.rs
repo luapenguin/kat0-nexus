@@ -203,7 +203,7 @@ fn parse_codex_tool_completed(params: &Value) -> Option<TurnEvent> {
     Some(TurnEvent::ToolCallUpdated {
         call_id,
         title: None,
-        kind: None,
+        kind: (item_type == "fileChange").then_some(ToolCallEventKind::Edit),
         status: Some(status),
         output,
         locations,
@@ -249,6 +249,9 @@ fn extract_codex_file_change_details(item: &Value) -> (Vec<ToolLocation>, Option
 
     if let Some(changes) = item.get("changes").and_then(Value::as_array) {
         for change in changes {
+            if locations.len() >= 32 {
+                break;
+            }
             collect_single_file_change(change, &mut locations, &mut diff);
         }
     }
@@ -416,6 +419,7 @@ mod tests {
             events.first(),
             Some(TurnEvent::ToolCallUpdated {
                 call_id,
+                kind: Some(ToolCallEventKind::Edit),
                 status: Some(ToolCallEventStatus::Completed),
                 locations,
                 diff: Some(diff),
@@ -427,6 +431,35 @@ mod tests {
                 && diff.path == "/workspace/src/main.rs"
                 && diff.old_text.as_deref() == Some("fn main() {}\n")
                 && diff.new_text == "fn main() { println!(\"ok\"); }\n"
+        ));
+
+        // More than 32 file changes must be bounded at 32 locations.
+        let many_changes: Vec<Value> = (0..40)
+            .map(|idx| json!({ "path": format!("/workspace/src/f{idx}.rs"), "line": idx + 1 }))
+            .collect();
+        let mut many_events = Vec::new();
+        let mut many_sink = |ev: TurnEvent| many_events.push(ev);
+        handle_codex_notification(
+            "item/completed",
+            &json!({
+                "item": {
+                    "id": "fc-many",
+                    "type": "fileChange",
+                    "status": "completed",
+                    "changes": many_changes
+                }
+            }),
+            &mut accumulated,
+            &mut many_sink,
+        );
+        assert!(matches!(
+            many_events.first(),
+            Some(TurnEvent::ToolCallUpdated {
+                call_id,
+                kind: Some(ToolCallEventKind::Edit),
+                locations,
+                ..
+            }) if call_id == "fc-many" && locations.len() == 32
         ));
     }
 }

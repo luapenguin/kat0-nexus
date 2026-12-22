@@ -258,6 +258,15 @@ pub(super) async fn persist_turn_outcomes(
             .await
             .map_err(|err| core_to_rpc(&err, &state.redactor))?;
         last_event_id = tool_summary_event.event_id;
+        let batch = snapshot.file_activity(&tool_summary_event);
+        if !batch.is_empty()
+            && let Err(err) = state
+                .store
+                .append_file_activity(batch, super::sink::MAX_FILE_ACTIVITY)
+                .await
+        {
+            tracing::warn!(error = %turn_redactor.redact(&err.to_string()), "failed to persist session file activity");
+        }
     }
 
     let made_plan = snapshot

@@ -103,6 +103,16 @@ pub(super) fn fork(
         bound,
     )?;
 
+    copy_mapped(
+        &tx,
+        "file activity",
+        "INSERT INTO session_file_activity
+            (session_id,event_id,turn_id,runtime_id,rel_path,line,touch_kind,status,created_at_ms)
+         SELECT ?1,m.new_id,a.turn_id,a.runtime_id,a.rel_path,a.line,a.touch_kind,a.status,a.created_at_ms
+         FROM session_file_activity a JOIN event_map m ON m.old_id = a.event_id
+         WHERE a.session_id = ?2 AND a.event_id <= ?3 ORDER BY a.activity_id",
+        source, target, bound,
+    )?;
     tx.commit()
         .map_err(|err| CoreError::storage("failed to commit fork transaction", err))?;
     Ok(copied_events)
