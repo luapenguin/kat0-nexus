@@ -948,3 +948,45 @@ fn workspace_hints_exclude_active_files_and_deduplicate() -> Result<(), Box<dyn 
     assert_eq!(hints_body.matches("src/extra.rs").count(), 1);
     Ok(())
 }
+
+#[test]
+fn workspace_hints_linear_budget_respects_tight_remaining_tokens()
+-> Result<(), Box<dyn std::error::Error>> {
+    use kat0_nexus_core::session::files::WorkspaceRelPath;
+    let paths = (0..16)
+        .map(|i| WorkspaceRelPath::new(format!("crates/example/src/module_{i:02}_handler.rs")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let directive = make_event(
+        1,
+        EventKind::UserPrompt,
+        "Keep every critical directive verbatim while constraining optional workspace hints.",
+    )?;
+    // Tight budgets spanning <160 remaining tokens down to near-zero room for hints.
+    for max_tokens in [90, 120, 160, 220, 400] {
+        let builder = HandoffBuilder::new(TokenBudget::new(max_tokens)?, true);
+        let mut input = handoff_input(std::slice::from_ref(&directive), &[], &[])?;
+        input.workspace_hints = &paths;
+        let pkg = builder.build_with_nonce(input, &NoopCompressor, "tight");
+        assert!(
+            pkg.estimated_final_tokens <= max_tokens,
+            "max_tokens={max_tokens} final={}",
+            pkg.estimated_final_tokens
+        );
+        assert!(
+            pkg.rendered
+                .contains("Keep every critical directive verbatim")
+        );
+        if pkg.rendered.contains("<workspace_hints ") {
+            let hints_section = format!(
+                "<workspace_hints {}</workspace_hints>\n",
+                section(&pkg.rendered, "workspace_hints")
+            );
+            let hint_tokens = count_tokens(&hints_section);
+            assert!(
+                hint_tokens <= 160 && hint_tokens < max_tokens,
+                "max_tokens={max_tokens} hint_tokens={hint_tokens}"
+            );
+        }
+    }
+    Ok(())
+}

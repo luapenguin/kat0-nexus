@@ -445,6 +445,9 @@ impl WireDirection {
 pub trait WireTraceSink: Send + Sync {
     /// Records a single redacted frame or child diagnostic line.
     fn record_frame(&self, channel: &str, direction: WireDirection, payload: &str);
+
+    /// Registers a canonical workspace root whose paths may appear inside traces.
+    fn register_workspace_root(&self, _root: &str) {}
 }
 
 /// Pure, secret-redacting wire tracer with UTF-8-safe bounded truncation and
@@ -517,6 +520,14 @@ impl WireTracer {
     pub fn with_sink(mut self, sink: Arc<dyn WireTraceSink>) -> Self {
         self.sink = Some(sink);
         self
+    }
+
+    /// Registers a canonical workspace root with the attached trace sink, if any,
+    /// so external filesystem paths can be sanitized from `--debug-log` traces.
+    pub fn register_workspace_root(&self, root: &str) {
+        if let Some(sink) = &self.sink {
+            sink.register_workspace_root(root);
+        }
     }
 
     /// Returns whether stderr `--trace-wire` printing is enabled.

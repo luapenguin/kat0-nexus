@@ -16,6 +16,8 @@
 //!   2. **Optimized WITHOUT retrieval** (checkpoints + dedup + lexical compression, no FTS5).
 //!   3. **Optimized WITH retrieval** (checkpoints + dedup + lexical compression + FTS5 v4 + 20% reserve).
 
+mod calibration;
+
 use std::collections::HashSet;
 
 use kat0_nexus_core::error::CoreError;
@@ -98,6 +100,9 @@ pub struct RetrievalBenchmarkReport {
     /// Evaluation of the same scenarios with reranking bonuses disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bm25_only: Option<Box<RetrievalBenchmarkReport>>,
+    /// Store-backed E4–E6 file-context comparison and constant calibration sweeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_calibration: Option<calibration::WorkspaceCalibrationReport>,
 }
 
 impl RetrievalBenchmarkReport {
@@ -167,6 +172,9 @@ impl RetrievalBenchmarkReport {
                 strat.net_savings_pct,
                 strat.mean_fact_coverage_pct,
             ));
+        }
+        if let Some(cal) = &self.workspace_calibration {
+            cal.render_text(&mut out);
         }
         out
     }
@@ -455,6 +463,8 @@ pub fn run_retrieval_benchmark(
         },
     ];
 
+    let workspace_calibration = calibration::evaluate_workspace_calibration(store)?;
+
     Ok(RetrievalBenchmarkReport {
         top_k: EVAL_TOP_K,
         scenario_count: cases.len(),
@@ -465,6 +475,7 @@ pub fn run_retrieval_benchmark(
         cases,
         end_to_end,
         bm25_only: None,
+        workspace_calibration: Some(workspace_calibration),
     })
 }
 
