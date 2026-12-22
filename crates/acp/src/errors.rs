@@ -29,6 +29,7 @@ pub(crate) fn core_to_rpc(err: &CoreError, redactor: &SharedRedactor) -> JsonRpc
         | CoreError::Credential(_)
         | CoreError::Runtime(_)
         | CoreError::RuntimeNotInstalled(_)
+        | CoreError::RuntimeExited(_)
         | CoreError::RuntimeTimedOut(_)
         | CoreError::RuntimeUnsupportedVersion(_)
         | CoreError::RuntimeContextExceeded(_)

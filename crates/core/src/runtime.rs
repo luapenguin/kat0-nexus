@@ -858,6 +858,8 @@ pub enum TurnEvent {
 /// options (`reasoning_effort` vs. `mode_id`) at call sites.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionConfigRequest<'a> {
+    /// Current sandbox policy when checking a native session at a turn boundary.
+    pub sandbox: Option<&'a NativeSandboxPolicy>,
     /// Target native model identifier.
     pub model_id: &'a str,
     /// Target reasoning / thinking effort identifier, if any.
@@ -1052,6 +1054,7 @@ mod tests {
     #[test]
     fn confirmed_session_config_preserves_verification_clamped_reasoning_and_mode() {
         let req = SessionConfigRequest {
+            sandbox: None,
             model_id: "gemini-4-carbon",
             reasoning_effort: Some("xhigh"),
             mode_id: Some("plan"),

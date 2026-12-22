@@ -145,6 +145,7 @@ async fn sync_config_to_existing_native(
             session_id,
             native_handle,
             SessionConfigRequest {
+                sandbox: None,
                 model_id: &target_model.model_id,
                 reasoning_effort: candidate_selection.reasoning.as_deref(),
                 mode_id: candidate_selection.mode.as_deref(),

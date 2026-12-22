@@ -164,6 +164,7 @@ done
             &SessionId::new("s-hot")?,
             &sess,
             SessionConfigRequest {
+                sandbox: None,
                 model_id: "gemini-4-carbon",
                 reasoning_effort: Some("xhigh"),
                 mode_id: None,
@@ -202,6 +203,7 @@ done
             &SessionId::new("s-hot")?,
             &sess,
             SessionConfigRequest {
+                sandbox: None,
                 model_id: "nonexistent-model-xyz",
                 reasoning_effort: None,
                 mode_id: None,
@@ -222,6 +224,7 @@ done
             &SessionId::new("s-hot")?,
             &sess,
             SessionConfigRequest {
+                sandbox: None,
                 model_id: "silent-ignore-model",
                 reasoning_effort: None,
                 mode_id: None,
@@ -310,6 +313,27 @@ done
         )
         .await?;
 
+    let untrusted = NativeSandboxPolicy {
+        workspace_trusted: false,
+        ..sandbox.clone()
+    };
+    let policy_changed = codex
+        .configure_session(
+            &SessionId::new("s-codex-sw")?,
+            &sess,
+            SessionConfigRequest {
+                sandbox: Some(&untrusted),
+                model_id: "gpt-5.3-codex",
+                reasoning_effort: Some("high"),
+                mode_id: None,
+            },
+        )
+        .await;
+    assert!(matches!(
+        policy_changed,
+        Err(kat0_nexus_core::error::CoreError::NativeSessionLost(_))
+    ));
+
     let out1 = codex
         .run_turn(
             PromptInput {
@@ -339,6 +363,7 @@ done
             &SessionId::new("s-codex-sw")?,
             &sess,
             SessionConfigRequest {
+                sandbox: Some(&sandbox),
                 model_id: "gpt-6.2-sol",
                 reasoning_effort: Some("low"),
                 mode_id: None,
@@ -522,6 +547,7 @@ done
             &SessionId::new("s-mode-modern")?,
             &sess,
             SessionConfigRequest {
+                sandbox: None,
                 model_id: "gemini-4-neon",
                 reasoning_effort: Some("high"),
                 mode_id: Some("plan"),
@@ -559,6 +585,7 @@ done
             &SessionId::new("s-mode-modern")?,
             &sess,
             SessionConfigRequest {
+                sandbox: None,
                 model_id: "claude-opus-5-5",
                 reasoning_effort: Some("high"),
                 mode_id: Some("__invalid_mode__"),
@@ -579,6 +606,7 @@ done
             &SessionId::new("s-mode-modern")?,
             &sess,
             SessionConfigRequest {
+                sandbox: None,
                 model_id: "claude-opus-5-5",
                 reasoning_effort: Some("high"),
                 mode_id: Some("silent-ignore-mode"),
@@ -621,6 +649,7 @@ done
             &SessionId::new("s-mode-legacy")?,
             &legacy_sess,
             SessionConfigRequest {
+                sandbox: None,
                 model_id: "gemini-4-neon",
                 reasoning_effort: None,
                 mode_id: Some("plan"),

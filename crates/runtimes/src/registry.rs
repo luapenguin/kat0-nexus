@@ -166,6 +166,7 @@ impl AgentRegistry {
                         tracer.clone(),
                     )
                     .with_turn_timeouts(turn_timeouts)
+                    .with_mcp_access_mode(config.mcp.access_mode)
                     .with_blocked_env_vars(blocked_env_vars.clone()),
                 ),
                 RuntimeType::ClaudeCode => Arc::new(ClaudeCodeAdapter::new(
@@ -188,6 +189,7 @@ impl AgentRegistry {
                         tracer.clone(),
                     )
                     .with_turn_timeouts(turn_timeouts)
+                    .with_mcp_access_mode(config.mcp.access_mode)
                     .with_blocked_env_vars(blocked_env_vars.clone()),
                 ),
             };

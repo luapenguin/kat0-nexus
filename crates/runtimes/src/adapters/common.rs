@@ -73,21 +73,32 @@ pub(crate) fn classify_session_error(
     err: CoreError,
     lost_needles: &[&str],
 ) -> CoreError {
+    if let CoreError::RuntimeExited(msg) = err {
+        return match classify_session_error_text(runtime_label, msg, lost_needles) {
+            CoreError::Runtime(detail) => CoreError::RuntimeExited(detail),
+            typed => typed,
+        };
+    }
     if let CoreError::Runtime(msg) = err {
-        let classified = classify_runtime_error(runtime_label, msg);
-        if !matches!(classified, CoreError::Runtime(_)) {
-            return classified;
-        }
-        if let CoreError::Runtime(ref raw) = classified {
-            let lower = raw.to_ascii_lowercase();
-            let matched_needle = lost_needles.iter().any(|needle| lower.contains(needle));
-            if matched_needle || (lower.contains("expired") && !lower.contains("token")) {
-                return CoreError::NativeSessionLost(raw.clone());
-            }
-        }
-        return classified;
+        return classify_session_error_text(runtime_label, msg, lost_needles);
     }
     err
+}
+
+fn classify_session_error_text(
+    runtime_label: &str,
+    msg: String,
+    lost_needles: &[&str],
+) -> CoreError {
+    let classified = classify_runtime_error(runtime_label, msg);
+    if let CoreError::Runtime(ref raw) = classified {
+        let lower = raw.to_ascii_lowercase();
+        let matched_needle = lost_needles.iter().any(|needle| lower.contains(needle));
+        if matched_needle || (lower.contains("expired") && !lower.contains("token")) {
+            return CoreError::NativeSessionLost(raw.clone());
+        }
+    }
+    classified
 }
 
 /// Returns whether `err` is a structured JSON-RPC error response to `method`

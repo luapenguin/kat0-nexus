@@ -40,6 +40,7 @@ const PERMISSION_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Initialization dependencies for [`WorkspacePermissionManager::new`].
 pub(crate) struct PermissionManagerInit {
+    pub(crate) command_timeout: Duration,
     pub(crate) permissions_cfg: PermissionsConfig,
     pub(crate) credential_roots: ProtectedCredentialRoots,
     pub(crate) workspace_cfg: WorkspaceConfig,
@@ -56,6 +57,7 @@ pub(crate) struct PermissionManagerInit {
 /// approval callbacks, `cap-std` filesystem containment, and sandboxed commands.
 pub(crate) struct WorkspacePermissionManager {
     evaluator: WorkspacePolicyEvaluator,
+    command_timeout: Duration,
     credential_roots: ProtectedCredentialRoots,
     permissions_cfg: PermissionsConfig,
     workspace_cfg: WorkspaceConfig,
@@ -99,6 +101,7 @@ impl WorkspacePermissionManager {
     #[must_use]
     pub(crate) fn new(init: PermissionManagerInit) -> Self {
         let PermissionManagerInit {
+            command_timeout,
             permissions_cfg,
             credential_roots,
             workspace_cfg,
@@ -114,6 +117,7 @@ impl WorkspacePermissionManager {
             evaluator: WorkspacePolicyEvaluator::new(permissions_cfg.clone())
                 .with_credential_roots(credential_roots.clone()),
             credential_roots,
+            command_timeout,
             permissions_cfg,
             workspace_cfg,
             limits,

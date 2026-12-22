@@ -237,9 +237,9 @@ impl<'a> Child<'a> {
             .map_err(|_| Self::timed_out())??;
         let Some(line) = line else {
             if !self.redactions.is_empty() {
-                return Err(CoreError::Runtime("Claude closed stdout".into()));
+                return Err(CoreError::RuntimeExited("Claude closed stdout".into()));
             }
-            return Err(CoreError::Runtime(
+            return Err(CoreError::RuntimeExited(
                 self.output.redacted_stderr_summary().await.map_or_else(
                     || "Claude closed stdout".to_owned(),
                     |s| format!("Claude closed stdout: {s}"),

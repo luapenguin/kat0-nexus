@@ -10,7 +10,6 @@ use agent_client_protocol::v1::schema::{
     TextContent,
 };
 use kat0_nexus_core::capabilities::{NegotiatedClientCapabilities, TraceParent};
-use kat0_nexus_core::config::NexusConfig;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::jsonrpc::{
     ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_notification,
@@ -29,7 +28,8 @@ use kat0_nexus_core::time::now_epoch_ms;
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 
-use crate::errors::{core_to_rpc, core_to_rpc_with_config, runtime_login_command};
+use super::notices::emit_runtime_turn_error_notice;
+use crate::errors::{core_to_rpc, core_to_rpc_with_config};
 use crate::terminal_stream::{MEDIATED_TERMINAL_CONTEXT, MediatedTerminalContext};
 use crate::updates::emit_notice_if_supported;
 
@@ -70,6 +70,17 @@ pub(super) struct TurnExecutionRequest<'a> {
     pub(super) traceparent: Option<TraceParent>,
     pub(super) turn_redactor: &'a SecretRedactor,
     pub(super) native_session: NativeSessionHandle,
+}
+
+async fn native_sandbox_policy(
+    state: &ServerState,
+    session_id: &SessionId,
+    cwd: &CanonicalWorkspaceRoot,
+) -> NativeSandboxPolicy {
+    match state.permission_manager() {
+        Some(manager) => manager.native_sandbox_policy(session_id, cwd).await,
+        None => NativeSandboxPolicy::from_config(&state.config.permissions, false),
+    }
 }
 
 async fn start_and_register_native_session(
@@ -133,10 +144,7 @@ async fn start_and_register_native_session(
             }
         }
     }
-    let sandbox = match state.permission_manager() {
-        Some(mgr) => mgr.native_sandbox_policy(session_id, cwd).await,
-        None => NativeSandboxPolicy::from_config(&state.config.permissions, false),
-    };
+    let sandbox = native_sandbox_policy(state, session_id, cwd).await;
     let started = match adapter
         .start_session(session_id, cwd, model_id, reasoning, &injections, &sandbox)
         .await
@@ -144,6 +152,25 @@ async fn start_and_register_native_session(
         Ok(started) => started,
         Err(err) => {
             state.catalog.observe_turn_error(adapter.runtime_id(), &err);
+            let cancelling = state
+                .sessions
+                .lock()
+                .await
+                .get(session_id)
+                .is_some_and(|session| session.lifecycle.is_cancelling());
+            if !cancelling {
+                let negotiated_caps = *state.client_capabilities.read().await;
+                let redactor = state.redactor.snapshot();
+                emit_runtime_turn_error_notice(
+                    negotiated_caps,
+                    out_tx,
+                    session_id,
+                    &state.config,
+                    &err,
+                    &redactor,
+                )
+                .await;
+            }
             cleanup_failed_start(state, adapter, session_id).await;
             return Err(core_to_rpc_with_config(
                 &err,
@@ -229,6 +256,7 @@ async fn start_and_configure_native_session(
             session_id,
             &started,
             SessionConfigRequest {
+                sandbox: None,
                 model_id: &plan.model.model_id,
                 reasoning_effort: plan.reasoning.as_deref(),
                 mode_id: plan.mode.as_deref(),
@@ -291,11 +319,13 @@ pub(super) async fn ensure_or_reconstruct_native_session(
         return start_and_configure_native_session(state, out_tx, adapter, session_id, plan).await;
     };
 
+    let sandbox = native_sandbox_policy(state, session_id, &plan.cwd).await;
     match adapter
         .configure_session(
             session_id,
             &handle,
             SessionConfigRequest {
+                sandbox: Some(&sandbox),
                 model_id: &plan.model.model_id,
                 reasoning_effort: plan.reasoning.as_deref(),
                 mode_id: plan.mode.as_deref(),
@@ -547,6 +577,7 @@ async fn run_turn_delivering_updates(
     Result<TurnOutcome, CoreError>,
     Result<(), DeliveryFailure>,
     bool,
+    bool,
 ) {
     let limits = req.state.config.limits;
     let delivery = TurnDelivery::new(
@@ -615,8 +646,9 @@ async fn run_turn_delivering_updates(
         .unwrap_or_else(PoisonError::into_inner)
         .finish(status);
     let delivered = delivery.finish().await;
-    let may_replay = !observed_activity && !*cancelled.borrow() && delivered.is_ok();
-    (result, delivered, may_replay)
+    let cancelled = *cancelled.borrow();
+    let may_replay = !observed_activity && !cancelled && delivered.is_ok();
+    (result, delivered, may_replay, cancelled)
 }
 
 /// Runs the turn once, and on `CoreError::NativeSessionLost` performs a single
@@ -650,7 +682,7 @@ pub(super) async fn run_turn_with_single_reconstruction(
     };
 
     let activity = TurnActivityTracker::default();
-    let (first_res, delivery, may_replay) =
+    let (first_res, delivery, may_replay, cancelled) =
         run_turn_delivering_updates(&req, negotiated_caps, input, req.turn_redactor, &activity)
             .await;
 
@@ -665,15 +697,17 @@ pub(super) async fn run_turn_with_single_reconstruction(
                 .await
         }
         Err(err) => {
-            emit_runtime_turn_error_notice(
-                negotiated_caps,
-                req.out_tx,
-                req.session_id,
-                &req.state.config,
-                &err,
-                req.turn_redactor,
-            )
-            .await;
+            if !cancelled {
+                emit_runtime_turn_error_notice(
+                    negotiated_caps,
+                    req.out_tx,
+                    req.session_id,
+                    &req.state.config,
+                    &err,
+                    req.turn_redactor,
+                )
+                .await;
+            }
             Err(core_to_rpc_with_config(
                 &err,
                 &req.state.config,
@@ -782,7 +816,7 @@ async fn reconstruct_and_retry_turn(
 
     let retry_redactor = req.state.redactor.snapshot();
     let retry_activity = TurnActivityTracker::default();
-    let (retry_res, delivery, _) = run_turn_delivering_updates(
+    let (retry_res, delivery, _, cancelled) = run_turn_delivering_updates(
         &req,
         negotiated_caps,
         retry_input,
@@ -790,49 +824,30 @@ async fn reconstruct_and_retry_turn(
         &retry_activity,
     )
     .await;
-    let outcome = retry_res
-        .map_err(|err| core_to_rpc_with_config(&err, &req.state.config, &req.state.redactor))?;
+    let outcome = match retry_res {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            if !cancelled {
+                emit_runtime_turn_error_notice(
+                    negotiated_caps,
+                    req.out_tx,
+                    req.session_id,
+                    &req.state.config,
+                    &err,
+                    &retry_redactor,
+                )
+                .await;
+            }
+            return Err(core_to_rpc_with_config(
+                &err,
+                &req.state.config,
+                &req.state.redactor,
+            ));
+        }
+    };
     Ok(Some(ExecutedTurn {
         outcome,
         activity: retry_activity,
         delivery,
     }))
-}
-
-pub(super) async fn emit_runtime_turn_error_notice(
-    caps: NegotiatedClientCapabilities,
-    out_tx: &mpsc::Sender<Value>,
-    session_id: &SessionId,
-    config: &NexusConfig,
-    err: &CoreError,
-    turn_redactor: &SecretRedactor,
-) {
-    if let CoreError::RuntimeAuthRequired { runtime, .. } = err {
-        let login_cmd = runtime_login_command(config, runtime);
-        emit_notice_if_supported(
-            caps,
-            out_tx,
-            session_id,
-            "error",
-            &format!("Authentication required for '{runtime}'"),
-            &format!(
-                "Run '{login_cmd}' in your terminal or click Log in to re-authenticate '{runtime}'."
-            ),
-            turn_redactor,
-        )
-        .await;
-    } else if let CoreError::RuntimeQuotaExhausted { runtime, .. } = err {
-        emit_notice_if_supported(
-            caps,
-            out_tx,
-            session_id,
-            "warning",
-            &format!("Quota exceeded for '{runtime}'"),
-            &format!(
-                "Runtime '{runtime}' reported quota exhaustion or rate limiting. Switch model/runtime in the selector to continue seamlessly."
-            ),
-            turn_redactor,
-        )
-        .await;
-    }
 }

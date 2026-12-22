@@ -132,6 +132,19 @@ pub enum McpServerInjection {
     },
 }
 
+/// Name exposed to runtimes for the aggregated local broker.
+pub const LOCAL_BROKER_SERVER_NAME: &str = "kat0-nexus";
+/// Broker tool that lists matching local tools without invoking them.
+pub const PROGRESSIVE_SEARCH_TOOL: &str = "nexus_search_tools";
+/// Broker tool that describes one local tool without invoking it.
+pub const PROGRESSIVE_DESCRIBE_TOOL: &str = "nexus_describe_tool";
+
+/// Whether the named broker tool performs only tool discovery.
+#[must_use]
+pub fn is_broker_discovery_tool(tool: &str) -> bool {
+    matches!(tool, PROGRESSIVE_SEARCH_TOOL | PROGRESSIVE_DESCRIBE_TOOL)
+}
+
 impl McpServerInjection {
     /// Borrows the bearer token issued by a local broker, if present.
     #[must_use]

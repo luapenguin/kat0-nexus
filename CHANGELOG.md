@@ -4,6 +4,15 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-21
+
+### Fixed
+
+- Route multiline terminal commands through existing shell approval policy while retaining strict Unicode checks for paths and hostnames.
+- Align mediated command and local MCP timeouts with the configured turn budget, bound each HTTP upstream to four concurrent tool calls, and show runtime timeout and disconnect notices in ACP.
+- Route broker discovery consistently across Claude Code, Codex, and Antigravity. Refresh Claude Code and Codex native sessions when workspace trust changes.
+- Restore session-owned pasted images when reopening session history in ACP, with bounded replay and attachment-marker fallback.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

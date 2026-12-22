@@ -28,6 +28,8 @@ pub struct McpSessionIdentity {
 /// Immutable attribution captured before mediating a tool invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpTurnContext {
+    /// Whether the authenticated workspace was trusted when resolving this turn.
+    pub workspace_trusted: bool,
     /// Session and workspace authenticated by the broker.
     pub session: McpSessionIdentity,
     /// Turn active at dispatch time.

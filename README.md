@@ -4,7 +4,7 @@
 
 A session-centric, multi-provider agent orchestrator written in **Rust** (Edition 2024) for **Zed Editor** and any **ACP (Agent Client Protocol)**-compatible client.
 
-> **Status:** `v0.2.0` release candidate — all four pillars are implemented, verified with `kat0-pipeline` and security/resilience contract tests, and packaged as a single native Rust binary with no Node.js, Python, or Go runtime dependencies in the core.
+> **Status:** `v0.2.1` release candidate — all four pillars are implemented, verified with `kat0-pipeline` and security/resilience contract tests, and packaged as a single native Rust binary with no Node.js, Python, or Go runtime dependencies in the core.
 
 ## What problem does it solve?
 
@@ -30,6 +30,16 @@ A session-centric, multi-provider agent orchestrator written in **Rust** (Editio
   - Claude Code 2.1.353+ (`claude -p` over stream-JSON, with text and image turns, host-mediated tools, and scoped local MCP)
   - OpenCode (`opencode acp`, planned for `v0.3.0`)
 - **Local MCP support (optional):** Individual local STDIO / loopback (`127.0.0.1`) Streamable HTTP MCP servers or a local centralized MCP broker.
+
+## Upgrading to v0.2.1
+
+The patch works with SQLite schema v11 and configuration schema versions 1 and 2.
+Reopening a session replays persisted pasted images within a per-load budget. Images
+that cannot be restored appear as their attachment markers.
+
+Mediated terminal commands use the lower of the idle and total turn timeouts.
+Local MCP tool calls share an approval, queueing, and execution budget derived
+from the idle timeout. Claude Code's internal Bash tool keeps its runtime-managed timeout.
 
 ## Upgrading to v0.2.0
 

@@ -207,7 +207,7 @@ impl ChildJsonRpcClient {
                     message.push_str(": ");
                     message.push_str(&detail);
                 }
-                return Err(CoreError::Runtime(message));
+                return Err(CoreError::RuntimeExited(message));
             };
             if line.trim().is_empty() {
                 continue;

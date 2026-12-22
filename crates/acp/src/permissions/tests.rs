@@ -49,6 +49,7 @@ fn test_manager(
         redactor.clone(),
     ));
     let manager = WorkspacePermissionManager::new(PermissionManagerInit {
+        command_timeout: kat0_nexus_runtimes::DEFAULT_COMMAND_TIMEOUT,
         credential_roots,
         permissions_cfg,
         workspace_cfg: WorkspaceConfig::default(),
@@ -709,6 +710,7 @@ async fn run_command_caps_output_byte_limit_to_host_limit() -> Result<(), Box<dy
         redactor.clone(),
     ));
     let manager = WorkspacePermissionManager::new(PermissionManagerInit {
+        command_timeout: kat0_nexus_runtimes::DEFAULT_COMMAND_TIMEOUT,
         credential_roots: ProtectedCredentialRoots::default(),
         permissions_cfg,
         workspace_cfg: WorkspaceConfig::default(),
@@ -996,6 +998,50 @@ async fn step_output_reads_cannot_leave_their_directory() -> Result<(), Box<dyn 
             .read_scoped_output(&scope, scope.directory(), "26/output.txt")
             .await
             .is_err()
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mediated_command_uses_the_derived_timeout() -> Result<(), Box<dyn std::error::Error>> {
+    let workspace = tempfile::tempdir()?;
+    let root = CanonicalWorkspaceRoot::new(workspace.path().canonicalize()?.to_string_lossy())?;
+    let session = SessionId::new("command-timeout")?;
+    let mut config = PermissionsConfig::default();
+    config.rules.allow.push(PermissionRule::Exec {
+        id: Some("allow-sleep".to_owned()),
+        program: "sleep".to_owned(),
+        arg_patterns: vec!["30".to_owned()],
+    });
+    let (mut manager, _notifications) = test_manager(
+        AsyncSqliteStore::open_in_memory().await?,
+        SharedRedactor::default(),
+        ProtectedCredentialRoots::default(),
+        config,
+    );
+    manager.command_timeout =
+        kat0_nexus_core::timeouts::derive_timeouts(Duration::from_secs(1), Duration::from_secs(5))
+            .command_timeout;
+    manager
+        .session_trusts
+        .write()
+        .await
+        .insert((session.clone(), root.clone()), TrustScope::Session);
+
+    tokio::time::pause();
+    let result = manager
+        .run_command(
+            session,
+            root,
+            RuntimeId::new("antigravity")?,
+            "sleep".to_owned(),
+            vec!["30".to_owned()],
+            None,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(CoreError::Runtime(message)) if message.contains("timed out after 1s"))
     );
     Ok(())
 }

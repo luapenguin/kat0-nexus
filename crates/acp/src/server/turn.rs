@@ -7,6 +7,7 @@
 mod delivery;
 mod handoff;
 mod native;
+mod notices;
 mod persist;
 mod reserve;
 mod sink;
@@ -38,9 +39,10 @@ use super::state::ServerState;
 use self::handoff::{HandoffBuildRequest, build_handoff_if_needed, persist_handoff_event};
 use self::native::{
     ExecutedTurn, PrepareNativeSessionRequest, TurnExecutionRequest, emit_model_banner_if_changed,
-    emit_runtime_turn_error_notice, ensure_or_reconstruct_native_session,
-    run_turn_with_single_reconstruction, set_active_turn, turn_response_label,
+    ensure_or_reconstruct_native_session, run_turn_with_single_reconstruction, set_active_turn,
+    turn_response_label,
 };
+use self::notices::emit_runtime_turn_error_notice;
 use self::persist::{
     TurnOutcomePersistence, capture_and_record_workspace_drift, emit_turn_usage_update,
     persist_turn_outcomes, persist_user_prompt_with_attachments, record_turn_token_metrics,

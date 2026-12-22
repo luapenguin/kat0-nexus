@@ -19,10 +19,13 @@ use kat0_nexus_core::mcp::{
 use kat0_nexus_core::permissions::filter_allowlisted_env;
 use kat0_nexus_core::redaction::SharedRedactor;
 use kat0_nexus_core::runtime::BoxFuture;
+use kat0_nexus_core::timeouts::BROKER_CEILING;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientConfig, ContentBlock, Implementation, Tool,
 };
-use rmcp::service::{Peer, RoleClient, RunningService, ServiceError, ServiceExt};
+use rmcp::service::{
+    Peer, RoleClient, RunningService, RunningServiceCancellationToken, ServiceError, ServiceExt,
+};
 use rmcp::transport::child_process::TokioChildProcess;
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
@@ -31,10 +34,12 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
 use tokio::sync::{Mutex, RwLock, Semaphore, SemaphorePermit};
+use tokio::time::{Instant, timeout_at};
 use zeroize::Zeroizing;
 
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_HTTP_IN_FLIGHT: usize = 4;
 const MAX_STDIO_IN_FLIGHT: usize = 16;
 const MAX_MCP_DESCRIPTION_BYTES: usize = 2_048;
 const MAX_MCP_SCHEMA_BYTES: usize = 16 * 1024;
@@ -60,11 +65,12 @@ pub trait McpUpstreamClient: Send + Sync {
     /// Discovers tools exposed by this local upstream server.
     fn list_tools(&self) -> BoxFuture<'_, Result<Vec<McpToolDescriptor>, CoreError>>;
 
-    /// Invokes `tool_name` (upstream native name) with optional JSON object `arguments`.
+    /// Invokes `tool_name` (upstream native name) with optional JSON object `arguments` within the call deadline.
     fn call_tool(
         &self,
         tool_name: &str,
         arguments: Option<Map<String, Value>>,
+        deadline: Instant,
     ) -> BoxFuture<'_, Result<McpToolInvocationResult, CoreError>>;
 
     /// Cleanly terminates any persistent transport or local child process owned by this client.
@@ -84,6 +90,7 @@ pub(crate) struct StreamableHttpMcpClient {
     url: String,
     bearer_token: Option<SecretString>,
     http_client: reqwest::Client,
+    in_flight: Arc<Semaphore>,
     redactor: SharedRedactor,
 }
 
@@ -114,7 +121,8 @@ impl StreamableHttpMcpClient {
 
         let mut builder = reqwest::Client::builder()
             .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
-            .timeout(UPSTREAM_REQUEST_TIMEOUT)
+            .timeout(BROKER_CEILING)
+            .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy();
 
@@ -141,6 +149,7 @@ impl StreamableHttpMcpClient {
             url: validated.to_string(),
             bearer_token,
             http_client,
+            in_flight: Arc::new(Semaphore::new(MAX_HTTP_IN_FLIGHT)),
             redactor: redactor.into(),
         })
     }
@@ -148,6 +157,7 @@ impl StreamableHttpMcpClient {
     fn build_transport(&self) -> StreamableHttpClientTransport<reqwest::Client> {
         let mut cfg = StreamableHttpClientTransportConfig::with_uri(self.url.clone());
         cfg.allow_stateless = true;
+        cfg.reinit_on_expired_session = false;
         if let Some(secret) = &self.bearer_token {
             let token_buf = Zeroizing::new(secret.expose_secret().to_owned());
             cfg.auth_header = Some((*token_buf).clone());
@@ -221,37 +231,51 @@ impl McpUpstreamClient for StreamableHttpMcpClient {
         &self,
         tool_name: &str,
         arguments: Option<Map<String, Value>>,
+        deadline: Instant,
     ) -> BoxFuture<'_, Result<McpToolInvocationResult, CoreError>> {
         let tool_name = tool_name.to_owned();
         Box::pin(async move {
+            let _permit = timeout_at(deadline, Arc::clone(&self.in_flight).acquire_owned())
+                .await
+                .map_err(|_| {
+                    CoreError::Runtime("local HTTP MCP call timed out in queue".to_owned())
+                })?
+                .map_err(|_| CoreError::Runtime("local HTTP MCP queue is closed".to_owned()))?;
+            if Instant::now() >= deadline {
+                return Err(CoreError::Runtime(
+                    "local HTTP MCP call deadline expired".to_owned(),
+                ));
+            }
             let transport = self.build_transport();
             let client_info = build_client_info();
-            let service =
-                tokio::time::timeout(UPSTREAM_REQUEST_TIMEOUT, client_info.serve(transport))
-                    .await
-                    .map_err(|_| {
-                        CoreError::Runtime(format!(
-                            "local MCP server '{}' timed out during initialize",
-                            self.server_name
-                        ))
-                    })?
-                    .map_err(|err| {
-                        CoreError::Runtime(self.redactor.redact(&format!(
-                            "local MCP server '{}' initialize failed: {err}",
-                            self.server_name
-                        )))
-                    })?;
+            let service = timeout_at(deadline, client_info.serve(transport))
+                .await
+                .map_err(|_| {
+                    CoreError::Runtime(format!(
+                        "local MCP server '{}' timed out during initialize",
+                        self.server_name
+                    ))
+                })?
+                .map_err(|err| {
+                    CoreError::Runtime(self.redactor.redact(&format!(
+                        "local MCP server '{}' initialize failed: {err}",
+                        self.server_name
+                    )))
+                })?;
 
+            if Instant::now() >= deadline {
+                return Err(CoreError::Runtime(
+                    "local HTTP MCP call deadline expired during initialize".to_owned(),
+                ));
+            }
             let mut params = CallToolRequestParams::new(tool_name.clone());
             if let Some(args) = arguments {
                 params = params.with_arguments(args);
             }
 
-            let call_res =
-                tokio::time::timeout(UPSTREAM_REQUEST_TIMEOUT, service.peer().call_tool(params))
-                    .await;
+            let call_res = timeout_at(deadline, service.peer().call_tool(params)).await;
 
-            let _ = service.cancel().await;
+            let _ = timeout_at(deadline, service.cancel()).await;
 
             let result = call_res
                 .map_err(|_| {
@@ -354,11 +378,17 @@ impl StdioMcpClient {
         })
     }
 
-    async fn ensure_connected(&self) -> Result<(Peer<RoleClient>, u64), CoreError> {
+    async fn ensure_connected(
+        &self,
+    ) -> Result<(Peer<RoleClient>, u64, RunningServiceCancellationToken), CoreError> {
         let mut connection = self.session.lock().await;
         if let Some(session) = &connection.session {
-            if !session.service.peer().is_transport_closed() {
-                return Ok((session.service.peer().clone(), session.generation));
+            if !session.service.is_closed() && !session.service.peer().is_transport_closed() {
+                return Ok((
+                    session.service.peer().clone(),
+                    session.generation,
+                    session.service.cancellation_token(),
+                ));
             }
             if let Some(stale) = connection.session.take() {
                 let _ = stale.service.cancel().await;
@@ -370,12 +400,13 @@ impl StdioMcpClient {
         })?;
         let service = self.connect().await?;
         let peer = service.peer().clone();
+        let cancel = service.cancellation_token();
         connection.last_generation = generation;
         connection.session = Some(StdioSession {
             generation,
             service,
         });
-        Ok((peer, generation))
+        Ok((peer, generation, cancel))
     }
 
     async fn connect(&self) -> Result<RunningService<RoleClient, ClientConfig>, CoreError> {
@@ -450,7 +481,7 @@ impl McpUpstreamClient for StdioMcpClient {
     fn list_tools(&self) -> BoxFuture<'_, Result<Vec<McpToolDescriptor>, CoreError>> {
         Box::pin(async move {
             let _permit = self.request_permit()?;
-            let (peer, generation) = self.ensure_connected().await?;
+            let (peer, generation, _) = self.ensure_connected().await?;
             let result =
                 tokio::time::timeout(UPSTREAM_REQUEST_TIMEOUT, peer.list_all_tools()).await;
 
@@ -492,18 +523,27 @@ impl McpUpstreamClient for StdioMcpClient {
         &self,
         tool_name: &str,
         arguments: Option<Map<String, Value>>,
+        deadline: Instant,
     ) -> BoxFuture<'_, Result<McpToolInvocationResult, CoreError>> {
         let tool_name = tool_name.to_owned();
         Box::pin(async move {
             let _permit = self.request_permit()?;
-            let (peer, generation) = self.ensure_connected().await?;
+            let (peer, generation, cancel) = timeout_at(deadline, self.ensure_connected())
+                .await
+                .map_err(|_| {
+                CoreError::Runtime("local STDIO MCP connection timed out".to_owned())
+            })??;
+            if Instant::now() >= deadline {
+                return Err(CoreError::Runtime(
+                    "local STDIO MCP call deadline expired before dispatch".to_owned(),
+                ));
+            }
             let mut params = CallToolRequestParams::new(tool_name.clone());
             if let Some(args) = arguments {
                 params = params.with_arguments(args);
             }
 
-            let result =
-                tokio::time::timeout(UPSTREAM_REQUEST_TIMEOUT, peer.call_tool(params)).await;
+            let result = timeout_at(deadline, peer.call_tool(params)).await;
 
             match result {
                 Ok(Ok(call_res)) => Ok(convert_call_result(call_res)),
@@ -517,7 +557,9 @@ impl McpUpstreamClient for StdioMcpClient {
                     ))))
                 }
                 Err(_) => {
-                    self.invalidate(generation).await;
+                    // Mark the connection closed synchronously at the shared deadline.
+                    // The next caller waits for cleanup before starting a new child.
+                    cancel.cancel();
                     Err(CoreError::Runtime(format!(
                         "local STDIO MCP tool '{}' on '{}' timed out",
                         tool_name, self.server_name
@@ -723,6 +765,7 @@ impl ToolRegistry {
         &self,
         descriptor: &McpToolDescriptor,
         arguments: Option<Map<String, Value>>,
+        deadline: Instant,
     ) -> Result<McpToolInvocationResult, CoreError> {
         let client = self
             .client_map
@@ -733,7 +776,9 @@ impl ToolRegistry {
                     descriptor.server_name
                 ))
             })?;
-        client.call_tool(&descriptor.upstream_name, arguments).await
+        client
+            .call_tool(&descriptor.upstream_name, arguments, deadline)
+            .await
     }
 
     /// Cleanly shuts down all registered local MCP clients.
@@ -865,7 +910,7 @@ mod tests {
         };
 
         client.invalidate(1).await;
-        let (peer, generation) = client.ensure_connected().await?;
+        let (peer, generation, _) = client.ensure_connected().await?;
         assert_eq!(generation, 2);
         assert!(!peer.is_transport_closed());
         tokio::join!(client.invalidate(2), client.invalidate(2));

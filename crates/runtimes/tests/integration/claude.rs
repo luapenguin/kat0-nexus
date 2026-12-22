@@ -10,7 +10,9 @@ use kat0_nexus_core::config::{AgentConfig, NexusConfig, RuntimeType};
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
 use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
-use kat0_nexus_core::runtime::{PromptImage, PromptInput, PromptResource, TurnEvent};
+use kat0_nexus_core::runtime::{
+    PromptImage, PromptInput, PromptResource, SessionConfigRequest, TurnEvent,
+};
 use kat0_nexus_core::session::{CacheTokenUsage, RuntimeId, SessionId, TurnId, TurnState};
 use kat0_nexus_runtimes::{AgentRegistry, DiscoveryFailureKind};
 
@@ -82,6 +84,26 @@ async fn claude_catalog_turn_resume_timeout_and_cancellation()
     let native = adapter
         .start_session(&session_id, &cwd, "sonnet", Some("xhigh"), &[], &sandbox)
         .await?;
+    let trusted = NativeSandboxPolicy {
+        workspace_trusted: true,
+        ..sandbox.clone()
+    };
+    let policy_changed = adapter
+        .configure_session(
+            &session_id,
+            &native,
+            SessionConfigRequest {
+                sandbox: Some(&trusted),
+                model_id: "sonnet",
+                reasoning_effort: Some("xhigh"),
+                mode_id: Some("plan"),
+            },
+        )
+        .await;
+    assert!(matches!(
+        policy_changed,
+        Err(CoreError::NativeSessionLost(_))
+    ));
     let input = PromptInput {
         session_id: session_id.clone(),
         workspace_root: cwd.clone(),

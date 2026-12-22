@@ -118,7 +118,7 @@ async fn closing_stdout_without_exiting_fails_the_pending_request() -> TestResul
     let result = client
         .send_request("pending", Value::Null, TIMEOUT, |_, _| {})
         .await;
-    assert!(matches!(result, Err(CoreError::Runtime(message))
+    assert!(matches!(result, Err(CoreError::RuntimeExited(message))
         if message.contains("runtime closed stdout before responding to 'pending'")));
     client.shutdown(GRACE).await;
     Ok(())
@@ -137,7 +137,7 @@ async fn process_exit_fails_the_pending_request_with_redacted_stderr() -> TestRe
     let result = client
         .send_request("pending", Value::Null, TIMEOUT, |_, _| {})
         .await;
-    assert!(matches!(result, Err(CoreError::Runtime(message))
+    assert!(matches!(result, Err(CoreError::RuntimeExited(message))
         if message.contains("crash") && !message.contains(SECRET)));
     client.shutdown(GRACE).await;
     Ok(())
@@ -153,7 +153,7 @@ async fn stderr_tail_redacts_before_discarding_old_bytes() -> TestResult {
     let result = client
         .send_request("pending", Value::Null, TIMEOUT, |_, _| {})
         .await;
-    assert!(matches!(result, Err(CoreError::Runtime(message))
+    assert!(matches!(result, Err(CoreError::RuntimeExited(message))
         if message.contains("diagnostic") && !message.contains("re-value")));
     client.shutdown(GRACE).await;
     Ok(())
@@ -229,7 +229,7 @@ async fn streaming_routes_callbacks_and_notifications_and_ignores_responses() ->
         )
         .await;
     assert!(
-        matches!(eof, Err(CoreError::Runtime(message)) if message.contains("exited while streaming turn"))
+        matches!(eof, Err(CoreError::RuntimeExited(message)) if message.contains("exited while streaming turn"))
     );
     client.shutdown(GRACE).await;
     Ok(())

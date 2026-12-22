@@ -31,7 +31,7 @@ use kat0_nexus_store::AsyncSqliteStore;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
-const PERMISSION_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+use tokio::time::{Instant, timeout_at};
 
 use crate::payload_spill::spill_output;
 use crate::server::{ServerState, TurnLifecycle};
@@ -173,13 +173,15 @@ impl OutboundClientRpc {
 pub(crate) struct AcpMcpPrompter {
     rpc: Arc<OutboundClientRpc>,
     call_seq: AtomicU64,
+    permission_prompt_cap: Duration,
 }
 
 impl AcpMcpPrompter {
-    pub(crate) fn new(rpc: Arc<OutboundClientRpc>) -> Self {
+    pub(crate) fn new(rpc: Arc<OutboundClientRpc>, permission_prompt_cap: Duration) -> Self {
         Self {
             rpc,
             call_seq: AtomicU64::new(1),
+            permission_prompt_cap,
         }
     }
 }
@@ -235,17 +237,23 @@ impl McpPermissionPrompter for AcpMcpPrompter {
                 ))
             })?;
 
-            let raw_resp = match self
-                .rpc
-                .send_request(
-                    "session/request_permission",
-                    params,
-                    PERMISSION_REQUEST_TIMEOUT,
-                )
-                .await
-            {
-                Ok(val) => val,
-                Err(_) => return Ok(McpApprovalOutcome::Deny),
+            let now = Instant::now();
+            let deadline = request
+                .deadline
+                .map_or(now + self.permission_prompt_cap, |deadline| {
+                    deadline.min(now + self.permission_prompt_cap)
+                });
+            if now >= deadline {
+                return Ok(McpApprovalOutcome::Deny);
+            }
+            let Ok(Ok(raw_resp)) = timeout_at(
+                deadline,
+                self.rpc
+                    .send_request("session/request_permission", params, deadline - now),
+            )
+            .await
+            else {
+                return Ok(McpApprovalOutcome::Deny);
             };
 
             let Ok(parsed) = serde_json::from_value::<RequestPermissionResponse>(raw_resp) else {
@@ -327,17 +335,37 @@ impl ToolEventRecorder for AcpMcpEventRecorder {
                 ));
             };
             if let Some(state) = self.state.upgrade() {
-                let sessions = state.sessions.lock().await;
-                if let Some(session) = sessions.get(&identity.session_id)
-                    && session.cwd == identity.workspace_root
-                    && let TurnLifecycle::Running { turn_id } = &session.lifecycle
-                    && let Some(active) = &session.active_turn
-                {
+                let active = {
+                    let sessions = state.sessions.lock().await;
+                    sessions.get(&identity.session_id).and_then(|session| {
+                        if session.cwd == identity.workspace_root
+                            && let TurnLifecycle::Running { turn_id } = &session.lifecycle
+                            && let Some(active) = &session.active_turn
+                        {
+                            return Some((
+                                turn_id.clone(),
+                                active.runtime_id.clone(),
+                                active.model_id.clone(),
+                            ));
+                        }
+                        None
+                    })
+                };
+                if let Some((turn_id, runtime_id, model_id)) = active {
+                    let workspace_trusted = if let Some(manager) = state.permission_manager() {
+                        manager
+                            .native_sandbox_policy(&identity.session_id, &identity.workspace_root)
+                            .await
+                            .workspace_trusted
+                    } else {
+                        false
+                    };
                     return Ok(Some(McpTurnContext {
                         session: identity,
-                        turn_id: turn_id.clone(),
-                        runtime_id: active.runtime_id.clone(),
-                        model_id: active.model_id.clone(),
+                        turn_id,
+                        runtime_id,
+                        model_id,
+                        workspace_trusted,
                     }));
                 }
             }

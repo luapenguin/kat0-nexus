@@ -54,3 +54,12 @@ resultado es inconcluso.
 ```sh
 cargo test --locked -p kat0-nexus-acp --test contracts real_claude_project_permissions_do_not_bypass_host -- --ignored
 ```
+
+
+### Elicitación de herramientas MCP en Codex (v0.2.1)
+
+La respuesta `action` de `mcpServer/elicitation/request` se comprobó con el esquema
+experimental generado por el binario local. Las pruebas deterministas cubren el
+despacho por alias del broker y metadatos de aprobación. Queda pendiente S7,
+la comprobación con una cuenta real de que Codex emite
+`_meta.codex_approval_kind = "mcp_tool_call"` al invocar `nexus_search_tools`.

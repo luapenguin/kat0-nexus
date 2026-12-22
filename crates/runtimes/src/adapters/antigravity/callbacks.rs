@@ -13,6 +13,7 @@ use agent_client_protocol::v1::schema::{
 use kat0_nexus_core::jsonrpc::{
     ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, JsonRpcError,
 };
+use kat0_nexus_core::mcp::is_broker_discovery_tool;
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, OperationKind, PermissionDecision};
 use kat0_nexus_core::runtime::{BoxFuture, MediatedCommandOutput, RuntimeHostMediator};
 use kat0_nexus_core::session::{RuntimeId, SessionId};
@@ -58,6 +59,7 @@ pub(super) struct AcpCallbackContext {
     pub(super) runtime_id: RuntimeId,
     pub(super) mediator: Option<Arc<dyn RuntimeHostMediator>>,
     pub(super) terminals: Arc<Mutex<TerminalCache>>,
+    pub(super) broker_alias: Option<Arc<str>>,
 }
 
 pub(super) fn handle_acp_client_callback(
@@ -117,7 +119,7 @@ async fn handle_permission_callback(
         )
     })?;
 
-    let operations = classify_acp_permission_request(&req);
+    let operations = classify_acp_permission_request(&req, ctx.broker_alias.as_deref());
     let mut decision = if operations.is_empty() {
         PermissionDecision::Deny
     } else {
@@ -328,9 +330,30 @@ async fn handle_terminal_wait_callback(
     Ok(json!({ "exitCode": entry.exit_code }))
 }
 
-fn classify_acp_permission_request(req: &RequestPermissionRequest) -> Vec<OperationKind> {
+fn classify_acp_permission_request(
+    req: &RequestPermissionRequest,
+    broker_alias: Option<&str>,
+) -> Vec<OperationKind> {
     let fields = &req.tool_call.fields;
     let raw_input = fields.raw_input.as_ref();
+
+    if let Some(alias) = broker_alias
+        && matches!(fields.kind, None | Some(ToolKind::Other))
+        && fields.locations.as_ref().is_none_or(Vec::is_empty)
+        && let Some(input) = raw_input
+        && input.get("command").is_none()
+        && input.get("path").is_none()
+        && input["ServerName"] == alias
+        && let Some(tool) = input["ToolName"].as_str()
+        && is_broker_discovery_tool(tool)
+    {
+        return vec![OperationKind::McpTool {
+            server_name: alias.to_owned(),
+            tool_name: tool.to_owned(),
+            sensitive: false,
+            external_resource: false,
+        }];
+    }
 
     // 1. Check explicit command in rawInput or title when kind == Execute.
     if matches!(fields.kind, Some(ToolKind::Execute))
@@ -422,6 +445,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_exact_injected_broker_discovery_is_classified_as_read_only_mcp() {
+        for (server, tool, discovery) in [
+            ("kat0-nexus", "nexus_search_tools", true),
+            ("kat0-nexus", "nexus_describe_tool", true),
+            ("another-server", "nexus_search_tools", false),
+            ("kat0-nexus", "nexus_call_tool", false),
+        ] {
+            let fields = ToolCallUpdateFields::new()
+                .kind(ToolKind::Other)
+                .title(format!("MCP Tool {tool}"))
+                .raw_input(json!({"ServerName": server, "ToolName": tool, "Arguments": {}}));
+            let req = RequestPermissionRequest::new(
+                agent_client_protocol::v1::schema::SessionId::new("s-1"),
+                ToolCallUpdate::new(ToolCallId::new("c-1"), fields),
+                vec![],
+            );
+            let operations = classify_acp_permission_request(&req, Some("kat0-nexus"));
+            assert_eq!(
+                matches!(
+                    operations.as_slice(),
+                    [OperationKind::McpTool {
+                        sensitive: false,
+                        external_resource: false,
+                        ..
+                    }]
+                ),
+                discovery
+            );
+        }
+    }
+
+    #[test]
     fn stage1_acp_classifier_preserves_raw_shell_metachar_strings() {
         let fields = ToolCallUpdateFields::new()
             .title("cargo build > /tmp/pwn")
@@ -436,7 +491,7 @@ mod tests {
                 PermissionOptionKind::AllowOnce,
             )],
         );
-        let operations = classify_acp_permission_request(&req);
+        let operations = classify_acp_permission_request(&req, None);
         assert!(matches!(
             operations.as_slice(),
             [OperationKind::TerminalCommand { command, args }]
@@ -461,7 +516,7 @@ mod tests {
                 ToolCallUpdate::new(ToolCallId::new("c-1"), fields),
                 vec![],
             );
-            let operations = classify_acp_permission_request(&req);
+            let operations = classify_acp_permission_request(&req, None);
             if locations.len() == 1 {
                 assert!(operations.is_empty());
             } else {
@@ -574,6 +629,7 @@ mod tests {
             runtime_id: RuntimeId::new("antigravity")?,
             mediator: Some(Arc::new(AllowAllMediator)),
             terminals: Arc::new(Mutex::new(TerminalCache::default())),
+            broker_alias: None,
         };
         for (params, expected, truncated) in [
             (json!({ "command": "echo" }), "terminal é界", false),
@@ -646,6 +702,7 @@ mod tests {
                 runtime_id: RuntimeId::new("antigravity")?,
                 mediator: Some(Arc::new(AllowAllMediator)),
                 terminals: Arc::new(Mutex::new(TerminalCache::default())),
+                broker_alias: None,
             },
             "session/request_permission".to_owned(),
             serde_json::to_value(&req_only_always)?,
@@ -686,6 +743,7 @@ mod tests {
                 runtime_id: RuntimeId::new("antigravity")?,
                 mediator: Some(Arc::new(AllowAllMediator)),
                 terminals: Arc::new(Mutex::new(TerminalCache::default())),
+                broker_alias: None,
             },
             "session/request_permission".to_owned(),
             serde_json::to_value(&req_both)?,
@@ -721,7 +779,11 @@ mod tests {
                     ToolCallUpdate::new(ToolCallId::new("c-1"), fields),
                     vec![],
                 );
-                assert_eq!(classify_acp_permission_request(&req), expected, "{line}");
+                assert_eq!(
+                    classify_acp_permission_request(&req, None),
+                    expected,
+                    "{line}"
+                );
             }
         }
     }

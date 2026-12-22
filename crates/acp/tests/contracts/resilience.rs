@@ -136,7 +136,7 @@ impl RuntimeAdapter for ResilienceMockAdapter {
         let should_fail = self.fail_next_turn.swap(false, Ordering::SeqCst);
         Box::pin(async move {
             if should_fail {
-                return Err(CoreError::Runtime(
+                return Err(CoreError::RuntimeExited(
                     "simulated mid-turn runtime crash (SIGKILL)".to_owned(),
                 ));
             }
@@ -499,7 +499,21 @@ async fn mid_turn_runtime_crash_unlocks_session_preserves_checkpoint_and_allows_
         }),
     )
     .await?;
-    let crash_resp = read_until_response_id(&mut reader, 3).await?.0;
+    let (crash_resp, crash_updates) = read_until_response_id(&mut reader, 3).await?;
+    assert!(crash_updates.iter().any(|frame| {
+        let update = &frame["params"]["update"];
+        update["sessionUpdate"] == "agent_message_chunk"
+            && update["content"]["text"].as_str().is_some_and(|text| {
+                text.contains("Runtime disconnected") && text.contains("idle timeout is")
+            })
+    }));
+    assert!(
+        !store
+            .list_events_after(sid.clone(), None)
+            .await?
+            .iter()
+            .any(|event| event.content.contains("[kat0-nexus] Runtime disconnected"))
+    );
     assert!(
         crash_resp.get("error").is_some(),
         "expected JSON-RPC error on mid-turn crash"
@@ -912,5 +926,449 @@ done
             );
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_timeout_and_startup_failure_emit_ephemeral_notices_by_client_capability()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct TimeoutMockAdapter {
+        runtime_id: RuntimeId,
+        fail_start_once: AtomicBool,
+        fail_turn_once: AtomicBool,
+        session_seq: AtomicUsize,
+    }
+
+    impl RuntimeAdapter for TimeoutMockAdapter {
+        fn runtime_id(&self) -> &RuntimeId {
+            &self.runtime_id
+        }
+        fn binary_version(&self) -> BoxFuture<'_, Result<String, CoreError>> {
+            Box::pin(async { Ok("timeout-1.0".to_owned()) })
+        }
+        fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
+            Box::pin(async move {
+                Ok(RuntimeCatalog {
+                    runtime_id: self.runtime_id.clone(),
+                    binary_version: "timeout-1.0".to_owned(),
+                    capabilities: RuntimeCapabilities {
+                        load_session: true,
+                        resume_session: true,
+                        reasoning_options: false,
+                        mcp_injection: false,
+                    },
+                    models: vec![ModelDescriptor {
+                        runtime_id: self.runtime_id.clone(),
+                        provider: "OpenAI".to_owned(),
+                        model_id: "gpt-timeout".to_owned(),
+                        display_name: "GPT Timeout".to_owned(),
+                        reasoning_options: Vec::new(),
+                        default_reasoning: None,
+                        context_window_tokens: None,
+                    }],
+                    modes: Vec::new(),
+                    default_mode: None,
+                    discovered_at_ms: 1_700_000_000_000,
+                })
+            })
+        }
+        fn start_session(
+            &self,
+            _: &SessionId,
+            _: &CanonicalWorkspaceRoot,
+            _: &str,
+            _: Option<&str>,
+            _: &[McpServerInjection],
+            _: &NativeSandboxPolicy,
+        ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
+            let fail_start = self.fail_start_once.swap(false, Ordering::SeqCst);
+            let seq = self.session_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            Box::pin(async move {
+                if fail_start {
+                    return Err(CoreError::RuntimeTimedOut(
+                        "startup timed out with raw secret".to_owned(),
+                    ));
+                }
+                Ok(NativeSessionHandle {
+                    runtime_id: self.runtime_id.clone(),
+                    native_session_id: format!("timeout-native-{seq}"),
+                })
+            })
+        }
+        fn run_turn(
+            &self,
+            _: PromptInput,
+            _: TurnEventSink,
+        ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>> {
+            let fail_turn = self.fail_turn_once.swap(false, Ordering::SeqCst);
+            Box::pin(async move {
+                if fail_turn {
+                    return Err(CoreError::RuntimeTimedOut(
+                        "mid-turn timeout with raw detail".to_owned(),
+                    ));
+                }
+                Ok(TurnOutcome {
+                    state: TurnState::Completed,
+                    final_text: "recovered".to_owned(),
+                    real_input_tokens: None,
+                    real_output_tokens: None,
+                    cache_tokens: None,
+                    context_used_tokens: None,
+                    context_window_tokens: None,
+                    error: None,
+                    confirmed_model_id: None,
+                })
+            })
+        }
+        fn cancel_turn(
+            &self,
+            _: &SessionId,
+            _: &NativeSessionHandle,
+        ) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    for (session_notices, fail_start) in [(true, false), (false, true)] {
+        let ws = TempDir::new()?;
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let adapter = Arc::new(TimeoutMockAdapter {
+            runtime_id: RuntimeId::new("codex")?,
+            fail_start_once: AtomicBool::new(fail_start),
+            fail_turn_once: AtomicBool::new(!fail_start),
+            session_seq: AtomicUsize::new(0),
+        });
+        let registry = AgentRegistry::with_adapters(
+            vec![adapter as Arc<dyn RuntimeAdapter>],
+            300,
+            Some(Arc::new(store.clone())),
+        );
+        let mut cfg = NexusConfig::default();
+        cfg.orchestrator.default_agent = "codex".to_owned();
+        cfg.orchestrator.turn_idle_timeout_secs = 240;
+
+        let redactor = SecretRedactor::new();
+        let tracer = WireTracer::new(false, 4096, redactor.clone())?;
+        let server = AcpServer::new(cfg, store.clone(), registry, redactor, tracer);
+        let (mut c2s, s_in) = tokio::io::duplex(256 * 1024);
+        let (s_out, s2c) = tokio::io::duplex(256 * 1024);
+        let srv_task =
+            tokio::spawn(async move { server.serve_io(BufReader::new(s_in), s_out).await });
+        let mut reader = BufReader::new(s2c);
+
+        send_json(
+            &mut c2s,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": 1,
+                    "clientCapabilities": { "session": { "notices": session_notices } }
+                }
+            }),
+        )
+        .await?;
+        let _ = read_until_response_id(&mut reader, 1).await?;
+
+        send_json(
+            &mut c2s,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": { "cwd": ws.path().to_str().ok_or("utf8")?, "mcpServers": [] }
+            }),
+        )
+        .await?;
+        let sid_str = read_until_response_id(&mut reader, 2).await?.0["result"]["sessionId"]
+            .as_str()
+            .ok_or("missing sessionId")?
+            .to_owned();
+        let sid = SessionId::new(&sid_str)?;
+
+        send_json(
+            &mut c2s,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": sid_str,
+                    "prompt": [{"type": "text", "text": "trigger timeout"}]
+                }
+            }),
+        )
+        .await?;
+        let (resp, updates) = read_until_response_id(&mut reader, 3).await?;
+        assert!(resp.get("error").is_some(), "{resp}");
+        if session_notices {
+            assert!(updates.iter().any(|frame| {
+                let update = &frame["params"]["update"];
+                update["sessionUpdate"] == "notice"
+                    && update["title"] == "Runtime timed out"
+                    && update["description"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("idle timeout is 240 seconds"))
+            }));
+        } else {
+            assert!(updates.iter().any(|frame| {
+                let update = &frame["params"]["update"];
+                update["sessionUpdate"] == "agent_message_chunk"
+                    && update["content"]["text"].as_str().is_some_and(|text| {
+                        text.contains("Runtime timed out")
+                            && text.contains("idle timeout is 240 seconds")
+                    })
+            }));
+        }
+        assert!(
+            !store
+                .list_events_after(sid, None)
+                .await?
+                .iter()
+                .any(|event| event.content.contains("Runtime timed out"))
+        );
+
+        drop(c2s);
+        srv_task.await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mid_session_workspace_trust_change_reconstructs_native_session_at_turn_boundary()
+-> Result<(), Box<dyn std::error::Error>> {
+    use kat0_nexus_core::permissions::TrustScope;
+    use kat0_nexus_core::runtime::{ConfirmedSessionConfig, SessionConfigRequest};
+    use kat0_nexus_core::session::RuntimeSessionStatus;
+
+    struct TrustSensitiveAdapter {
+        runtime_id: RuntimeId,
+        session_seq: AtomicUsize,
+        started_trust: StdMutex<Vec<bool>>,
+        current_sandbox: StdMutex<Option<NativeSandboxPolicy>>,
+    }
+
+    impl RuntimeAdapter for TrustSensitiveAdapter {
+        fn runtime_id(&self) -> &RuntimeId {
+            &self.runtime_id
+        }
+        fn binary_version(&self) -> BoxFuture<'_, Result<String, CoreError>> {
+            Box::pin(async { Ok("trust-1.0".to_owned()) })
+        }
+        fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
+            Box::pin(async move {
+                Ok(RuntimeCatalog {
+                    runtime_id: self.runtime_id.clone(),
+                    binary_version: "trust-1.0".to_owned(),
+                    capabilities: RuntimeCapabilities {
+                        load_session: true,
+                        resume_session: true,
+                        reasoning_options: false,
+                        mcp_injection: true,
+                    },
+                    models: vec![ModelDescriptor {
+                        runtime_id: self.runtime_id.clone(),
+                        provider: "Anthropic".to_owned(),
+                        model_id: "claude-sonnet".to_owned(),
+                        display_name: "Claude Sonnet".to_owned(),
+                        reasoning_options: Vec::new(),
+                        default_reasoning: None,
+                        context_window_tokens: None,
+                    }],
+                    modes: Vec::new(),
+                    default_mode: None,
+                    discovered_at_ms: 1_700_000_000_000,
+                })
+            })
+        }
+        fn start_session(
+            &self,
+            _: &SessionId,
+            _: &CanonicalWorkspaceRoot,
+            _: &str,
+            _: Option<&str>,
+            _: &[McpServerInjection],
+            sandbox: &NativeSandboxPolicy,
+        ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
+            if let Ok(mut starts) = self.started_trust.lock() {
+                starts.push(sandbox.workspace_trusted);
+            }
+            if let Ok(mut current) = self.current_sandbox.lock() {
+                *current = Some(sandbox.clone());
+            }
+            let seq = self.session_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            Box::pin(async move {
+                Ok(NativeSessionHandle {
+                    runtime_id: self.runtime_id.clone(),
+                    native_session_id: format!("claude-native-{seq}"),
+                })
+            })
+        }
+        fn configure_session(
+            &self,
+            _: &SessionId,
+            _: &NativeSessionHandle,
+            config: SessionConfigRequest<'_>,
+        ) -> BoxFuture<'_, Result<ConfirmedSessionConfig, CoreError>> {
+            let changed = config.sandbox.is_some_and(|next| {
+                self.current_sandbox
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.clone())
+                    .as_ref()
+                    != Some(next)
+            });
+            let model_id = config.model_id.to_owned();
+            let reasoning = config.reasoning_effort.map(str::to_owned);
+            let mode = config.mode_id.map(str::to_owned);
+            Box::pin(async move {
+                if changed {
+                    return Err(CoreError::NativeSessionLost(
+                        "workspace policy changed".to_owned(),
+                    ));
+                }
+                Ok(ConfirmedSessionConfig {
+                    model_id,
+                    reasoning_effort: reasoning,
+                    confirmed_mode_id: mode,
+                    verified_by_runtime: false,
+                })
+            })
+        }
+        fn run_turn(
+            &self,
+            input: PromptInput,
+            mut sink: TurnEventSink,
+        ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>> {
+            Box::pin(async move {
+                let text = format!("handle={}", input.native_session.native_session_id);
+                sink(TurnEvent::TextDelta(text.clone()));
+                Ok(TurnOutcome {
+                    state: TurnState::Completed,
+                    final_text: text,
+                    real_input_tokens: None,
+                    real_output_tokens: None,
+                    cache_tokens: None,
+                    context_used_tokens: None,
+                    context_window_tokens: None,
+                    error: None,
+                    confirmed_model_id: None,
+                })
+            })
+        }
+        fn cancel_turn(
+            &self,
+            _: &SessionId,
+            _: &NativeSessionHandle,
+        ) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let ws = TempDir::new()?;
+    let root = CanonicalWorkspaceRoot::new(ws.path().canonicalize()?.to_string_lossy())?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let adapter = Arc::new(TrustSensitiveAdapter {
+        runtime_id: RuntimeId::new("claude")?,
+        session_seq: AtomicUsize::new(0),
+        started_trust: StdMutex::new(Vec::new()),
+        current_sandbox: StdMutex::new(None),
+    });
+    let registry = AgentRegistry::with_adapters(
+        vec![Arc::clone(&adapter) as Arc<dyn RuntimeAdapter>],
+        300,
+        Some(Arc::new(store.clone())),
+    );
+    let mut cfg = NexusConfig::default();
+    cfg.orchestrator.default_agent = "claude".to_owned();
+
+    let redactor = SecretRedactor::new();
+    let tracer = WireTracer::new(false, 4096, redactor.clone())?;
+    let server = AcpServer::new(cfg, store.clone(), registry, redactor, tracer);
+    let (mut c2s, s_in) = tokio::io::duplex(256 * 1024);
+    let (s_out, s2c) = tokio::io::duplex(256 * 1024);
+    let srv_task = tokio::spawn(async move { server.serve_io(BufReader::new(s_in), s_out).await });
+    let mut reader = BufReader::new(s2c);
+
+    send_json(
+        &mut c2s,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+    )
+    .await?;
+    let _ = read_until_response_id(&mut reader, 1).await?;
+
+    send_json(
+        &mut c2s,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": { "cwd": ws.path().to_str().ok_or("utf8")?, "mcpServers": [] }
+        }),
+    )
+    .await?;
+    let sid_str = read_until_response_id(&mut reader, 2).await?.0["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+    let sid = SessionId::new(&sid_str)?;
+
+    // Turn 1: workspace is untrusted -> handle #1 starts with workspace_trusted = false.
+    send_json(
+        &mut c2s,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": { "sessionId": sid_str, "prompt": [{"type": "text", "text": "turn 1"}] }
+        }),
+    )
+    .await?;
+    let (resp1, _) = read_until_response_id(&mut reader, 3).await?;
+    assert_eq!(resp1["result"]["stopReason"], "end_turn");
+
+    // Grant persistent trust to the workspace mid-session.
+    store
+        .set_workspace_trust(root, TrustScope::Persistent, 2)
+        .await?;
+
+    // Turn 2: configure_session detects sandbox change -> handle #1 marked Lost, handle #2 starts trusted.
+    send_json(
+        &mut c2s,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/prompt",
+            "params": { "sessionId": sid_str, "prompt": [{"type": "text", "text": "turn 2"}] }
+        }),
+    )
+    .await?;
+    let (resp2, updates2) = read_until_response_id(&mut reader, 4).await?;
+    assert_eq!(resp2["result"]["stopReason"], "end_turn");
+    assert!(updates2.iter().any(|frame| {
+        frame["params"]["update"]["content"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("handle=claude-native-2"))
+    }));
+    let starts = adapter
+        .started_trust
+        .lock()
+        .map_err(|_| "poisoned started_trust")?
+        .clone();
+    assert_eq!(starts, vec![false, true]);
+    let sessions = store.list_runtime_sessions(sid).await?;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].0.native_session_id, "claude-native-2");
+    assert_eq!(sessions[0].1, RuntimeSessionStatus::Active);
+
+    drop(c2s);
+    srv_task.await??;
     Ok(())
 }

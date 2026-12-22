@@ -13,12 +13,12 @@ mod launch;
 mod turn;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex as StdMutex, PoisonError};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
-use kat0_nexus_core::config::{AgentConfig, PayloadLimits};
+use kat0_nexus_core::config::{AgentConfig, McpAccessMode, PayloadLimits};
 use kat0_nexus_core::error::CoreError;
-use kat0_nexus_core::mcp::McpServerInjection;
+use kat0_nexus_core::mcp::{LOCAL_BROKER_SERVER_NAME, McpServerInjection};
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
 use kat0_nexus_core::redaction::WireTracer;
 use kat0_nexus_core::runtime::{
@@ -66,6 +66,8 @@ enum CodexTurn {
 #[derive(Debug, Default)]
 struct CodexControl {
     thread_id: String,
+    sandbox: Option<NativeSandboxPolicy>,
+    broker_alias: Option<Arc<str>>,
     supports_interrupt: bool,
     stdin: Option<ChildStdinHandle>,
     turn: CodexTurn,
@@ -124,6 +126,7 @@ pub(crate) struct CodexAppServerAdapter {
     tracer: WireTracer,
     turn_timeouts: TurnTimeouts,
     blocked_env_vars: Vec<String>,
+    mcp_access_mode: McpAccessMode,
     sessions: SessionSlots<ChildJsonRpcClient, CodexControl>,
 }
 
@@ -143,6 +146,7 @@ impl CodexAppServerAdapter {
             tracer,
             turn_timeouts: TurnTimeouts::new(DEFAULT_TURN_IDLE_TIMEOUT, DEFAULT_TURN_MAX_TIMEOUT),
             blocked_env_vars: Vec::new(),
+            mcp_access_mode: McpAccessMode::LocalBroker,
             sessions: SessionSlots::default(),
         }
     }
@@ -158,6 +162,11 @@ impl CodexAppServerAdapter {
     #[must_use]
     pub fn with_blocked_env_vars(mut self, vars: Vec<String>) -> Self {
         self.blocked_env_vars = vars;
+        self
+    }
+
+    pub(crate) const fn with_mcp_access_mode(mut self, mode: McpAccessMode) -> Self {
+        self.mcp_access_mode = mode;
         self
     }
 
@@ -299,6 +308,14 @@ impl RuntimeAdapter for CodexAppServerAdapter {
         let model = model_id.to_owned();
         let effort = reasoning_effort.map(str::to_owned);
         let injected = mcp_servers.to_vec();
+        let broker_alias = (self.mcp_access_mode == McpAccessMode::LocalBroker)
+            .then(|| {
+                injected
+                    .iter()
+                    .find(|server| server.name() == LOCAL_BROKER_SERVER_NAME)
+                    .map(|server| Arc::from(launch::sanitize_codex_key(server.name())))
+            })
+            .flatten();
         let sandbox = sandbox.clone();
         let logical_id = logical_session_id.clone();
         Box::pin(async move {
@@ -344,6 +361,8 @@ impl RuntimeAdapter for CodexAppServerAdapter {
 
                     *slot.control.lock().unwrap_or_else(PoisonError::into_inner) = CodexControl {
                         thread_id: native_id.clone(),
+                        sandbox: Some(sandbox),
+                        broker_alias,
                         supports_interrupt,
                         stdin: Some(client.stdin_handle()),
                         turn: CodexTurn::Idle,
@@ -375,12 +394,21 @@ impl RuntimeAdapter for CodexAppServerAdapter {
         let confirmed_mode_id = config.mode_id.map(str::to_owned);
         let slot = self.sessions.get(logical_session_id);
         let thread_id = native_session.native_session_id.clone();
+        let sandbox = config.sandbox.cloned();
         Box::pin(async move {
             let slot = slot?;
             let control = slot.control.lock().unwrap_or_else(PoisonError::into_inner);
             if control.stdin.is_none() || control.thread_id != thread_id {
                 return Err(CoreError::NativeSessionLost(
                     "Codex thread has no local subprocess".to_owned(),
+                ));
+            }
+            if sandbox
+                .as_ref()
+                .is_some_and(|sandbox| Some(sandbox) != control.sandbox.as_ref())
+            {
+                return Err(CoreError::NativeSessionLost(
+                    "Codex workspace policy changed".to_owned(),
                 ));
             }
             Ok(ConfirmedSessionConfig {
@@ -404,7 +432,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                 let client = guard.as_mut().ok_or_else(|| {
                     CoreError::NativeSessionLost("Codex subprocess is unavailable".to_owned())
                 })?;
-                {
+                let broker_alias = {
                     let mut control = slot.control.lock().unwrap_or_else(PoisonError::into_inner);
                     if control.thread_id != input.native_session.native_session_id {
                         return Err(CoreError::NativeSessionLost(
@@ -412,7 +440,8 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                         ));
                     }
                     control.turn = CodexTurn::Starting;
-                }
+                    control.broker_alias.clone()
+                };
                 let _reset_turn = ResetTurn(&slot.control);
 
                 let params = build_codex_turn_start_params(
@@ -457,6 +486,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                             let workspace_root = workspace_root.clone();
                             let runtime_id = runtime_id.clone();
                             let mediator = mediator.clone();
+                            let broker_alias = broker_alias.clone();
                             move |req_method, req_params| {
                                 callback_started_ref.store(true, Ordering::Relaxed);
                                 handle_codex_server_request(
@@ -464,6 +494,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                                     workspace_root.clone(),
                                     runtime_id.clone(),
                                     mediator.clone(),
+                                    broker_alias.clone(),
                                     req_method,
                                     req_params,
                                 )
@@ -567,6 +598,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                                         workspace_root.clone(),
                                         runtime_id.clone(),
                                         mediator.clone(),
+                                        broker_alias.clone(),
                                         req_method,
                                         req_params,
                                     )

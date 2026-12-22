@@ -828,6 +828,23 @@ fn shell_strings_with_trailing_slash_respect_read_only_profile_and_rules()
 }
 
 #[test]
+fn multiline_heredoc_never_matches_an_exec_allow_rule() -> Result<(), Box<dyn std::error::Error>> {
+    let mut permissions = PermissionsConfig::default();
+    permissions
+        .rules
+        .allow
+        .push(crate::rules::PermissionRule::Exec {
+            id: Some("allow-cat".to_owned()),
+            program: "cat".to_owned(),
+            arg_patterns: vec!["**".to_owned()],
+        });
+    let evaluation = evaluate_trusted(permissions, "cat <<EOF\n\thello\nEOF", &[])?;
+    assert_eq!(evaluation.decision, PermissionDecision::Ask);
+    assert!(evaluation.matched_rule.is_none());
+    Ok(())
+}
+
+#[test]
 fn command_lines_are_tokenized_only_without_shell_metacharacters() {
     let parse = |line: &str, args: &[&str]| match OperationKind::from_command_line(
         line,

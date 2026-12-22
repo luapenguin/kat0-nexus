@@ -16,9 +16,10 @@ use kat0_nexus_core::runtime::{BoxFuture, MediatedCommandOutput, RuntimeHostMedi
 use kat0_nexus_core::session::{RuntimeId, SessionId};
 use kat0_nexus_core::time::now_epoch_ms;
 use kat0_nexus_core::unicode::{
-    UnicodeAuditReport, audit_segments_for_confusables, audit_text_for_confusables,
+    UnicodeAuditReport, audit_command_segments_for_confusables, audit_segments_for_confusables,
+    audit_text_for_confusables,
 };
-use kat0_nexus_runtimes::{DEFAULT_COMMAND_TIMEOUT, WorkspaceSandbox};
+use kat0_nexus_runtimes::WorkspaceSandbox;
 use serde_json::Value;
 
 use crate::redaction::redact_async;
@@ -231,7 +232,7 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                 terminal_id: &terminal_id,
                 command: &command,
                 args: &args,
-                timeout: DEFAULT_COMMAND_TIMEOUT,
+                timeout: self.command_timeout,
                 max_output_bytes,
                 suffix_only: output_byte_limit.is_some(),
                 redactor: &redactor,
@@ -806,7 +807,7 @@ fn audit_operation_for_confusables(operation: &OperationKind) -> UnicodeAuditRep
         OperationKind::FilesystemRead { path } | OperationKind::FilesystemWrite { path } => {
             audit_text_for_confusables(path)
         }
-        OperationKind::TerminalCommand { command, args } => audit_segments_for_confusables(
+        OperationKind::TerminalCommand { command, args } => audit_command_segments_for_confusables(
             std::iter::once(command.as_str()).chain(args.iter().map(String::as_str)),
         ),
         OperationKind::NetworkAccess { target } => audit_text_for_confusables(target),

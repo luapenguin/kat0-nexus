@@ -3,6 +3,8 @@
 //! Synchronous ACP `initialize`, `auth/status`, `session/new`, `session/load`,
 //! and forwarded MCP notification handlers.
 
+mod images;
+
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -407,6 +409,7 @@ async fn replay_persisted_events(
     out_tx: &mpsc::Sender<Value>,
     session_id: &SessionId,
     events: Vec<SessionEvent>,
+    images: &mut images::ImageReplayBudget,
 ) {
     let label_redactor = state
         .config
@@ -415,9 +418,20 @@ async fn replay_persisted_events(
         .then(|| state.redactor.snapshot());
     for event in events {
         let update = match event.kind {
-            EventKind::UserPrompt => Some(SessionUpdate::UserMessageChunk(ContentChunk::new(
-                ContentBlock::Text(TextContent::new(event.content)),
-            ))),
+            EventKind::UserPrompt => {
+                for block in images.blocks(state, session_id, event.content).await {
+                    if !emit_replayed_update(
+                        out_tx,
+                        session_id,
+                        SessionUpdate::UserMessageChunk(ContentChunk::new(block)),
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                }
+                None
+            }
             EventKind::AssistantMessage => {
                 let mut text = event.content;
                 if let Some(redactor) = &label_redactor
@@ -435,15 +449,27 @@ async fn replay_persisted_events(
             }
             _ => None,
         };
-        if let Some(update) = update {
-            let notif = SessionNotification::new(AcpSessionId::new(session_id.as_str()), update);
-            if let Ok(notif_val) = serde_json::to_value(&notif) {
-                let _ = out_tx
-                    .send(build_notification("session/update", notif_val))
-                    .await;
-            }
+        if let Some(update) = update
+            && !emit_replayed_update(out_tx, session_id, update).await
+        {
+            return;
         }
     }
+}
+
+async fn emit_replayed_update(
+    out_tx: &mpsc::Sender<Value>,
+    session_id: &SessionId,
+    update: SessionUpdate,
+) -> bool {
+    let notification = SessionNotification::new(AcpSessionId::new(session_id.as_str()), update);
+    if let Ok(value) = serde_json::to_value(notification) {
+        return out_tx
+            .send(build_notification("session/update", value))
+            .await
+            .is_ok();
+    }
+    true
 }
 
 pub(super) async fn handle_session_load(
@@ -491,12 +517,13 @@ pub(super) async fn handle_session_load(
         .event_pages(session_id.clone(), None)
         .await
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
+    let mut images = images::ImageReplayBudget::default();
     while let Some(events) = pages
         .next_page()
         .await
         .map_err(|err| core_to_rpc(&err, &state.redactor))?
     {
-        replay_persisted_events(state, &catalog, out_tx, &session_id, events).await;
+        replay_persisted_events(state, &catalog, out_tx, &session_id, events, &mut images).await;
     }
 
     let persisted_runtime_sessions = state

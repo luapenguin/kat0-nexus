@@ -61,6 +61,7 @@ impl McpUpstreamClient for FakeUpstream {
         &self,
         tool_name: &str,
         arguments: Option<Map<String, Value>>,
+        _deadline: tokio::time::Instant,
     ) -> BoxFuture<'_, Result<McpToolInvocationResult, CoreError>> {
         let name = self.name.clone();
         let tool = tool_name.to_owned();
@@ -208,6 +209,7 @@ async fn local_http_broker_enforces_auth_policy_ask_escalation_redaction_and_rev
     let service = McpBrokerService::new(
         registry,
         McpBrokerServiceConfig {
+            broker_budget: kat0_nexus_core::timeouts::BROKER_CEILING,
             discovery_mode: ToolDiscoveryMode::Progressive,
             permissions: McpPermissions::default(),
             read_only: false,
@@ -402,6 +404,7 @@ async fn builtin_session_recall_and_resolve_payload_ref_enforce_isolation_and_re
     let service = McpBrokerService::new(
         ToolRegistry::new(Vec::new()),
         McpBrokerServiceConfig {
+            broker_budget: kat0_nexus_core::timeouts::BROKER_CEILING,
             discovery_mode: ToolDiscoveryMode::Progressive,
             permissions: McpPermissions::default(),
             read_only: false,
@@ -693,6 +696,7 @@ async fn stage2_broker_per_session_isolation_origin_body_limit_qualified_grants_
     let service = McpBrokerService::new(
         registry,
         McpBrokerServiceConfig {
+            broker_budget: kat0_nexus_core::timeouts::BROKER_CEILING,
             discovery_mode: ToolDiscoveryMode::Progressive,
             permissions: McpPermissions::default(),
             read_only: false,
@@ -994,6 +998,7 @@ async fn tool_catalog_serialization_is_independent_of_registration_order()
         let service = McpBrokerService::new(
             registry,
             McpBrokerServiceConfig {
+                broker_budget: kat0_nexus_core::timeouts::BROKER_CEILING,
                 discovery_mode: ToolDiscoveryMode::Direct,
                 permissions: McpPermissions::default(),
                 read_only: true,
@@ -1046,6 +1051,7 @@ async fn large_tool_result_without_confirmed_spill_is_bounded_and_inline()
     let service = McpBrokerService::new(
         registry,
         McpBrokerServiceConfig {
+            broker_budget: kat0_nexus_core::timeouts::BROKER_CEILING,
             discovery_mode: ToolDiscoveryMode::Direct,
             permissions: McpPermissions::default(),
             read_only: false,
@@ -1097,5 +1103,137 @@ async fn large_tool_result_without_confirmed_spill_is_bounded_and_inline()
     drop(entries);
     client.cancel().await?;
     server.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn broker_deadline_includes_approval_and_completes_the_call_sse_body()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Duration;
+    use tokio::time::{Instant, sleep, timeout};
+
+    #[derive(Default)]
+    struct SlowCall {
+        approval_deadline: Mutex<Option<Instant>>,
+        call_deadline: Mutex<Option<Instant>>,
+        calls: AtomicUsize,
+    }
+
+    impl McpPermissionPrompter for SlowCall {
+        fn request_approval(
+            &self,
+            request: McpApprovalRequest,
+        ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>> {
+            Box::pin(async move {
+                *self.approval_deadline.lock().await = request.deadline;
+                sleep(Duration::from_millis(40)).await;
+                Ok(McpApprovalOutcome::AllowOnce)
+            })
+        }
+    }
+
+    impl McpUpstreamClient for SlowCall {
+        fn server_name(&self) -> &str {
+            "slow_upstream"
+        }
+
+        fn list_tools(&self) -> BoxFuture<'_, Result<Vec<McpToolDescriptor>, CoreError>> {
+            Box::pin(async {
+                Ok(vec![McpToolDescriptor {
+                    server_name: "slow_upstream".to_owned(),
+                    name: "slow_tool".to_owned(),
+                    upstream_name: "slow_tool".to_owned(),
+                    description: None,
+                    input_schema: json!({"type": "object"}),
+                    sensitive: false,
+                    external_resource: false,
+                }])
+            })
+        }
+
+        fn call_tool(
+            &self,
+            _: &str,
+            _: Option<Map<String, Value>>,
+            deadline: Instant,
+        ) -> BoxFuture<'_, Result<McpToolInvocationResult, CoreError>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                *self.call_deadline.lock().await = Some(deadline);
+                std::future::pending().await
+            })
+        }
+    }
+
+    let slow = Arc::new(SlowCall::default());
+    let registry = ToolRegistry::new(vec![slow.clone()]);
+    assert!(registry.refresh().await.is_empty());
+    let service = McpBrokerService::new(
+        registry,
+        McpBrokerServiceConfig {
+            broker_budget: Duration::from_millis(250),
+            discovery_mode: ToolDiscoveryMode::Direct,
+            permissions: McpPermissions::default(),
+            read_only: false,
+            limits: PayloadLimits::default(),
+        },
+        SharedRedactor::default(),
+        None,
+        None,
+        slow.clone(),
+        Arc::new(NoopToolEventRecorder),
+    );
+    let mut broker =
+        LocalHttpBroker::start(BrokerBindTarget::ephemeral_loopback(), true, service).await?;
+    let token = broker
+        .session_token()
+        .ok_or("missing broker token")?
+        .expose_secret();
+    let http = reqwest::Client::new();
+    let post = |body: Value| {
+        http.post(broker.endpoint_url())
+            .bearer_auth(token)
+            .header("accept", "application/json, text/event-stream")
+            .json(&body)
+    };
+    let initialize = post(json!({
+        "jsonrpc":"2.0", "id":0, "method":"initialize",
+        "params":{"protocolVersion":"2025-03-26","capabilities":{},
+                  "clientInfo":{"name":"test","version":"1"}}
+    }))
+    .send()
+    .await?
+    .error_for_status()?;
+    let session = initialize
+        .headers()
+        .get("mcp-session-id")
+        .ok_or("missing MCP session")?
+        .clone();
+    timeout(Duration::from_secs(2), initialize.bytes()).await??;
+    post(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+        .header("mcp-session-id", &session)
+        .send()
+        .await?
+        .error_for_status()?;
+
+    let response = post(json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow_tool"}
+    }))
+    .header("mcp-session-id", &session)
+    .send()
+    .await?
+    .error_for_status()?;
+    assert!(
+        response.headers()["content-type"]
+            .to_str()?
+            .starts_with("text/event-stream")
+    );
+    let body = timeout(Duration::from_secs(2), response.text()).await??;
+    assert!(body.contains("exceeded the broker deadline"), "{body}");
+    assert_eq!(slow.calls.load(Ordering::SeqCst), 1);
+    let approval = *slow.approval_deadline.lock().await;
+    assert!(approval.is_some());
+    assert_eq!(*slow.call_deadline.lock().await, approval);
+    broker.shutdown().await;
     Ok(())
 }

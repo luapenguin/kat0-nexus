@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use kat0_nexus_core::mcp::is_broker_discovery_tool;
 use kat0_nexus_core::permissions::{OperationKind, PermissionDecision, is_public_network_url};
 use kat0_nexus_core::runtime::PromptInput;
 use serde_json::Value;
@@ -54,7 +55,9 @@ pub(super) async fn respond(
         let Some(peer) = native.mcp.peer(server) else {
             return deny();
         };
-        if peer.session_broker && native.sandbox.workspace_trusted {
+        if peer.session_broker
+            && (native.sandbox.workspace_trusted || is_broker_discovery_tool(tool))
+        {
             return wire::allow(id, input);
         }
         if read_only {
@@ -262,5 +265,173 @@ mod tests {
                 args: vec!["--color=off".into()],
             }),
         );
+    }
+
+    #[tokio::test]
+    async fn untrusted_claude_allows_only_broker_discovery_and_denies_other_mcp_calls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use kat0_nexus_core::config::{
+            McpAccessMode, NexusConfig, PayloadLimits, PermissionsConfig,
+        };
+        use kat0_nexus_core::error::CoreError;
+        use kat0_nexus_core::mcp::{LOCAL_BROKER_SERVER_NAME, McpServerInjection};
+        use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+        use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
+        use kat0_nexus_core::runtime::{
+            BoxFuture, MediatedCommandOutput, NativeSessionHandle, RuntimeHostMediator,
+        };
+        use kat0_nexus_core::session::{RuntimeId, SessionId, TurnId};
+
+        struct CountingMediator(AtomicUsize);
+        impl RuntimeHostMediator for CountingMediator {
+            fn authorize_operation(
+                &self,
+                _: SessionId,
+                _: CanonicalWorkspaceRoot,
+                _: RuntimeId,
+                _: OperationKind,
+                _: PermissionDecision,
+            ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(PermissionDecision::Allow) })
+            }
+            fn read_file(
+                &self,
+                _: SessionId,
+                _: CanonicalWorkspaceRoot,
+                _: RuntimeId,
+                _: String,
+            ) -> BoxFuture<'_, Result<String, CoreError>> {
+                Box::pin(async { Ok(String::new()) })
+            }
+            fn write_file(
+                &self,
+                _: SessionId,
+                _: CanonicalWorkspaceRoot,
+                _: RuntimeId,
+                _: String,
+                _: String,
+            ) -> BoxFuture<'_, Result<(), CoreError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn run_command(
+                &self,
+                _: SessionId,
+                _: CanonicalWorkspaceRoot,
+                _: RuntimeId,
+                _: String,
+                _: Vec<String>,
+                _: Option<usize>,
+            ) -> BoxFuture<'_, Result<MediatedCommandOutput, CoreError>> {
+                Box::pin(async {
+                    Ok(MediatedCommandOutput {
+                        output: String::new(),
+                        exit_code: Some(0),
+                        truncated: false,
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let cwd = CanonicalWorkspaceRoot::new(dir.path().canonicalize()?.to_string_lossy())?;
+        let claude_cfg = NexusConfig::default()
+            .agents
+            .remove("claude")
+            .ok_or("missing default claude agent")?;
+        let adapter = ClaudeCodeAdapter::new(
+            RuntimeId::new("claude")?,
+            claude_cfg,
+            PayloadLimits::default(),
+            WireTracer::new(false, 4_096, SecretRedactor::new())?,
+            crate::jsonrpc::TurnTimeouts::new(Duration::from_secs(30), Duration::from_secs(60)),
+            super::super::ClaudeLaunchOptions {
+                blocked_env_vars: Vec::new(),
+                config_override: None,
+                mcp_mode: McpAccessMode::LocalBroker,
+            },
+        );
+        let mcp = Arc::new(super::super::mcp::SessionMcp::new(
+            &[
+                McpServerInjection::LoopbackHttp {
+                    name: LOCAL_BROKER_SERVER_NAME.to_owned(),
+                    url: "http://127.0.0.1:41001/mcp".to_owned(),
+                    ephemeral_session_token: Some("synthetic-broker-token".into()),
+                },
+                McpServerInjection::LoopbackHttp {
+                    name: "other-mcp".to_owned(),
+                    url: "http://127.0.0.1:41002/mcp".to_owned(),
+                    ephemeral_session_token: Some("synthetic-other-token".into()),
+                },
+            ],
+            McpAccessMode::LocalBroker,
+        )?);
+        let mediator = Arc::new(CountingMediator(AtomicUsize::new(0)));
+        let prompt = PromptInput {
+            session_id: SessionId::new("claude-mcp-untrusted")?,
+            workspace_root: cwd.clone(),
+            turn_id: TurnId::new("t-1")?,
+            native_session: NativeSessionHandle {
+                runtime_id: RuntimeId::new("claude")?,
+                native_session_id: "claude-native-1".to_owned(),
+            },
+            model_id: "sonnet".to_owned(),
+            reasoning_effort: None,
+            mode_id: None,
+            handoff_context: None,
+            prompt: "list tools".to_owned(),
+            images: Arc::from([]),
+            embedded_resources: Arc::from([]),
+            host_mediator: Some(mediator.clone()),
+            traceparent: None,
+        };
+        let mut native = NativeSession {
+            id: "claude-native-1".to_owned(),
+            cwd,
+            sandbox: NativeSandboxPolicy::from_config(&PermissionsConfig::default(), false),
+            mcp,
+            confirmed: false,
+            invalid: false,
+        };
+        let req = |tool_name: &str| {
+            json!({
+                "subtype": "can_use_tool",
+                "tool_name": tool_name,
+                "input": {},
+                "agent_id": null,
+                "parent_tool_use_id": null,
+            })
+        };
+
+        for (tool_name, expected_behavior) in [
+            ("mcp__kat0-nexus__nexus_search_tools", "allow"),
+            ("mcp__kat0-nexus__nexus_describe_tool", "allow"),
+            ("mcp__kat0-nexus__nexus_call_tool", "deny"),
+            ("mcp__other-mcp__nexus_search_tools", "deny"),
+        ] {
+            let reply = respond(&adapter, &native, &prompt, "req-1", &req(tool_name), false).await;
+            assert_eq!(
+                reply["response"]["response"]["behavior"], expected_behavior,
+                "unexpected behavior for untrusted {tool_name}: {reply}"
+            );
+        }
+        assert_eq!(mediator.0.load(Ordering::SeqCst), 0);
+
+        native.sandbox.workspace_trusted = true;
+        let reply = respond(
+            &adapter,
+            &native,
+            &prompt,
+            "req-2",
+            &req("mcp__kat0-nexus__nexus_call_tool"),
+            false,
+        )
+        .await;
+        assert_eq!(reply["response"]["response"]["behavior"], "allow");
+        Ok(())
     }
 }

@@ -92,6 +92,12 @@ pub(super) async fn run(
             let initialization = child.control("init", wire::Request::Initialize, deadline()).await
                 .map_err(|e| match e {
                     CoreError::Runtime(detail) => events::classify_error(adapter, "", vec![detail], None),
+                    CoreError::RuntimeExited(detail) => {
+                        match events::classify_error(adapter, "", vec![detail], None) {
+                            CoreError::Runtime(detail) => CoreError::RuntimeExited(detail),
+                            typed => typed,
+                        }
+                    }
                     typed => typed,
                 })?;
             let bash_sandboxed = initialization.is_some_and(|value| value["sandbox_enabled"] == true);

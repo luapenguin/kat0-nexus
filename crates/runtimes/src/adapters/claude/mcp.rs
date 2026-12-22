@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use kat0_nexus_core::config::McpAccessMode;
 use kat0_nexus_core::error::CoreError;
-use kat0_nexus_core::mcp::{McpServerInjection, validate_local_http_url};
+use kat0_nexus_core::mcp::{LOCAL_BROKER_SERVER_NAME, McpServerInjection, validate_local_http_url};
 use kat0_nexus_core::redaction::{EphemeralRedaction, SharedRedactor};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
@@ -110,7 +110,9 @@ impl SessionMcp {
             };
             let peer = Peer {
                 name: name.to_owned(),
-                session_broker: mode == McpAccessMode::LocalBroker && token.is_some(),
+                session_broker: mode == McpAccessMode::LocalBroker
+                    && name == LOCAL_BROKER_SERVER_NAME
+                    && token.is_some(),
                 config,
                 token,
             };
@@ -166,7 +168,7 @@ mod tests {
     fn only_local_broker_mode_skips_the_second_prompt_and_secret_stays_out_of_json()
     -> Result<(), CoreError> {
         let upstream = McpServerInjection::LoopbackHttp {
-            name: "scoped".into(),
+            name: LOCAL_BROKER_SERVER_NAME.into(),
             url: "http://127.0.0.1:32101/mcp".into(),
             ephemeral_session_token: Some("synthetic-session-secret".into()),
         };
@@ -183,13 +185,14 @@ mod tests {
             let mcp = SessionMcp::new(&[upstream.clone(), stdio.clone()], mode)?;
             let config = mcp.config();
             assert_eq!(
-                config["mcpServers"]["scoped"]["headers"]["Authorization"],
+                config["mcpServers"][LOCAL_BROKER_SERVER_NAME]["headers"]["Authorization"],
                 "Bearer ${KAT0_NEXUS_MCP_SESSION_TOKEN_0}"
             );
             assert!(!config.to_string().contains("synthetic-session-secret"));
             assert!(mcp.peer("stdio").is_none());
             assert_eq!(
-                mcp.peer("scoped").map(|peer| peer.session_broker),
+                mcp.peer(LOCAL_BROKER_SERVER_NAME)
+                    .map(|peer| peer.session_broker),
                 Some(bypass)
             );
             let redactor = SharedRedactor::default();

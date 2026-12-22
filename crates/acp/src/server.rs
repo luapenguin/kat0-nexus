@@ -248,7 +248,12 @@ impl AcpServer {
             self.state.config.limits,
             self.state.redactor.clone(),
         ));
+        let timeouts = kat0_nexus_core::timeouts::derive_timeouts(
+            Duration::from_secs(self.state.config.orchestrator.turn_idle_timeout_secs),
+            Duration::from_secs(self.state.config.orchestrator.turn_max_timeout_secs),
+        );
         let permission_manager = Arc::new(WorkspacePermissionManager::new(PermissionManagerInit {
+            command_timeout: timeouts.command_timeout,
             permissions_cfg: self.state.config.permissions.clone(),
             credential_roots: self.state.credential_roots.clone(),
             workspace_cfg: self.state.config.workspace.clone(),
@@ -261,7 +266,10 @@ impl AcpServer {
             elicitation_broker: Arc::clone(&elicitation_broker),
         }));
 
-        let prompter = Arc::new(AcpMcpPrompter::new(Arc::clone(&outbound_rpc)));
+        let prompter = Arc::new(AcpMcpPrompter::new(
+            Arc::clone(&outbound_rpc),
+            timeouts.permission_prompt_cap,
+        ));
         let recorder = Arc::new(AcpMcpEventRecorder::new(
             self.state.store.clone(),
             self.state.redactor.clone(),
