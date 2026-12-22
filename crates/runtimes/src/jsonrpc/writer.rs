@@ -53,7 +53,7 @@ where
 #[derive(Debug, Clone)]
 pub(crate) struct ChildStdinHandle {
     channel: &'static str,
-    stdin: Arc<Mutex<ChildStdin>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     limits: PayloadLimits,
     tracer: WireTracer,
 }
@@ -68,10 +68,15 @@ impl ChildStdinHandle {
     ) -> Self {
         Self {
             channel,
-            stdin: Arc::new(Mutex::new(stdin)),
+            stdin: Arc::new(Mutex::new(Some(stdin))),
             limits,
             tracer,
         }
+    }
+
+    /// Closes the underlying child `stdin` pipe so subsequent writes fail immediately.
+    pub(crate) async fn close(&self) {
+        self.stdin.lock().await.take();
     }
 
     /// Writes a single JSON-RPC notification frame immediately to child `stdin`.
@@ -85,7 +90,13 @@ impl ChildStdinHandle {
 
     /// Serializes writes from all handles sharing this pipe.
     pub(crate) async fn write_frame(&self, frame: &Value) -> Result<(), CoreError> {
-        let mut stdin = self.stdin.lock().await;
-        write_bounded_frame(&mut *stdin, frame, self.channel, self.limits, &self.tracer).await
+        let mut guard = self.stdin.lock().await;
+        let Some(stdin) = guard.as_mut() else {
+            return Err(CoreError::Runtime(format!(
+                "I/O error writing JSON-RPC frame: '{}' stdin is closed",
+                self.channel
+            )));
+        };
+        write_bounded_frame(stdin, frame, self.channel, self.limits, &self.tracer).await
     }
 }
