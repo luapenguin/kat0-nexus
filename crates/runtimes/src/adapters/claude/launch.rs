@@ -349,12 +349,11 @@ impl<'a> Child<'a> {
                     request,
                 } => {
                     let response = if let Some((mcp, input)) = sdk {
-                        timeout_at(
+                        self.host_callback(
                             deadline,
                             mcp.sdk_response(input, &request_id, &request, false),
                         )
-                        .await
-                        .map_err(|_| Self::timed_out())?
+                        .await?
                     } else {
                         wire::deny(&request_id, &request)
                     };
@@ -376,6 +375,20 @@ impl<'a> Child<'a> {
                 }
                 _ => {}
             }
+        }
+    }
+
+    pub(super) async fn host_callback<T>(
+        &mut self,
+        deadline: Instant,
+        callback: impl Future<Output = T>,
+    ) -> Result<T, CoreError> {
+        tokio::select! {
+            biased;
+            _ = self.process.wait_for_exit() => Err(CoreError::RuntimeExited(
+                "Claude runtime exited during a host callback".to_owned(),
+            )),
+            result = timeout_at(deadline, callback) => result.map_err(|_| Self::timed_out()),
         }
     }
 
@@ -716,6 +729,58 @@ mod tests {
             extra_200k,
             vec![("CLAUDE_CODE_DISABLE_1M_CONTEXT".to_owned(), "1".to_owned())]
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_callback_aborts_immediately_when_claude_child_exits() -> Result<(), CoreError> {
+        use kat0_nexus_core::config::{AgentConfig, PayloadLimits, RuntimeType};
+        use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
+        use kat0_nexus_core::session::RuntimeId;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().map_err(|e| CoreError::Runtime(e.to_string()))?;
+        let script = dir.path().join("fake-claude.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 0.05\nexit 1\n")
+            .map_err(|e| CoreError::Runtime(e.to_string()))?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| CoreError::Runtime(e.to_string()))?;
+
+        let adapter = ClaudeCodeAdapter::new(
+            RuntimeId::new("claude")?,
+            AgentConfig {
+                enabled: true,
+                runtime_type: RuntimeType::ClaudeCode,
+                command: script.to_string_lossy().into_owned(),
+                args: Vec::new(),
+                discover_models: false,
+            },
+            PayloadLimits::default(),
+            WireTracer::new(false, 512, SecretRedactor::default())?,
+            crate::jsonrpc::TurnTimeouts::new(Duration::from_secs(5), Duration::from_secs(10)),
+            super::super::ClaudeLaunchOptions {
+                blocked_env_vars: Vec::new(),
+                config_override: None,
+                mcp_mode: kat0_nexus_core::config::McpAccessMode::LocalBroker,
+                use_sdk_broker: false,
+            },
+        );
+        let mut child = Child::spawn(
+            &adapter,
+            None,
+            None,
+            &super::super::mcp::SessionMcp::default(),
+        )
+        .await?;
+        let outcome = child
+            .host_callback(
+                Instant::now() + Duration::from_secs(10),
+                std::future::pending::<()>(),
+            )
+            .await;
+        assert!(matches!(outcome, Err(CoreError::RuntimeExited(_))));
+        child.shutdown().await;
         Ok(())
     }
 }

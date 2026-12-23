@@ -208,7 +208,7 @@ impl ServerState {
         }
     }
 
-    pub(super) fn set_services(&self, services: Arc<Services>) {
+    pub(crate) fn set_services(&self, services: Arc<Services>) {
         *self
             .services
             .write()

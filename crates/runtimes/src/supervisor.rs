@@ -80,6 +80,11 @@ pub(crate) struct ManagedProcess {
 }
 
 impl ManagedProcess {
+    /// Waits for child exit during a host callback while stdout is not being read.
+    pub(crate) async fn wait_for_exit(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child.wait().await
+    }
+
     /// Spawns `program` with separated `args` (never via a shell) inside its
     /// own Unix process group using `AllowlistOnly` env policy (test helper).
     #[cfg(test)]

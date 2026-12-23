@@ -2938,3 +2938,316 @@ async fn stage4_file_activity_persists_antigravity_kinds_and_degrades_on_store_e
     client.close_and_join().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn e1_policy_hard_denials_preserve_blocked_without_asking_notice() -> TestResult<()> {
+    let workspace = TempDir::new()?;
+    let canonical_ws = workspace.path().canonicalize()?;
+    std::fs::create_dir_all(canonical_ws.join(".git"))?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    store
+        .set_workspace_trust(
+            CanonicalWorkspaceRoot::new(canonical_ws.to_string_lossy())?,
+            TrustScope::Persistent,
+            1,
+        )
+        .await?;
+    let (codex, agy) = build_multi_runtime_adapters()?;
+    let mut cfg = NexusConfig::default();
+    cfg.orchestrator.default_agent = "codex".to_owned();
+    cfg.mcp.enabled = false;
+    let server = build_test_server(
+        cfg,
+        store,
+        vec![codex.clone(), agy],
+        SecretRedactor::new(),
+        false,
+    )
+    .await?;
+
+    let dialogs = Arc::new(AtomicUsize::new(0));
+    let dialogs_cb = Arc::clone(&dialogs);
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1)
+        .with_server_request_responder(Box::new(move |method, _params| {
+            if method == "session/request_permission" {
+                dialogs_cb.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(json!({ "outcome": { "outcome": "cancelled" } }))
+        }));
+    client.initialize().await?;
+
+    let created = client.session_new(&canonical_ws, json!([])).await?;
+    let session_id = created["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+
+    // 1. Hard-denied command (`sudo`) must never ask and must preserve "Operation blocked without asking".
+    codex.set_mediated_command(Some((
+        "sudo".to_owned(),
+        vec!["ls".to_owned(), "/tmp/".to_owned()],
+    )));
+    let p1 = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "run sudo"}]
+            }),
+        )
+        .await?;
+    let (r1, u1) = client.read_until_response(p1, DEFAULT_IO_TIMEOUT).await?;
+    assert!(r1.get("error").is_some(), "sudo must be denied: {r1}");
+    assert_eq!(dialogs.load(Ordering::SeqCst), 0);
+    let sudo_updates = serde_json::to_string(&u1)?;
+    assert!(
+        sudo_updates.contains("Operation blocked without asking"),
+        "{sudo_updates}"
+    );
+    assert!(sudo_updates.contains("terminal_sudo"), "{sudo_updates}");
+
+    // 2. Hard-denied `.git/config` write must never ask and must preserve "Operation blocked without asking".
+    codex.set_mediated_command(None);
+    codex.set_mediated_fs_action(Some(MockFsAction::Write {
+        path: ".git/config".to_owned(),
+        content: "[core]\n\tbare = true\n".to_owned(),
+    }));
+    let p2 = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "write git config"}]
+            }),
+        )
+        .await?;
+    let (r2, u2) = client.read_until_response(p2, DEFAULT_IO_TIMEOUT).await?;
+    assert!(r2.get("error").is_some(), ".git write must be denied: {r2}");
+    assert_eq!(dialogs.load(Ordering::SeqCst), 0);
+    let git_updates = serde_json::to_string(&u2)?;
+    assert!(
+        git_updates.contains("Operation blocked without asking"),
+        "{git_updates}"
+    );
+    assert!(
+        git_updates.contains("git_metadata_write_blocked"),
+        "{git_updates}"
+    );
+
+    client.close_and_join().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn e1_permission_dialog_prevents_automatic_reconstruction_on_native_session_lost()
+-> TestResult<()> {
+    use kat0_nexus_core::error::CoreError;
+    use kat0_nexus_core::mcp::McpServerInjection;
+    use kat0_nexus_core::permissions::{NativeSandboxPolicy, OperationKind, PermissionDecision};
+    use kat0_nexus_core::runtime::{
+        BoxFuture, ModelDescriptor, NativeSessionHandle, PromptInput, RuntimeAdapter,
+        RuntimeCapabilities, RuntimeCatalog, TurnEventSink, TurnOutcome,
+    };
+    use kat0_nexus_core::session::{RuntimeId, SessionId};
+
+    #[derive(Debug)]
+    struct PromptThenLoseSessionAdapter {
+        id: RuntimeId,
+        recorded_prompts: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl RuntimeAdapter for PromptThenLoseSessionAdapter {
+        fn runtime_id(&self) -> &RuntimeId {
+            &self.id
+        }
+
+        fn binary_version(&self) -> BoxFuture<'_, Result<String, CoreError>> {
+            Box::pin(async { Ok("1.0.0".to_owned()) })
+        }
+
+        fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
+            let id = self.id.clone();
+            Box::pin(async move {
+                Ok(RuntimeCatalog {
+                    catalog_format: kat0_nexus_core::runtime::CURRENT_CATALOG_FORMAT,
+                    runtime_id: id.clone(),
+                    binary_version: "1.0.0".to_owned(),
+                    capabilities: RuntimeCapabilities::default(),
+                    models: vec![ModelDescriptor {
+                        fast_mode: None,
+                        context_window_options: Vec::new(),
+                        runtime_id: id,
+                        provider: "OpenAI".to_owned(),
+                        model_id: "rule15-model".to_owned(),
+                        display_name: "Rule15".to_owned(),
+                        reasoning_options: Vec::new(),
+                        default_reasoning: None,
+                        context_window_tokens: Some(128_000),
+                    }],
+                    modes: Vec::new(),
+                    default_mode: None,
+                    discovered_at_ms: 1,
+                })
+            })
+        }
+
+        fn start_session(
+            &self,
+            _logical_session_id: &SessionId,
+            _cwd: &CanonicalWorkspaceRoot,
+            _model_id: &str,
+            _reasoning_effort: Option<&str>,
+            _mcp_servers: &[McpServerInjection],
+            _sandbox: &NativeSandboxPolicy,
+        ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
+            let id = self.id.clone();
+            Box::pin(async move {
+                Ok(NativeSessionHandle {
+                    runtime_id: id,
+                    native_session_id: "rule15-native".to_owned(),
+                })
+            })
+        }
+
+        fn run_turn(
+            &self,
+            input: PromptInput,
+            _sink: TurnEventSink,
+        ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>> {
+            let id = self.id.clone();
+            let prompts = Arc::clone(&self.recorded_prompts);
+            Box::pin(async move {
+                if let Ok(mut guard) = prompts.lock() {
+                    guard.push(input.prompt.clone());
+                }
+                // Emit ZERO TurnEvents so `may_replay` depends strictly on `!prompted`.
+                if let Some(mediator) = input.host_mediator.as_ref() {
+                    let _ = mediator
+                        .authorize_operation(
+                            input.session_id.clone(),
+                            input.workspace_root.clone(),
+                            id,
+                            OperationKind::TerminalCommand {
+                                command: "git".to_owned(),
+                                args: vec!["push".to_owned()],
+                            },
+                            PermissionDecision::Allow,
+                        )
+                        .await;
+                }
+                Err(CoreError::NativeSessionLost(
+                    "simulated session drop after permission prompt".to_owned(),
+                ))
+            })
+        }
+
+        fn cancel_turn(
+            &self,
+            _logical_session_id: &SessionId,
+            _handle: &NativeSessionHandle,
+        ) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn close_session(&self, _logical_session_id: &SessionId) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+
+        fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    for approve in [false, true] {
+        let workspace = TempDir::new()?;
+        let canonical_ws = workspace.path().canonicalize()?;
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        store
+            .set_workspace_trust(
+                CanonicalWorkspaceRoot::new(canonical_ws.to_string_lossy())?,
+                TrustScope::Persistent,
+                1,
+            )
+            .await?;
+
+        let recorded_prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let adapter = Arc::new(PromptThenLoseSessionAdapter {
+            id: RuntimeId::new("codex")?,
+            recorded_prompts: Arc::clone(&recorded_prompts),
+        });
+        let mut cfg = NexusConfig::default();
+        cfg.orchestrator.default_agent = "codex".to_owned();
+        cfg.mcp.enabled = false;
+        let server = build_test_server(
+            cfg,
+            store,
+            vec![adapter as Arc<dyn RuntimeAdapter>],
+            SecretRedactor::new(),
+            false,
+        )
+        .await?;
+
+        let dialogs = Arc::new(AtomicUsize::new(0));
+        let dialogs_cb = Arc::clone(&dialogs);
+        let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1)
+            .with_server_request_responder(Box::new(move |method, _| {
+                if method == "session/request_permission" {
+                    dialogs_cb.fetch_add(1, Ordering::SeqCst);
+                    return if approve {
+                        Ok(json!({"outcome": {"outcome": "selected", "optionId": "allow_once"}}))
+                    } else {
+                        Ok(json!({"outcome": {"outcome": "cancelled"}}))
+                    };
+                }
+                Err((-32601, format!("unexpected request: {method}")))
+            }));
+        client.initialize().await?;
+        let created = client.session_new(&canonical_ws, json!([])).await?;
+        let session_id = created["result"]["sessionId"]
+            .as_str()
+            .ok_or("missing sessionId")?
+            .to_owned();
+
+        let prompt = client
+            .send_request_raw(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "push after prompt"}]
+                }),
+            )
+            .await?;
+        let (resp, updates) = client
+            .read_until_response(prompt, DEFAULT_IO_TIMEOUT)
+            .await?;
+        assert!(
+            resp.get("error").is_some(),
+            "turn with permission dialog must not reconstruct automatically (approve={approve}): {resp}"
+        );
+        assert_eq!(dialogs.load(Ordering::SeqCst), 1);
+        let prompt_count = recorded_prompts
+            .lock()
+            .map_err(|_| "poisoned recorded_prompts")?
+            .len();
+        assert_eq!(
+            prompt_count, 1,
+            "Rule 15: must never replay a turn after presenting a permission dialog (approve={approve})"
+        );
+        let saw_expected_card = updates.iter().any(|u| {
+            let upd = &u["params"]["update"];
+            if approve {
+                upd["sessionUpdate"] == "tool_call_update"
+                    && upd["status"] == "completed"
+                    && upd["title"] == "Permission granted"
+            } else {
+                upd["sessionUpdate"] == "tool_call_update" && upd["status"] == "failed"
+            }
+        });
+        assert!(
+            saw_expected_card,
+            "expected synthetic permission card closure (approve={approve}): {updates:?}"
+        );
+        client.close_and_join().await?;
+    }
+    Ok(())
+}

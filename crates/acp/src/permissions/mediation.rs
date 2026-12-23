@@ -31,7 +31,7 @@ use crate::terminal_stream::{LiveTerminalRunParams, run_sandbox_command_with_liv
 
 use super::WorkspacePermissionManager;
 use super::denial::{AuthorizationHalt, PolicyDenial};
-use super::prompts::{OperationEscalation, short_op_label};
+use super::prompts::{OperationDecision, OperationEscalation, short_op_label};
 use super::session_grants::GrantKey;
 use super::step_outputs::resolve_inside;
 
@@ -138,6 +138,11 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                         "authorization_failed",
                         "the operation could not be authorized because of an internal error",
                     );
+                    self.notify_denial(&session_id, &denial).await;
+                    Err(error)
+                }
+                Err(AuthorizationHalt::ApprovalPersistenceFailed(error)) => {
+                    let denial = PolicyDenial::approval_persistence_failed();
                     self.notify_denial(&session_id, &denial).await;
                     Err(error)
                 }
@@ -474,10 +479,15 @@ impl WorkspacePermissionManager {
         let mut outcome = self
             .resolve_final_decision(&ctx, &eval, trust, unicode_warning.as_deref())
             .await;
+        let prompted = outcome
+            .as_ref()
+            .is_ok_and(|decision| decision.was_prompted());
         // The disk or the active native session may have changed while a dialog was open.
         if let Some(scope) = &step_outputs
             && !step_reads.is_empty()
-            && matches!(outcome, Ok(PermissionDecision::Allow))
+            && outcome
+                .as_ref()
+                .is_ok_and(|decision| decision.decision == PermissionDecision::Allow)
             && !(self
                 .step_output_scope(session_id, runtime_id)
                 .await
@@ -485,12 +495,17 @@ impl WorkspacePermissionManager {
                 == Some(scope)
                 && resolve_inside(scope, &step_reads).await)
         {
-            outcome = Err(PolicyDenial::new(
-                CREDENTIAL_ACCESS_CATEGORY,
-                CREDENTIAL_ACCESS_REASON,
-            ));
+            if let Ok(mut decision) = outcome {
+                decision.close_card(false).await;
+            }
+            outcome = Err(
+                PolicyDenial::new(CREDENTIAL_ACCESS_CATEGORY, CREDENTIAL_ACCESS_REASON)
+                    .after_dialog(prompted),
+            );
         }
-        if matches!(outcome, Ok(PermissionDecision::Allow))
+        if outcome
+            .as_ref()
+            .is_ok_and(|decision| decision.decision == PermissionDecision::Allow)
             && let (Some(approved), OperationKind::FilesystemWrite { path }) =
                 (external_alias, operation)
         {
@@ -500,27 +515,54 @@ impl WorkspacePermissionManager {
             {
                 Ok(Some(current)) if current == approved => {}
                 Ok(_) => {
+                    if let Ok(mut decision) = outcome {
+                        decision.close_card(false).await;
+                    }
                     outcome = Err(PolicyDenial::new(
                         "path_resolution_changed",
                         "the canonical path changed during approval",
-                    ))
+                    )
+                    .after_dialog(prompted));
                 }
-                Err(denial) => outcome = Err(denial),
+                Err(denial) => {
+                    if let Ok(mut decision) = outcome {
+                        decision.close_card(false).await;
+                    }
+                    outcome = Err(denial.after_dialog(prompted));
+                }
             }
         }
-        let recorded = *outcome.as_ref().unwrap_or(&PermissionDecision::Deny);
+        let recorded = outcome
+            .as_ref()
+            .map_or(PermissionDecision::Deny, |outcome| {
+                if outcome.is_cancelled() {
+                    PermissionDecision::Deny
+                } else {
+                    outcome.decision
+                }
+            });
         let audited = self
             .record_eval_audit(&effective_root, runtime_id, &eval, recorded)
             .await;
 
-        let decision = outcome?;
-        if decision == PermissionDecision::Allow
+        let mut decision = outcome?;
+        if decision.is_cancelled() {
+            decision.close_card(false).await;
+            return Ok(PermissionDecision::Deny);
+        }
+        if decision.decision == PermissionDecision::Allow
             && !audited
             && requires_permission_audit(operation, eval.category)
         {
-            return Err(PolicyDenial::audit_unavailable().into());
+            let prompted = decision.was_prompted();
+            decision.close_card(false).await;
+            return Err(PolicyDenial::audit_unavailable()
+                .after_dialog(prompted)
+                .into());
         }
-        Ok(decision)
+        Ok(self
+            .apply_operation_decision(session_id, &effective_root, decision)
+            .await)
     }
 
     async fn deny_unicode_confusable(
@@ -792,20 +834,22 @@ impl WorkspacePermissionManager {
         eval
     }
 
-    async fn resolve_final_decision(
-        &self,
-        ctx: &AuthContext<'_>,
+    async fn resolve_final_decision<'a>(
+        &'a self,
+        ctx: &AuthContext<'a>,
         eval: &PolicyEvaluation,
         trust: Option<TrustScope>,
         unicode_warning: Option<&str>,
-    ) -> Result<PermissionDecision, PolicyDenial> {
+    ) -> Result<OperationDecision<'a>, PolicyDenial> {
         match eval.decision {
-            PermissionDecision::Allow => Ok(PermissionDecision::Allow),
-            PermissionDecision::Deny => Ok(PermissionDecision::Deny),
+            PermissionDecision::Allow => {
+                Ok(OperationDecision::immediate(PermissionDecision::Allow))
+            }
+            PermissionDecision::Deny => Ok(OperationDecision::immediate(PermissionDecision::Deny)),
             PermissionDecision::Ask => {
                 if trust.is_none() {
                     // User cancelled or failed to grant workspace trust.
-                    return Ok(PermissionDecision::Deny);
+                    return Ok(OperationDecision::immediate(PermissionDecision::Deny));
                 }
                 let grant_key =
                     if matches!(trust, Some(TrustScope::Session | TrustScope::Persistent))

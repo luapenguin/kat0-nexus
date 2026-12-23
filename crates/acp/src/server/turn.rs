@@ -464,7 +464,7 @@ mod tests {
 
     use crate::AcpServer;
     use crate::config_options::SessionSelection;
-    use crate::mcp_bridge::OutboundClientRpc;
+    use crate::outbound_rpc::OutboundClientRpc;
     use crate::server::LogicalSessionState;
     use crate::session_lifecycle::handle_session_close;
 

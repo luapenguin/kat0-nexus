@@ -433,6 +433,11 @@ pub(crate) async fn handle_session_close(
         out
     };
 
+    if let Some(manager) = state.permission_manager() {
+        for sid in &to_close {
+            manager.cancel_session_permissions(sid);
+        }
+    }
     for (sid, mut closed) in removed_sessions {
         closed.lifecycle.mark_cancelling();
         closed.queued_prompts.clear();

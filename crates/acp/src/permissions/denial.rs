@@ -16,17 +16,26 @@ use kat0_nexus_core::text::truncate_utf8;
 use kat0_nexus_core::unicode::escape_for_prompt_title;
 
 use super::WorkspacePermissionManager;
+use crate::outbound_rpc::OutboundRpcError;
 
 /// Maximum bytes of the reason shown in a denial notice.
 const MAX_NOTICE_REASON_BYTES: usize = 256;
 /// Maximum wait for a slow client before the notice is dropped.
 const NOTICE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Operation blocked by `kat0-nexus` without an answer from the user.
 #[derive(Debug)]
-pub(super) struct PolicyDenial {
+enum NoticeOrigin {
+    BlockedWithoutAsking,
+    ApprovalFailed,
+    Silent,
+}
+
+/// A permission denial and its client-visible origin.
+#[derive(Debug)]
+pub(crate) struct PolicyDenial {
     category: &'static str,
     reason: String,
+    origin: NoticeOrigin,
 }
 
 impl PolicyDenial {
@@ -34,7 +43,15 @@ impl PolicyDenial {
         Self {
             category,
             reason: reason.into(),
+            origin: NoticeOrigin::BlockedWithoutAsking,
         }
+    }
+
+    pub(super) fn after_dialog(mut self, prompted: bool) -> Self {
+        if prompted && matches!(self.origin, NoticeOrigin::BlockedWithoutAsking) {
+            self.origin = NoticeOrigin::ApprovalFailed;
+        }
+        self
     }
 
     /// The mandatory audit record of an otherwise allowed operation was not stored.
@@ -45,12 +62,47 @@ impl PolicyDenial {
         )
     }
 
-    /// The client did not return a usable answer to a permission request.
-    pub(super) fn approval_unavailable() -> Self {
-        Self::new(
-            "approval_unavailable",
-            "the client did not answer the permission request",
-        )
+    /// A workspace trust decision chosen in a dialog could not be persisted.
+    pub(super) fn approval_persistence_failed() -> Self {
+        Self {
+            origin: NoticeOrigin::ApprovalFailed,
+            ..Self::new(
+                "approval_persistence_failed",
+                "the workspace trust decision could not be stored",
+            )
+        }
+    }
+
+    /// Records an interactive failure without logging untrusted client error text.
+    pub(crate) fn approval_failure(phase: &'static str, error: &OutboundRpcError) -> Self {
+        let (category, rpc_code) = match error {
+            OutboundRpcError::Cancelled => return Self::cancelled(),
+            OutboundRpcError::ClientRejected { code } => ("approval_rpc_error", Some(*code)),
+            OutboundRpcError::Disconnected => ("approval_disconnected", None),
+            OutboundRpcError::ChannelClosed | OutboundRpcError::QueueTimedOut => {
+                ("approval_send_failed", None)
+            }
+            OutboundRpcError::TimedOut => ("approval_timed_out", None),
+            OutboundRpcError::Serialization
+            | OutboundRpcError::IdRangeExhausted
+            | OutboundRpcError::ApprovalDeadlineElapsed => ("approval_preparation_failed", None),
+            OutboundRpcError::PermissionCapacity => ("approval_capacity", None),
+            OutboundRpcError::MalformedPermission => ("approval_malformed_response", None),
+            OutboundRpcError::UnknownOption => ("approval_unknown_option", None),
+        };
+        tracing::warn!(category, phase, rpc_code, "ACP permission request failed");
+        Self {
+            origin: NoticeOrigin::ApprovalFailed,
+            ..Self::new(category, error.to_string())
+        }
+    }
+
+    /// Represents a voluntary or local cancellation that needs no warning.
+    pub(super) fn cancelled() -> Self {
+        Self {
+            origin: NoticeOrigin::Silent,
+            ..Self::new("approval_cancelled", "the permission request was cancelled")
+        }
     }
 }
 
@@ -84,8 +136,10 @@ impl From<&PolicyEvaluation> for PolicyDenial {
 pub(super) enum AuthorizationHalt {
     /// Policy blocked the operation; the runtime receives a denial.
     Blocked(PolicyDenial),
-    /// Authorization itself failed; the runtime receives the error.
+    /// Authorization itself failed before asking; the runtime receives the error.
     Failed(CoreError),
+    /// Persisting an interactive trust decision failed after asking.
+    ApprovalPersistenceFailed(CoreError),
 }
 
 impl From<PolicyDenial> for AuthorizationHalt {
@@ -101,12 +155,15 @@ impl From<CoreError> for AuthorizationHalt {
 }
 
 impl WorkspacePermissionManager {
-    /// Tells the user why an operation was blocked without asking.
+    /// Tells the user why an operation was blocked or why an interactive approval failed.
     ///
     /// The notice only goes to the client: it is not stored in the session
     /// history or sent to any runtime. Failing to deliver it never changes the
     /// decision.
-    pub(super) async fn notify_denial(&self, session_id: &SessionId, denial: &PolicyDenial) {
+    pub(crate) async fn notify_denial(&self, session_id: &SessionId, denial: &PolicyDenial) {
+        if matches!(denial.origin, NoticeOrigin::Silent) {
+            return;
+        }
         let notification = SessionNotification::new(
             AcpSessionId::new(session_id.as_str()),
             SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
@@ -141,8 +198,13 @@ impl WorkspacePermissionManager {
         } else {
             ""
         };
+        let lead = match denial.origin {
+            NoticeOrigin::BlockedWithoutAsking => "Operation blocked without asking",
+            NoticeOrigin::ApprovalFailed => "Operation blocked because approval failed",
+            NoticeOrigin::Silent => return String::new(),
+        };
         format!(
-            "\n\n[kat0-nexus] Operation blocked without asking ({}): `{bounded}{ellipsis}`\n\n",
+            "\n\n[kat0-nexus] {lead} ({}): `{bounded}{ellipsis}`\n\n",
             denial.category
         )
     }

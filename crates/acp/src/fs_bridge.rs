@@ -31,7 +31,7 @@ use kat0_nexus_core::traits::ClientFsDelegate;
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
-use crate::mcp_bridge::OutboundClientRpc;
+use crate::outbound_rpc::OutboundClientRpc;
 use crate::redaction::redact_async;
 
 const CLIENT_FS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -264,4 +264,74 @@ fn resolve_no_symlinks_under_root(
     }
 
     Ok(cur)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kat0_nexus_core::redaction::SecretRedactor;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn abandoned_client_fs_requests_emit_cancel_request()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let rpc = Arc::new(OutboundClientRpc::new(out_tx));
+        let caps = Arc::new(RwLock::new(NegotiatedClientCapabilities {
+            fs_read_text_file: true,
+            fs_write_text_file: true,
+            ..NegotiatedClientCapabilities::default()
+        }));
+        let bridge = ClientFsBridge::new(
+            Arc::clone(&rpc),
+            caps,
+            PayloadLimits::default(),
+            SharedRedactor::new(SecretRedactor::new()),
+        );
+        let session_id = SessionId::new("fs-cancel-test")?;
+
+        // 1. Abandoned `fs/read_text_file` emits `$/cancel_request` on drop.
+        let read_req_id = {
+            let read = bridge.try_read_text_file(
+                session_id.clone(),
+                root.clone(),
+                "sample.txt".to_owned(),
+            );
+            tokio::pin!(read);
+            let frame = tokio::select! {
+                frame = out_rx.recv() => frame.ok_or("missing fs/read_text_file request")?,
+                res = &mut read => return Err(format!("unexpected early read return: {res:?}").into()),
+            };
+            assert_eq!(frame["method"], "fs/read_text_file");
+            frame["id"].clone()
+        };
+        let cancel = out_rx.recv().await.ok_or("missing $/cancel_request")?;
+        assert_eq!(cancel["method"], "$/cancel_request");
+        assert_eq!(cancel["params"]["requestId"], read_req_id);
+        assert_eq!(rpc.pending_len(), 0);
+
+        // 2. Abandoned `fs/write_text_file` emits `$/cancel_request` on drop.
+        let write_req_id = {
+            let write = bridge.try_write_text_file(
+                session_id,
+                root,
+                "sample.txt".to_owned(),
+                "hello".to_owned(),
+            );
+            tokio::pin!(write);
+            let frame = tokio::select! {
+                frame = out_rx.recv() => frame.ok_or("missing fs/write_text_file request")?,
+                res = &mut write => return Err(format!("unexpected early write return: {res:?}").into()),
+            };
+            assert_eq!(frame["method"], "fs/write_text_file");
+            frame["id"].clone()
+        };
+        let cancel = out_rx.recv().await.ok_or("missing $/cancel_request")?;
+        assert_eq!(cancel["method"], "$/cancel_request");
+        assert_eq!(cancel["params"]["requestId"], write_req_id);
+        assert_eq!(rpc.pending_len(), 0);
+        Ok(())
+    }
 }

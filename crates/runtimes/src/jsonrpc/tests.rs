@@ -194,6 +194,43 @@ async fn cancelling_a_pending_request_allows_shutdown_and_closes_the_writer() ->
 }
 
 #[tokio::test]
+async fn runtime_exit_interrupts_a_pending_host_callback() -> TestResult {
+    let mut client = fixture(
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":"peer","method":"callback"}'
+        IFS= read -r line"#,
+        None,
+    )
+    .await?;
+    let stdin = client.stdin_handle();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.read_notifications_until_with_handler::<(), _>(
+            TurnTimeouts::fixed(Duration::from_secs(10)),
+            |_, _| None,
+            |_, _| {
+                let stdin = stdin.clone();
+                Box::pin(async move {
+                    stdin
+                        .send_notification("fixture/exit", Value::Null)
+                        .await
+                        .map_err(|err| {
+                            kat0_nexus_core::jsonrpc::JsonRpcError::new(-32603, err.to_string())
+                        })?;
+                    std::future::pending().await
+                })
+            },
+        ),
+    )
+    .await?;
+    assert!(matches!(
+        outcome,
+        Err(CoreError::RuntimeExited(message)) if message.contains("during a host callback")
+    ));
+    client.shutdown(GRACE).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn streaming_routes_callbacks_and_notifications_and_ignores_responses() -> TestResult {
     let mut client = fixture(
         r#"printf '%s\n' \

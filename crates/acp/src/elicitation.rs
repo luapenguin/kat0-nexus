@@ -25,7 +25,7 @@ use kat0_nexus_core::session::SessionId;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 
-use crate::mcp_bridge::OutboundClientRpc;
+use crate::outbound_rpc::OutboundClientRpc;
 use crate::updates::emit_state_update;
 
 const ELICITATION_TIMEOUT: Duration = Duration::from_secs(120);
@@ -130,7 +130,7 @@ impl ElicitationBroker {
             .rpc
             .send_request("elicitation/create", params, ELICITATION_TIMEOUT);
         let result = tokio::select! {
-            resp = rpc_future => resp,
+            resp = rpc_future => resp.map_err(|err| CoreError::PermissionDenied(err.to_string())),
             _ = cancel_rx => {
                 // `cancel_session_elicitations` already emitted `elicitation/complete`
                 // once for cancelled URL elicitations (avoiding duplicate notifications).
@@ -229,14 +229,14 @@ mod tests {
         });
 
         // Wait until `elicitation/create` hits the outbound channel.
-        let mut saw_create = false;
+        let mut create_id = None;
         while let Some(frame) = out_rx.recv().await {
             if frame.get("method").and_then(Value::as_str) == Some("elicitation/create") {
-                saw_create = true;
+                create_id = frame.get("id").cloned();
                 break;
             }
         }
-        assert!(saw_create);
+        let create_id = create_id.ok_or("missing elicitation/create request id")?;
 
         broker.cancel_session_elicitations(&sid).await;
         let outcome = req_task.await?;
@@ -244,16 +244,25 @@ mod tests {
         assert_eq!(rpc.pending_len(), 0);
 
         let mut complete_count = 0usize;
+        let mut cancel_request_count = 0usize;
         while let Ok(frame) = out_rx.try_recv() {
-            if frame.get("method").and_then(Value::as_str) == Some("elicitation/complete")
-                && frame["params"]["elicitationId"] == "elicit-42"
-            {
-                complete_count += 1;
+            match frame.get("method").and_then(Value::as_str) {
+                Some("elicitation/complete") if frame["params"]["elicitationId"] == "elicit-42" => {
+                    complete_count += 1;
+                }
+                Some("$/cancel_request") if frame["params"]["requestId"] == create_id => {
+                    cancel_request_count += 1;
+                }
+                _ => {}
             }
         }
         assert_eq!(
             complete_count, 1,
             "expected exactly one elicitation/complete notification on cancel"
+        );
+        assert_eq!(
+            cancel_request_count, 1,
+            "expected exactly one $/cancel_request notification on abandoned elicitation"
         );
         Ok(())
     }

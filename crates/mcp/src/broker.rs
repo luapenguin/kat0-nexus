@@ -66,15 +66,43 @@ pub enum McpApprovalOutcome {
     Deny,
 }
 
+/// Deferred notification of the broker's final approval decision.
+///
+/// Returns whether approval still permits invocation after the notification.
+pub type McpApprovalCompletion<'a> = Box<dyn FnOnce(bool) -> BoxFuture<'a, bool> + Send + 'a>;
+
+/// A client's choice and optional final notification.
+pub type McpApproval<'a> = (McpApprovalOutcome, Option<McpApprovalCompletion<'a>>);
+
 /// Callback boundary allowing [`McpBrokerService`] to escalate `Ask` decisions
 /// to Zed via ACP `session/request_permission` without coupling `crates/mcp`
 /// directly to `crates/acp`.
+///
+/// The broker always calls [`Self::prepare_approval`]. Stateless prompters that
+/// do not retain a synthetic dialog card only need to implement
+/// [`Self::request_approval`]; card-backed prompters override
+/// [`Self::prepare_approval`] directly.
 pub trait McpPermissionPrompter: Send + Sync {
-    /// Suspends the MCP tool call and requests user approval.
+    /// Suspends the MCP tool call and requests user approval for stateless
+    /// prompters without a synthetic dialog card.
     fn request_approval(
         &self,
+        _request: McpApprovalRequest,
+    ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>> {
+        Box::pin(async { Ok(McpApprovalOutcome::Deny) })
+    }
+
+    /// Requests approval and optionally retains the dialog until authorization finishes.
+    fn prepare_approval(
+        &self,
         request: McpApprovalRequest,
-    ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>>;
+    ) -> BoxFuture<'_, Result<McpApproval<'_>, CoreError>> {
+        Box::pin(async move {
+            self.request_approval(request)
+                .await
+                .map(|outcome| (outcome, None))
+        })
+    }
 }
 
 /// Safe fail-closed default prompter used when no interactive ACP client is attached.

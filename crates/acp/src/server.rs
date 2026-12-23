@@ -35,7 +35,8 @@ use tokio::task::JoinSet;
 
 use crate::elicitation::ElicitationBroker;
 use crate::fs_bridge::ClientFsBridge;
-use crate::mcp_bridge::{AcpMcpEventRecorder, AcpMcpPrompter, OutboundClientRpc};
+use crate::mcp_bridge::{AcpMcpEventRecorder, AcpMcpPrompter};
+use crate::outbound_rpc::OutboundClientRpc;
 use crate::permissions::{PermissionManagerInit, WorkspacePermissionManager};
 use crate::session_lifecycle::{
     handle_session_close, handle_session_fork, handle_session_list, handle_session_resume,
@@ -45,6 +46,8 @@ use crate::subagents::handle_subagent_spawn;
 
 pub(crate) use prompt_content::{canonicalize_cwd, random_id_nonce, resolve_resource_path};
 pub(crate) use session_handlers::process_client_forwarded_mcp_state;
+#[cfg(test)]
+pub(crate) use state::ActiveTurn;
 pub(crate) use state::{LogicalSessionState, ServerState, TurnLifecycle};
 
 use self::config_and_cancel::{handle_set_config_option, handle_set_mode, revoke_workspace_hot};
@@ -231,7 +234,12 @@ impl AcpServer {
         Ok(())
     }
 
-    async fn start_connection_services(
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> &Arc<ServerState> {
+        &self.state
+    }
+
+    pub(crate) async fn start_connection_services(
         &self,
         out_tx: &mpsc::Sender<Value>,
         outbound_rpc: Arc<OutboundClientRpc>,

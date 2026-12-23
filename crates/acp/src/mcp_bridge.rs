@@ -4,18 +4,16 @@
 //! frontend ACP stream (`session/request_permission` for `Ask` escalations and
 //! redacted `Event Store` recording for authorized MCP tool calls/results).
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use agent_client_protocol::v1::schema::{
-    PermissionOption, PermissionOptionId, PermissionOptionKind, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SessionId as AcpSessionId, ToolCallId,
-    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    PermissionOption, PermissionOptionId, PermissionOptionKind, RequestPermissionRequest,
+    SessionId as AcpSessionId, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    ToolKind,
 };
 use kat0_nexus_core::error::CoreError;
-use kat0_nexus_core::jsonrpc::{JsonRpcError, build_notification, build_request};
 use kat0_nexus_core::mcp::format_untrusted_mcp_output;
 use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, PermissionAuditRecord, SessionPermissionMode,
@@ -26,149 +24,19 @@ use kat0_nexus_core::session::{ContentHash, Criticality, EventKind};
 use kat0_nexus_core::time::now_epoch_ms;
 use kat0_nexus_core::traits::{McpSessionIdentity, McpTurnContext, NewSessionEvent};
 use kat0_nexus_mcp::{
-    MAX_MCP_INLINE_BYTES, MAX_MCP_PREVIEW_BYTES, McpApprovalOutcome, McpApprovalRequest,
-    McpPermissionPrompter, ToolEventRecorder,
+    MAX_MCP_INLINE_BYTES, MAX_MCP_PREVIEW_BYTES, McpApproval, McpApprovalCompletion,
+    McpApprovalOutcome, McpApprovalRequest, McpPermissionPrompter, ToolEventRecorder,
 };
 use kat0_nexus_store::AsyncSqliteStore;
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
 
-use tokio::time::{Instant, timeout_at};
+use tokio::time::Instant;
 
+use crate::outbound_rpc::OutboundClientRpc;
+use crate::outbound_rpc::OutboundRpcError;
 use crate::payload_spill::spill_output;
+use crate::permissions::denial::PolicyDenial;
 use crate::server::{ServerState, TurnLifecycle};
-
-type PendingRequests = HashMap<u64, oneshot::Sender<Result<Value, JsonRpcError>>>;
-
-/// Shared outbound-request registry for server -> client ACP RPCs such as
-/// `session/request_permission`.
-#[derive(Debug)]
-pub(crate) struct OutboundClientRpc {
-    out_tx: mpsc::Sender<Value>,
-    next_id: AtomicU64,
-    pending: StdMutex<Option<PendingRequests>>,
-}
-
-struct PendingRequestGuard<'a> {
-    pending: &'a StdMutex<Option<PendingRequests>>,
-    id: u64,
-}
-
-impl Drop for PendingRequestGuard<'_> {
-    fn drop(&mut self) {
-        let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(pending) = guard.as_mut() {
-            pending.remove(&self.id);
-        }
-    }
-}
-
-impl OutboundClientRpc {
-    pub(crate) fn new(out_tx: mpsc::Sender<Value>) -> Self {
-        Self {
-            out_tx,
-            next_id: AtomicU64::new(1),
-            pending: StdMutex::new(Some(HashMap::new())),
-        }
-    }
-
-    pub(crate) async fn send_request(
-        &self,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-    ) -> Result<Value, CoreError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            let pending = guard
-                .as_mut()
-                .ok_or_else(|| CoreError::PermissionDenied("ACP client disconnected".to_owned()))?;
-            pending.insert(id, tx);
-        }
-        // RAII guard ensures `id` is evicted even if this future is cancelled via `tokio::select!`.
-        let _cleanup = PendingRequestGuard {
-            pending: &self.pending,
-            id,
-        };
-
-        let frame = build_request(id, method, params);
-        if self.out_tx.send(frame).await.is_err() {
-            return Err(CoreError::Runtime(
-                "ACP outbound channel closed before sending permission request".to_owned(),
-            ));
-        }
-
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(Ok(val))) => Ok(val),
-            Ok(Ok(Err(rpc_err))) => Err(CoreError::PermissionDenied(format!(
-                "ACP client rejected {method}: {}",
-                rpc_err.message
-            ))),
-            Ok(Err(_)) => Err(CoreError::PermissionDenied(
-                "ACP client disconnected while awaiting permission response".to_owned(),
-            )),
-            Err(_) => Err(CoreError::PermissionDenied(format!(
-                "ACP {method} timed out after {}s",
-                timeout.as_secs()
-            ))),
-        }
-    }
-
-    /// Sends a notification, waiting at most `timeout` for room in the bounded
-    /// outbound queue. Returns `false` when it could not be queued.
-    pub(crate) async fn send_notification(
-        &self,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-    ) -> bool {
-        self.out_tx
-            .send_timeout(build_notification(method, params), timeout)
-            .await
-            .is_ok()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pending_len(&self) -> usize {
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map_or(0, HashMap::len)
-    }
-
-    /// Closes correlation and wakes permission, filesystem and elicitation waiters at EOF.
-    pub(crate) fn disconnect(&self) {
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-    }
-
-    pub(crate) fn resolve_response(
-        &self,
-        id: Value,
-        result: Option<Value>,
-        error: Option<JsonRpcError>,
-    ) {
-        let Some(num_id) = id.as_u64() else {
-            return;
-        };
-        let waiter = {
-            let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.as_mut().and_then(|pending| pending.remove(&num_id))
-        };
-        if let Some(tx) = waiter {
-            let outcome = match error {
-                Some(err) => Err(err),
-                None => Ok(result.unwrap_or(Value::Null)),
-            };
-            let _ = tx.send(outcome);
-        }
-    }
-}
 
 /// Bridges MCP broker `Ask` decisions to ACP `session/request_permission`
 /// correlated with the currently active logical session.
@@ -195,29 +63,52 @@ impl AcpMcpPrompter {
 }
 
 impl McpPermissionPrompter for AcpMcpPrompter {
-    fn request_approval(
+    fn prepare_approval(
         &self,
         request: McpApprovalRequest,
-    ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>> {
+    ) -> BoxFuture<'_, Result<McpApproval<'_>, CoreError>> {
         Box::pin(async move {
             let Some(turn) = request.turn else {
-                return Ok(McpApprovalOutcome::Deny);
+                return Ok((McpApprovalOutcome::Deny, None));
             };
 
             let Some(state) = self.state.upgrade() else {
-                return Ok(McpApprovalOutcome::Deny);
+                return Ok((McpApprovalOutcome::Deny, None));
             };
-            let can_grant_session = {
+            let now = Instant::now();
+            let deadline = request
+                .deadline
+                .map_or(now + self.permission_prompt_cap, |deadline| {
+                    deadline.min(now + self.permission_prompt_cap)
+                });
+            let (can_grant_session, pending) = {
                 let sessions = state.sessions.lock().await;
                 let Some(session) = sessions.get(&turn.session.session_id) else {
-                    return Ok(McpApprovalOutcome::Deny);
+                    return Ok((McpApprovalOutcome::Deny, None));
                 };
-                if session.selection.permission_mode == SessionPermissionMode::DontAsk {
-                    return Ok(McpApprovalOutcome::Deny);
+                if !matches!(&session.lifecycle, TurnLifecycle::Running { turn_id } if turn_id == &turn.turn_id)
+                    || !session.active_turn.as_ref().is_some_and(|active| {
+                        active.runtime_id == turn.runtime_id && !*active.cancelled.borrow()
+                    })
+                    || session.selection.permission_mode == SessionPermissionMode::DontAsk
+                {
+                    return Ok((McpApprovalOutcome::Deny, None));
                 }
-                session.parent_session_id.is_none()
+                let can_grant = session.parent_session_id.is_none()
                     && turn.workspace_trusted
-                    && request.workspace_root.as_ref() == Some(&turn.session.workspace_root)
+                    && request.workspace_root.as_ref() == Some(&turn.session.workspace_root);
+                let pending = if deadline > now {
+                    self.rpc.permissions.register_for_attempt(
+                        &turn.session.session_id,
+                        request
+                            .workspace_root
+                            .as_ref()
+                            .unwrap_or(&turn.session.workspace_root),
+                    )
+                } else {
+                    Err(OutboundRpcError::ApprovalDeadlineElapsed)
+                };
+                (can_grant, pending)
             };
 
             let seq = self.call_seq.fetch_add(1, Ordering::Relaxed);
@@ -270,46 +161,43 @@ impl McpPermissionPrompter for AcpMcpPrompter {
                 tool_call,
                 options,
             );
-            let params = serde_json::to_value(&acp_req).map_err(|err| {
-                CoreError::Runtime(format!(
-                    "failed to serialize session/request_permission: {err}"
-                ))
-            })?;
-
-            let now = Instant::now();
-            let deadline = request
-                .deadline
-                .map_or(now + self.permission_prompt_cap, |deadline| {
-                    deadline.min(now + self.permission_prompt_cap)
-                });
-            if now >= deadline {
-                return Ok(McpApprovalOutcome::Deny);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let choice = match pending {
+                Ok(pending) if !remaining.is_zero() => pending
+                    .ask(&self.rpc, &acp_req, remaining)
+                    .await
+                    .map(|(choice, card)| (choice, card, pending)),
+                Ok(_) => Err(OutboundRpcError::ApprovalDeadlineElapsed),
+                Err(err) => Err(err),
+            };
+            match choice {
+                Ok((choice, card, pending)) => {
+                    let outcome = match choice.as_str() {
+                        "allow_always" => McpApprovalOutcome::AllowPersistent,
+                        "allow_once" => McpApprovalOutcome::AllowOnce,
+                        "allow_session" => McpApprovalOutcome::AllowSession,
+                        "deny_session" => McpApprovalOutcome::DenySession,
+                        _ => McpApprovalOutcome::Deny,
+                    };
+                    let complete: McpApprovalCompletion<'_> = Box::new(move |granted| {
+                        Box::pin(async move {
+                            let granted = granted && !pending.is_cancelled();
+                            card.finish(granted).await;
+                            granted && !pending.is_cancelled()
+                        })
+                    });
+                    Ok((outcome, Some(complete)))
+                }
+                Err(err) => {
+                    let denial = PolicyDenial::approval_failure("mcp", &err);
+                    if let Some(manager) = state.permission_manager() {
+                        manager
+                            .notify_denial(&turn.session.session_id, &denial)
+                            .await;
+                    }
+                    Ok((McpApprovalOutcome::Deny, None))
+                }
             }
-            let Ok(Ok(raw_resp)) = timeout_at(
-                deadline,
-                self.rpc
-                    .send_request("session/request_permission", params, deadline - now),
-            )
-            .await
-            else {
-                return Ok(McpApprovalOutcome::Deny);
-            };
-
-            let Ok(parsed) = serde_json::from_value::<RequestPermissionResponse>(raw_resp) else {
-                return Ok(McpApprovalOutcome::Deny);
-            };
-
-            let outcome = match parsed.outcome {
-                RequestPermissionOutcome::Selected(sel) => match sel.option_id.0.as_ref() {
-                    "allow_always" => McpApprovalOutcome::AllowPersistent,
-                    "allow_once" => McpApprovalOutcome::AllowOnce,
-                    "allow_session" if can_grant_session => McpApprovalOutcome::AllowSession,
-                    "deny_session" if can_grant_session => McpApprovalOutcome::DenySession,
-                    _ => McpApprovalOutcome::Deny,
-                },
-                RequestPermissionOutcome::Cancelled | _ => McpApprovalOutcome::Deny,
-            };
-            Ok(outcome)
         })
     }
 }
@@ -503,32 +391,370 @@ impl ToolEventRecorder for AcpMcpEventRecorder {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{self, Write};
+    use std::sync::Mutex;
+
+    use kat0_nexus_core::config::NexusConfig;
+    use kat0_nexus_core::jsonrpc::JsonRpcError;
+    use kat0_nexus_core::permissions::TrustScope;
+    use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
+    use kat0_nexus_core::runtime::NativeSessionHandle;
+    use kat0_nexus_core::session::{RuntimeId, SessionId, TurnId};
+    use kat0_nexus_runtimes::AgentRegistry;
+    use serde_json::json;
+    use tokio::sync::{mpsc, watch};
+    use tracing::instrument::WithSubscriber;
+
     use super::*;
+    use crate::AcpServer;
+    use crate::config_options::SessionSelection;
+    use crate::server::{ActiveTurn, LogicalSessionState};
+
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|_| io::Error::other("log buffer poisoned"))?
+                .write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct PrompterHarness {
+        server: Arc<AcpServer>,
+        rpc: Arc<OutboundClientRpc>,
+        out_rx: mpsc::Receiver<Value>,
+        prompter: AcpMcpPrompter,
+        session_id: SessionId,
+        root: CanonicalWorkspaceRoot,
+        turn: McpTurnContext,
+        _temp: tempfile::TempDir,
+    }
+
+    async fn setup_prompter(
+        sentinel: Option<&str>,
+    ) -> Result<PrompterHarness, Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+        let mut config = NexusConfig::default();
+        config.mcp.enabled = false;
+        let mut redactor = SecretRedactor::default();
+        if let Some(secret) = sentinel {
+            redactor.register(secret.to_owned().into());
+        }
+        let server = Arc::new(AcpServer::new(
+            config,
+            AsyncSqliteStore::open_in_memory().await?,
+            AgentRegistry::with_adapters(Vec::new(), 0, None),
+            redactor.clone(),
+            WireTracer::new(false, 512, redactor)?,
+        ));
+        let (out_tx, out_rx) = mpsc::channel(32);
+        let rpc = Arc::new(OutboundClientRpc::new(out_tx.clone()));
+        let services = server
+            .start_connection_services(&out_tx, Arc::clone(&rpc))
+            .await;
+        server.state().set_services(services);
+
+        let session_id = SessionId::new("mcp-prompter-test")?;
+        let turn_id = TurnId::new("turn-1")?;
+        let runtime_id = RuntimeId::new("codex")?;
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let mut logical = LogicalSessionState::new(
+            root.clone(),
+            SessionSelection::initial(&Default::default(), "codex", false),
+            false,
+        );
+        logical.lifecycle = TurnLifecycle::Running {
+            turn_id: turn_id.clone(),
+        };
+        logical.active_turn = Some(ActiveTurn {
+            model_id: "gpt-test".to_owned(),
+            runtime_id: runtime_id.clone(),
+            native_session: NativeSessionHandle {
+                runtime_id: runtime_id.clone(),
+                native_session_id: "native-1".to_owned(),
+            },
+            cancelled: cancel_tx,
+        });
+        server
+            .state()
+            .sessions
+            .lock()
+            .await
+            .insert(session_id.clone(), logical);
+        if let Some(mgr) = server.state().permission_manager() {
+            mgr.record_session_trust_for_test(
+                session_id.clone(),
+                root.clone(),
+                TrustScope::Session,
+            )
+            .await;
+        }
+        let prompter = AcpMcpPrompter::new(
+            Arc::clone(&rpc),
+            Duration::from_secs(30),
+            Arc::downgrade(server.state()),
+        );
+        let turn = McpTurnContext {
+            session: McpSessionIdentity {
+                session_id: session_id.clone(),
+                workspace_root: root.clone(),
+            },
+            turn_id,
+            runtime_id,
+            model_id: "gpt-test".to_owned(),
+            workspace_trusted: true,
+        };
+        Ok(PrompterHarness {
+            server,
+            rpc,
+            out_rx,
+            prompter,
+            session_id,
+            root,
+            turn,
+            _temp: temp,
+        })
+    }
+
+    fn approval_request(
+        root: &CanonicalWorkspaceRoot,
+        turn: &McpTurnContext,
+    ) -> McpApprovalRequest {
+        McpApprovalRequest {
+            deadline: Some(Instant::now() + Duration::from_secs(30)),
+            server_name: "local-srv".to_owned(),
+            tool_name: "inspect".to_owned(),
+            description: Some("inspect tool".to_owned()),
+            redacted_arguments: "{}".to_owned(),
+            workspace_root: Some(root.clone()),
+            turn: Some(turn.clone()),
+        }
+    }
 
     #[tokio::test]
-    async fn outbound_client_rpc_cleans_up_pending_entry_on_select_cancellation()
+    async fn prepare_approval_rpc_error_logs_warn_closes_card_and_notifies()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (tx, mut rx) = mpsc::channel::<Value>(8);
-        let rpc = Arc::new(OutboundClientRpc::new(tx));
+        const SENTINEL: &str = "mcp-bridge-sentinel-secret-99";
+        let PrompterHarness {
+            server: _server,
+            rpc,
+            mut out_rx,
+            prompter,
+            session_id,
+            root,
+            turn,
+            _temp,
+        } = setup_prompter(Some(SENTINEL)).await?;
+        let _attempt = rpc.permissions.begin_attempt(&session_id);
+        let logs = LogBuf::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || writer.clone())
+            .finish();
 
-        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-        let rpc_clone = Arc::clone(&rpc);
-        let task = tokio::spawn(async move {
-            tokio::select! {
-                res = rpc_clone.send_request("elicitation/create", serde_json::json!({}), Duration::from_secs(30)) => res,
-                _ = cancel_rx => Err(CoreError::PermissionDenied("cancelled".to_owned())),
-            }
-        });
+        let (result, answered) = async {
+            let req = approval_request(&root, &turn);
+            let prepare = prompter.prepare_approval(req);
+            let reply = async {
+                let frame = out_rx.recv().await.ok_or("missing permission request")?;
+                assert_eq!(frame["method"], "session/request_permission");
+                let call_id = frame["params"]["toolCall"]["toolCallId"]
+                    .as_str()
+                    .ok_or("missing toolCallId")?
+                    .to_owned();
+                assert!(call_id.starts_with("mcp-call-"), "{call_id}");
+                rpc.resolve_response(
+                    frame["id"].clone(),
+                    None,
+                    Some(JsonRpcError::new(-32001, format!("client leak {SENTINEL}"))),
+                );
+                Ok::<_, Box<dyn std::error::Error>>(call_id)
+            };
+            tokio::join!(prepare, reply)
+        }
+        .with_subscriber(subscriber)
+        .await;
+        let call_id = answered?;
+        let (outcome, completion) = result?;
+        assert_eq!(outcome, McpApprovalOutcome::Deny);
+        assert!(completion.is_none());
 
-        // Wait until the outbound request frame is actually enqueued so `pending` holds the entry.
-        let frame = rx.recv().await.ok_or("expected outbound request frame")?;
-        assert_eq!(frame["method"], "elicitation/create");
-        assert_eq!(rpc.pending_len(), 1);
+        let card = out_rx.try_recv()?;
+        assert_eq!(card["method"], "session/update");
+        assert_eq!(card["params"]["update"]["toolCallId"], call_id);
+        assert_eq!(card["params"]["update"]["status"], "failed");
 
-        let _ = cancel_tx.send(());
-        let outcome = task.await?;
-        assert!(outcome.is_err());
+        let notice = out_rx.try_recv()?.to_string();
+        assert!(
+            notice.contains("Operation blocked because approval failed"),
+            "{notice}"
+        );
+        assert!(notice.contains("approval_rpc_error"), "{notice}");
+        assert!(!notice.contains(SENTINEL), "{notice}");
+        assert!(out_rx.try_recv().is_err());
+
+        let captured = logs.0.lock().map_err(|_| io::Error::other("poisoned"))?;
+        let captured = std::str::from_utf8(&captured)?;
+        assert!(captured.contains("approval_rpc_error"), "{captured}");
+        assert!(!captured.contains(SENTINEL), "{captured}");
         assert_eq!(rpc.pending_len(), 0);
+        assert_eq!(rpc.permissions.total_pending_count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prepare_approval_cancelled_outcome_is_silent_and_closes_card()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let PrompterHarness {
+            server: _server,
+            rpc,
+            mut out_rx,
+            prompter,
+            session_id,
+            root,
+            turn,
+            _temp,
+        } = setup_prompter(None).await?;
+        let _attempt = rpc.permissions.begin_attempt(&session_id);
+        let req = approval_request(&root, &turn);
+        let prepare = prompter.prepare_approval(req);
+        let reply = async {
+            let frame = out_rx.recv().await.ok_or("missing permission request")?;
+            rpc.resolve_response(
+                frame["id"].clone(),
+                Some(json!({"outcome": {"outcome": "cancelled"}})),
+                None,
+            );
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let (result, answered) = tokio::join!(prepare, reply);
+        answered?;
+        let (outcome, completion) = result?;
+        assert_eq!(outcome, McpApprovalOutcome::Deny);
+        assert!(completion.is_none());
+
+        let card = out_rx.try_recv()?;
+        assert_eq!(card["params"]["update"]["status"], "failed");
+        assert!(
+            out_rx.try_recv().is_err(),
+            "cancelled MCP prompt must not emit a failure notice"
+        );
+        assert_eq!(rpc.pending_len(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prepare_approval_completion_closes_card_with_completed_or_failed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let PrompterHarness {
+            server: _server,
+            rpc,
+            mut out_rx,
+            prompter,
+            session_id,
+            root,
+            turn,
+            _temp,
+        } = setup_prompter(None).await?;
+        let _attempt = rpc.permissions.begin_attempt(&session_id);
+        for granted in [true, false] {
+            let req = approval_request(&root, &turn);
+            let prepare = prompter.prepare_approval(req);
+            let reply = async {
+                let frame = out_rx.recv().await.ok_or("missing permission request")?;
+                rpc.resolve_response(
+                    frame["id"].clone(),
+                    Some(json!({"outcome": {"outcome": "selected", "optionId": "allow_once"}})),
+                    None,
+                );
+                Ok::<_, Box<dyn std::error::Error>>(())
+            };
+            let (result, answered) = tokio::join!(prepare, reply);
+            answered?;
+            let (outcome, completion) = result?;
+            assert_eq!(outcome, McpApprovalOutcome::AllowOnce);
+            let complete = completion.ok_or("expected completion callback")?;
+            assert_eq!(complete(granted).await, granted);
+
+            let card = out_rx.try_recv()?;
+            assert_eq!(
+                card["params"]["update"]["status"],
+                if granted { "completed" } else { "failed" }
+            );
+            if granted {
+                assert_eq!(card["params"]["update"]["title"], "Permission granted");
+            }
+            assert!(out_rx.try_recv().is_err());
+        }
+        assert_eq!(rpc.pending_len(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prepare_approval_aborts_when_attempt_ends_while_dialog_is_open()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let PrompterHarness {
+            server: _server,
+            rpc,
+            mut out_rx,
+            prompter,
+            session_id,
+            root,
+            turn,
+            _temp,
+        } = setup_prompter(None).await?;
+        let attempt = rpc.permissions.begin_attempt(&session_id);
+        let req = approval_request(&root, &turn);
+        let prepare = prompter.prepare_approval(req);
+        tokio::pin!(prepare);
+
+        let frame = tokio::select! {
+            frame = out_rx.recv() => frame.ok_or("missing permission request")?,
+            res = &mut prepare => {
+                let outcome = res.map(|(outcome, _)| outcome);
+                return Err(format!("unexpected early return: {outcome:?}").into());
+            }
+        };
+        assert_eq!(frame["method"], "session/request_permission");
+        let req_id = frame["id"].clone();
+
+        // Simulate turn / runtime exit while the MCP dialog is still open.
+        drop(attempt);
+        let (outcome, completion) = prepare.await?;
+        assert_eq!(outcome, McpApprovalOutcome::Deny);
+        assert!(completion.is_none());
+
+        let mut saw_cancel = false;
+        let mut saw_failed_card = false;
+        while let Ok(msg) = out_rx.try_recv() {
+            match msg.get("method").and_then(Value::as_str) {
+                Some("$/cancel_request") if msg["params"]["requestId"] == req_id => {
+                    saw_cancel = true;
+                }
+                Some("session/update") if msg["params"]["update"]["status"] == "failed" => {
+                    saw_failed_card = true;
+                }
+                other => {
+                    return Err(
+                        format!("unexpected extra frame on attempt drop: {other:?} {msg}").into(),
+                    );
+                }
+            }
+        }
+        assert!(saw_cancel, "expected $/cancel_request when attempt dropped");
+        assert!(saw_failed_card, "expected failed synthetic card update");
+        assert_eq!(rpc.pending_len(), 0);
+        assert_eq!(rpc.permissions.total_pending_count(), 0);
         Ok(())
     }
 }

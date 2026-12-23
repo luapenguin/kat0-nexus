@@ -240,12 +240,16 @@ impl ChildJsonRpcClient {
                             "{channel} exceeded max turn timeout ({max_total_ms}ms) while handling '{method}'"
                         )));
                     }
-                    let response = match tokio::time::timeout(
-                        cb_remaining,
-                        on_request(method, params),
-                    )
-                    .await
-                    {
+                    let result = tokio::select! {
+                        biased;
+                        _ = self.process.wait_for_exit() => {
+                            return Err(CoreError::RuntimeExited(format!(
+                                "{channel} runtime exited during a host callback"
+                            )));
+                        }
+                        result = tokio::time::timeout(cb_remaining, on_request(method, params)) => result,
+                    };
+                    let response = match result {
                         Ok(Ok(value)) => build_response_ok(id, value),
                         Ok(Err(err)) => build_response_err(id, &err),
                         Err(_) => {

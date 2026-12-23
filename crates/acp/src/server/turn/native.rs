@@ -617,6 +617,15 @@ async fn run_turn_delivering_updates(
         .get(req.session_id)
         .and_then(|session| session.active_turn.as_ref())
         .map_or_else(|| watch::channel(true).1, |turn| turn.cancelled.subscribe());
+    let permission_manager = req.state.permission_manager();
+    let attempt = permission_manager
+        .as_ref()
+        .map(|manager| manager.begin_permission_attempt(req.session_id));
+    if *cancelled.borrow()
+        && let Some(manager) = &permission_manager
+    {
+        manager.cancel_session_permissions(req.session_id);
+    }
     let scoped: BoxFuture<'_, Result<TurnOutcome, CoreError>> =
         Box::pin(MEDIATED_TERMINAL_CONTEXT.scope(
             MediatedTerminalContext {
@@ -626,6 +635,8 @@ async fn run_turn_delivering_updates(
             req.adapter.run_turn(input, sink),
         ));
     let result = delivery.drive(scoped).await;
+    let prompted = attempt.as_ref().is_some_and(|attempt| attempt.prompted());
+    drop(attempt);
     let reported_error = match &result {
         Ok(outcome) => outcome.error.as_ref(),
         Err(err) => Some(err),
@@ -651,7 +662,7 @@ async fn run_turn_delivering_updates(
         .finish(status);
     let delivered = delivery.finish().await;
     let cancelled = *cancelled.borrow();
-    let may_replay = !observed_activity && !cancelled && delivered.is_ok();
+    let may_replay = !observed_activity && !prompted && !cancelled && delivered.is_ok();
     (result, delivered, may_replay, cancelled)
 }
 

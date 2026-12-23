@@ -491,10 +491,8 @@ impl LocalMcpManager {
                 managed.broker.revoke_workspace_tokens(workspace_root);
             }
         }
-        self.session_grants
-            .lock()
-            .await
-            .revoke_workspace(workspace_root);
+        let mut grants = self.session_grants.lock().await;
+        grants.revoke_workspace(workspace_root);
         if let Some(store) = &self.store {
             store
                 .revoke_all_mcp_tool_grants(workspace_root.clone(), now_epoch_ms())
