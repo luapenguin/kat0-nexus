@@ -17,8 +17,8 @@ use kat0_nexus_core::time::now_epoch_ms;
 use kat0_nexus_core::unicode::audit_text_for_confusables;
 use std::sync::atomic::Ordering;
 
+use super::WorkspacePermissionManager;
 use super::denial::{AuthorizationHalt, PolicyDenial};
-use super::{PERMISSION_PROMPT_TIMEOUT, WorkspacePermissionManager};
 
 impl WorkspacePermissionManager {
     /// Registers the active multi-root [`WorkspaceRootSet`] for `session_id`.
@@ -233,7 +233,7 @@ impl WorkspacePermissionManager {
             .register(session_id, root)
             .map_err(|err| PolicyDenial::approval_failure("workspace_trust", &err))?;
         let (choice, card) = pending
-            .ask(&self.rpc, &req, PERMISSION_PROMPT_TIMEOUT)
+            .ask_interactive(&self.rpc, &req)
             .await
             .map_err(|err| PolicyDenial::approval_failure("workspace_trust", &err))?;
         let scope = match choice.as_str() {

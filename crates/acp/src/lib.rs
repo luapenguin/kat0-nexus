@@ -30,5 +30,30 @@ mod terminal_stream;
 mod unstable_v2;
 mod updates;
 
+/// Serializes tests that capture `tracing` output with a scoped subscriber.
+///
+/// On first use it installs a process-wide TRACE subscriber that writes to
+/// [`std::io::sink`] and rebuilds the callsite interest cache. Without a global
+/// subscriber, callsites first hit on another test thread can be cached as
+/// "never interested" and the scoped capture misses their events. Side effect:
+/// every later test in this binary runs with that discard-only global
+/// subscriber; it emits nothing and changes no behaviour under test.
+#[cfg(test)]
+pub(crate) async fn lock_log_capture() -> tokio::sync::MutexGuard<'static, ()> {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let guard = LOCK.lock().await;
+    INIT.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(std::io::sink)
+                .finish(),
+        );
+    });
+    tracing::callsite::rebuild_interest_cache();
+    guard
+}
+
 pub use debug_log::{DebugTraceRecord, TwoHopDebugLog, read_session_trace_records};
 pub use server::{AcpServer, ExternalAgentConfigPaths};

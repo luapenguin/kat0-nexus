@@ -38,8 +38,6 @@ use tokio::sync::RwLock;
 use crate::elicitation::ElicitationBroker;
 use crate::outbound_rpc::OutboundClientRpc;
 
-const PERMISSION_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
-
 /// Initialization dependencies for [`WorkspacePermissionManager::new`].
 pub(crate) struct PermissionManagerInit {
     pub(crate) command_timeout: Duration,

@@ -6,16 +6,15 @@ use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError, RwLock as StdRwLock};
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::error_handling::HandleErrorLayer;
+use axum::Router;
+use axum::body::{Body, to_bytes};
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderValue, Request, StatusCode, header};
+use axum::http::{HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::{BoxError, Router};
 use constant_time_eq::constant_time_eq;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
@@ -27,15 +26,18 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
-use tower::ServiceBuilder;
-use tower::limit::ConcurrencyLimitLayer;
-use tower::timeout::TimeoutLayer;
 
 use crate::BrokerBindTarget;
 
 use super::{BrokerSessionBinding, McpBrokerService};
-const MAX_BROKER_INFLIGHT_REQUESTS: usize = 64;
+pub(super) const MAX_BROKER_INFLIGHT_REQUESTS: usize = 64;
+/// Maximum number of authenticated POST bodies buffered (or cancellation
+/// notifications dispatched) concurrently. Bounds worst-case ingress memory to
+/// `MAX_BROKER_INGRESS_READS * max_message_bytes`, the same bound the removed
+/// global concurrency layer provided.
+const MAX_BROKER_INGRESS_READS: usize = 64;
 const BROKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const BROKER_RESPONSE_GRACE: Duration = Duration::from_secs(2);
 const MAX_ACTIVE_SESSION_TOKENS: usize = 256;
@@ -63,10 +65,152 @@ struct RegisteredSessionToken {
     binding: BrokerSessionBinding,
 }
 
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct InflightRequestKey {
+    token_hash: [u8; 32],
+    request_id: String,
+}
+
+#[derive(Default)]
+struct InflightHttpRequests {
+    entries: StdMutex<HashMap<InflightRequestKey, Vec<Arc<CancellationToken>>>>,
+    total_entries: StdMutex<usize>,
+}
+
+impl InflightHttpRequests {
+    fn register(
+        self: &Arc<Self>,
+        token_hash: [u8; 32],
+        request_id: String,
+    ) -> Option<Arc<HttpRequestCancellation>> {
+        let key = InflightRequestKey {
+            token_hash,
+            request_id,
+        };
+        let ct = Arc::new(CancellationToken::new());
+        {
+            let mut total = self
+                .total_entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if *total >= MAX_BROKER_INFLIGHT_REQUESTS {
+                return None;
+            }
+            let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.entry(key.clone()).or_default().push(Arc::clone(&ct));
+            *total += 1;
+        }
+        Some(Arc::new(HttpRequestCancellation {
+            registry: Arc::clone(self),
+            key,
+            ct,
+        }))
+    }
+
+    fn cancel(&self, token_hash: [u8; 32], request_id: &str) {
+        let key = InflightRequestKey {
+            token_hash,
+            request_id: request_id.to_owned(),
+        };
+        let tokens = self
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        for ct in tokens {
+            ct.cancel();
+        }
+    }
+
+    fn cancel_for_token(&self, token_hash: [u8; 32]) {
+        let tokens: Vec<Arc<CancellationToken>> = {
+            let mut total = self
+                .total_entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut removed = Vec::new();
+            guard.retain(|k, list| {
+                if k.token_hash == token_hash {
+                    *total = total.saturating_sub(list.len());
+                    removed.extend(list.iter().cloned());
+                    false
+                } else {
+                    true
+                }
+            });
+            removed
+        };
+        for ct in tokens {
+            ct.cancel();
+        }
+    }
+
+    fn cancel_all(&self) {
+        let tokens: Vec<Arc<CancellationToken>> = {
+            let mut total = self
+                .total_entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            *total = 0;
+            guard.drain().flat_map(|(_, list)| list).collect()
+        };
+        for ct in tokens {
+            ct.cancel();
+        }
+    }
+}
+
+/// RAII registration binding an in-flight HTTP `tools/call` request to its
+/// authenticated session token hash so `notifications/cancelled` cancels it
+/// even in stateless Streamable HTTP mode (`legacy_session_mode = false`).
+pub(super) struct HttpRequestCancellation {
+    registry: Arc<InflightHttpRequests>,
+    key: InflightRequestKey,
+    ct: Arc<CancellationToken>,
+}
+
+impl HttpRequestCancellation {
+    pub(super) fn token(&self) -> &CancellationToken {
+        &self.ct
+    }
+}
+
+impl Drop for HttpRequestCancellation {
+    fn drop(&mut self) {
+        let mut total = self
+            .registry
+            .total_entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self
+            .registry
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(list) = guard.get_mut(&self.key) {
+            let before = list.len();
+            list.retain(|existing| !Arc::ptr_eq(existing, &self.ct));
+            *total = total.saturating_sub(before.saturating_sub(list.len()));
+            if list.is_empty() {
+                guard.remove(&self.key);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct AuthState {
     expected_token: Option<SecretString>,
     session_tokens: Arc<StdRwLock<HashMap<[u8; 32], RegisteredSessionToken>>>,
+    inflight_requests: Arc<InflightHttpRequests>,
+    control_slots: Arc<Semaphore>,
+    ingress_slots: Arc<Semaphore>,
+    max_body_bytes: usize,
+    request_timeout: Duration,
     revoked: Arc<AtomicBool>,
 }
 
@@ -80,6 +224,7 @@ pub struct LocalHttpBroker {
     session_token: Option<SecretString>,
     _master_redaction: Option<EphemeralRedaction>,
     session_tokens: Arc<StdRwLock<HashMap<[u8; 32], RegisteredSessionToken>>>,
+    inflight_requests: Arc<InflightHttpRequests>,
     revoked: Arc<AtomicBool>,
     cancellation: CancellationToken,
     server_task: Option<tokio::task::JoinHandle<()>>,
@@ -168,14 +313,19 @@ impl LocalHttpBroker {
         let cancellation = CancellationToken::new();
         let revoked = Arc::new(AtomicBool::new(false));
         let session_tokens = Arc::new(StdRwLock::new(HashMap::new()));
+        let inflight_requests = Arc::new(InflightHttpRequests::default());
+        let max_body_bytes = service.config.limits.max_message_bytes;
+        let request_timeout = service.config.broker_budget + BROKER_RESPONSE_GRACE;
         let auth_state = AuthState {
             expected_token: session_token.clone(),
             session_tokens: Arc::clone(&session_tokens),
+            inflight_requests: Arc::clone(&inflight_requests),
+            control_slots: Arc::new(Semaphore::new(MAX_BROKER_INFLIGHT_REQUESTS)),
+            ingress_slots: Arc::new(Semaphore::new(MAX_BROKER_INGRESS_READS)),
+            max_body_bytes,
+            request_timeout,
             revoked: Arc::clone(&revoked),
         };
-
-        let max_body_bytes = service.config.limits.max_message_bytes;
-        let request_timeout = service.config.broker_budget + BROKER_RESPONSE_GRACE;
         let port = bound_addr.port();
         let allowed_hosts = [
             format!("127.0.0.1:{port}"),
@@ -204,13 +354,7 @@ impl LocalHttpBroker {
                 auth_state,
                 require_local_auth,
             ))
-            .layer(DefaultBodyLimit::max(max_body_bytes))
-            .layer(
-                ServiceBuilder::new()
-                    .layer(HandleErrorLayer::new(handle_broker_middleware_error))
-                    .layer(TimeoutLayer::new(request_timeout))
-                    .layer(ConcurrencyLimitLayer::new(MAX_BROKER_INFLIGHT_REQUESTS)),
-            );
+            .layer(DefaultBodyLimit::max(max_body_bytes));
 
         let shutdown_ct = cancellation.clone();
         let server_task = tokio::spawn(async move {
@@ -235,6 +379,7 @@ impl LocalHttpBroker {
             session_token,
             _master_redaction: master_redaction,
             session_tokens,
+            inflight_requests,
             revoked,
             cancellation,
             server_task: Some(server_task),
@@ -261,7 +406,9 @@ impl LocalHttpBroker {
                 "MCP broker was revoked".to_owned(),
             ));
         }
-        Self::revoke_matching(&mut guard, |identity| identity.session_id == session_id);
+        Self::revoke_matching(&mut guard, &self.inflight_requests, |identity| {
+            identity.session_id == session_id
+        });
         if guard.len() >= MAX_ACTIVE_SESSION_TOKENS {
             return Err(CoreError::BudgetExceeded {
                 requested: guard.len() + 1,
@@ -291,11 +438,13 @@ impl LocalHttpBroker {
 
     fn revoke_matching(
         tokens: &mut HashMap<[u8; 32], RegisteredSessionToken>,
+        inflight: &InflightHttpRequests,
         matches: impl Fn(&McpSessionIdentity) -> bool,
     ) {
-        tokens.retain(|_, entry| {
+        tokens.retain(|token_hash, entry| {
             if matches(&entry.binding.identity) {
                 entry.binding.revoked.cancel();
+                inflight.cancel_for_token(*token_hash);
                 false
             } else {
                 true
@@ -309,7 +458,9 @@ impl LocalHttpBroker {
             .session_tokens
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        Self::revoke_matching(&mut guard, |identity| &identity.session_id == session_id);
+        Self::revoke_matching(&mut guard, &self.inflight_requests, |identity| {
+            &identity.session_id == session_id
+        });
     }
 
     /// Revokes per-session tokens associated with the workspace or its descendants.
@@ -318,7 +469,7 @@ impl LocalHttpBroker {
             .session_tokens
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        Self::revoke_matching(&mut guard, |identity| {
+        Self::revoke_matching(&mut guard, &self.inflight_requests, |identity| {
             workspace_root.strictly_contains_lexical(identity.workspace_root.as_str())
         });
     }
@@ -368,8 +519,10 @@ impl LocalHttpBroker {
                 .session_tokens
                 .write()
                 .unwrap_or_else(PoisonError::into_inner),
+            &self.inflight_requests,
             |_| true,
         );
+        self.inflight_requests.cancel_all();
         self.service.revoke_all_active();
     }
 
@@ -399,23 +552,17 @@ impl Drop for LocalHttpBroker {
     }
 }
 
-async fn handle_broker_middleware_error(err: BoxError) -> (StatusCode, &'static str) {
-    if err.is::<tower::timeout::error::Elapsed>() {
-        (
-            StatusCode::REQUEST_TIMEOUT,
-            "local MCP broker request timed out",
-        )
-    } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "local MCP broker overloaded",
-        )
+fn canonical_jsonrpc_id(id: &serde_json::Value) -> Option<String> {
+    match id {
+        serde_json::Value::String(s) if !s.is_empty() && s.len() <= 256 => Some(format!("s:{s}")),
+        serde_json::Value::Number(n) => Some(format!("n:{n}")),
+        _ => None,
     }
 }
 
 async fn require_local_auth(
     State(auth): State<AuthState>,
-    mut req: Request<Body>,
+    req: Request<Body>,
     next: Next,
 ) -> Response {
     if auth.revoked.load(Ordering::Acquire) {
@@ -448,21 +595,140 @@ async fn require_local_auth(
         })
     };
 
-    if let Some(binding) = matched_binding {
-        req.extensions_mut().insert(binding);
-        return next.run(req).await;
-    }
-
-    if !auth
-        .expected_token
-        .as_ref()
-        .is_some_and(|token| matches_bearer_constant_time(raw_header, token))
+    if matched_binding.is_none()
+        && !auth
+            .expected_token
+            .as_ref()
+            .is_some_and(|token| matches_bearer_constant_time(raw_header, token))
     {
         tracing::warn!("rejected MCP request without valid session authentication");
         return (StatusCode::UNAUTHORIZED, "invalid local session token").into_response();
     }
 
-    next.run(req).await
+    let (mut parts, body) = req.into_parts();
+    if let Some(binding) = matched_binding {
+        parts.extensions.insert(binding);
+    }
+
+    // Correlate `tools/call` and `notifications/cancelled` by authenticated
+    // token hash so explicit MCP cancellation works identically in both
+    // stateful (`start`) and stateless (`start_scoped`) HTTP modes.
+    // Concurrency is enforced fail-fast (503) per traffic class instead of
+    // queueing behind a shared outer layer:
+    // - `notifications/cancelled` consumes no slot so clients can always cancel;
+    // - `tools/call` is bounded by `InflightHttpRequests` (64 slots) +
+    //   `McpBrokerService::inflight_calls`;
+    // - all other methods (`initialize`, `tools/list`, `ping`, etc.) use a
+    //   dedicated fail-fast `control_slots` semaphore (64 slots) + timeout.
+    // Every authenticated POST first takes a fail-fast `ingress_slots` permit
+    // while its body is buffered and parsed, so body buffering and
+    // cancellation dispatch stay bounded even though they hold no class slot.
+    let mut is_tool_call = false;
+    let mut is_cancel_notification = false;
+    let mut ingress_permit = None;
+    let body = if parts.method == Method::POST {
+        let Ok(permit) = Arc::clone(&auth.ingress_slots).try_acquire_owned() else {
+            tracing::warn!("rejected MCP request because ingress body-read limit reached capacity");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "local MCP broker overloaded",
+            )
+                .into_response();
+        };
+        ingress_permit = Some(permit);
+        let bytes =
+            match tokio::time::timeout(auth.request_timeout, to_bytes(body, auth.max_body_bytes))
+                .await
+            {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(_)) => {
+                    return (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "local MCP broker request body exceeded limit",
+                    )
+                        .into_response();
+                }
+                Err(_) => {
+                    return (
+                        StatusCode::REQUEST_TIMEOUT,
+                        "local MCP broker request timed out",
+                    )
+                        .into_response();
+                }
+            };
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            match value.get("method").and_then(serde_json::Value::as_str) {
+                Some("notifications/cancelled") => {
+                    is_cancel_notification = true;
+                    if let Some(req_id) = value
+                        .get("params")
+                        .and_then(|p| p.get("requestId"))
+                        .and_then(canonical_jsonrpc_id)
+                    {
+                        auth.inflight_requests.cancel(provided_hash, &req_id);
+                    }
+                }
+                Some("tools/call") => {
+                    if let Some(req_id) = value.get("id").and_then(canonical_jsonrpc_id) {
+                        let Some(reg) = auth.inflight_requests.register(provided_hash, req_id)
+                        else {
+                            tracing::warn!(
+                                "rejected MCP tools/call because inflight cancellation registry reached capacity"
+                            );
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "local MCP broker overloaded",
+                            )
+                                .into_response();
+                        };
+                        is_tool_call = true;
+                        parts.extensions.insert(reg);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Body::from(bytes)
+    } else {
+        body
+    };
+
+    let req = Request::from_parts(parts, body);
+    // Cancellation notifications keep their ingress permit while dispatched (a
+    // short, non-blocking step) so they stay bounded without a class slot;
+    // every other request releases it as soon as its body is buffered.
+    let _ingress_permit = ingress_permit.filter(|_| is_cancel_notification);
+    if is_tool_call {
+        // `tools/call` is bounded internally by `broker_budget` for pre/post/upstream
+        // work and by the 8 h defensive cap for interactive human approval. Exempting
+        // it from the outer header timeout ensures negotiated 2026-07-28 requests
+        // (which defer HTTP headers until the first message) survive long approvals.
+        next.run(req).await
+    } else {
+        let _control_permit = if is_cancel_notification {
+            None
+        } else {
+            let Ok(permit) = Arc::clone(&auth.control_slots).try_acquire_owned() else {
+                tracing::warn!(
+                    "rejected non-tool MCP request because control concurrency limit reached capacity"
+                );
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "local MCP broker overloaded",
+                )
+                    .into_response();
+            };
+            Some(permit)
+        };
+        match tokio::time::timeout(auth.request_timeout, next.run(req)).await {
+            Ok(response) => response,
+            Err(_) => (
+                StatusCode::REQUEST_TIMEOUT,
+                "local MCP broker request timed out",
+            )
+                .into_response(),
+        }
+    }
 }
 
 pub(super) fn extract_session_binding(
@@ -472,6 +738,16 @@ pub(super) fn extract_session_binding(
         .extensions
         .get::<axum::http::request::Parts>()
         .and_then(|parts| parts.extensions.get::<BrokerSessionBinding>())
+        .cloned()
+}
+
+pub(super) fn extract_http_request_cancellation(
+    context: &RequestContext<RoleServer>,
+) -> Option<Arc<HttpRequestCancellation>> {
+    context
+        .extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|parts| parts.extensions.get::<Arc<HttpRequestCancellation>>())
         .cloned()
 }
 

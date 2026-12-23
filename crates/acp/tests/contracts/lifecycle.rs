@@ -2121,3 +2121,366 @@ async fn stage5_unstable_v2_feature_negotiates_v2_emits_cursor_update_and_forks_
     client.close_and_join().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn acp_send_now_with_open_permission_and_parallel_card_closure_on_cancel_error_and_exit()
+-> Result<(), Box<dyn std::error::Error>> {
+    use kat0_nexus_core::error::CoreError;
+    use kat0_nexus_core::mcp::McpServerInjection;
+    use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, OperationKind, PermissionDecision};
+    use kat0_nexus_core::runtime::{
+        BoxFuture, ModelDescriptor, NativeSessionHandle, PromptInput, RuntimeAdapter,
+        RuntimeCatalog, ToolCallEventKind, ToolCallEventStatus, TurnEvent, TurnEventSink,
+        TurnOutcome,
+    };
+    use kat0_nexus_core::session::TurnState;
+
+    struct ParallelCardRuntime {
+        runtime_id: RuntimeId,
+    }
+
+    impl RuntimeAdapter for ParallelCardRuntime {
+        fn runtime_id(&self) -> &RuntimeId {
+            &self.runtime_id
+        }
+
+        fn binary_version(&self) -> BoxFuture<'_, Result<String, CoreError>> {
+            Box::pin(async { Ok("1.0.0".to_owned()) })
+        }
+
+        fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
+            let rid = self.runtime_id.clone();
+            Box::pin(async move {
+                Ok(RuntimeCatalog {
+                    catalog_format: 1,
+                    runtime_id: rid.clone(),
+                    binary_version: "1.0.0".to_owned(),
+                    models: vec![ModelDescriptor {
+                        runtime_id: rid,
+                        model_id: "mock-model".to_owned(),
+                        display_name: "Mock Model".to_owned(),
+                        provider: "mock".to_owned(),
+                        context_window_tokens: Some(128_000),
+                        reasoning_options: Vec::new(),
+                        default_reasoning: None,
+                        fast_mode: None,
+                        context_window_options: Vec::new(),
+                    }],
+                    modes: Vec::new(),
+                    default_mode: None,
+                    capabilities: Default::default(),
+                    discovered_at_ms: 0,
+                })
+            })
+        }
+
+        fn start_session(
+            &self,
+            _session_id: &SessionId,
+            _workspace_root: &CanonicalWorkspaceRoot,
+            _model_id: &str,
+            _reasoning_effort: Option<&str>,
+            _mcp_servers: &[McpServerInjection],
+            _sandbox: &kat0_nexus_core::permissions::NativeSandboxPolicy,
+        ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
+            let rid = self.runtime_id.clone();
+            Box::pin(async move {
+                Ok(NativeSessionHandle {
+                    runtime_id: rid,
+                    native_session_id: "parallel-native-1".to_owned(),
+                })
+            })
+        }
+
+        fn run_turn(
+            &self,
+            input: PromptInput,
+            mut sink: TurnEventSink,
+        ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>> {
+            Box::pin(async move {
+                let prefix = match input.prompt.as_str() {
+                    "ask-and-cancel" => "cancel",
+                    "runtime-error" => "err",
+                    "child-exit" => "exit",
+                    _ => "ok",
+                };
+                for idx in 1..=3 {
+                    sink(TurnEvent::ToolCallStarted {
+                        call_id: format!("{prefix}-card-{idx}"),
+                        title: format!("Parallel {idx}"),
+                        kind: ToolCallEventKind::Execute,
+                        status: ToolCallEventStatus::InProgress,
+                        locations: vec![],
+                        diff: None,
+                    });
+                }
+                match input.prompt.as_str() {
+                    "ask-and-cancel" => {
+                        let mediator = input
+                            .host_mediator
+                            .ok_or_else(|| CoreError::Runtime("missing mediator".to_owned()))?;
+                        let decision = mediator
+                            .authorize_operation(
+                                input.session_id,
+                                input.workspace_root,
+                                self.runtime_id.clone(),
+                                OperationKind::NetworkAccess {
+                                    target: "https://example.com".to_owned(),
+                                },
+                                PermissionDecision::Ask,
+                            )
+                            .await?;
+                        assert_eq!(decision, PermissionDecision::Deny);
+                        Ok(TurnOutcome {
+                            state: TurnState::Cancelled,
+                            final_text: String::new(),
+                            real_input_tokens: None,
+                            cache_tokens: None,
+                            real_output_tokens: None,
+                            context_used_tokens: None,
+                            context_window_tokens: None,
+                            error: None,
+                            confirmed_model_id: None,
+                        })
+                    }
+                    "runtime-error" => {
+                        Err(CoreError::Runtime("simulated runtime error".to_owned()))
+                    }
+                    "child-exit" => {
+                        Err(CoreError::RuntimeExited("simulated child exit".to_owned()))
+                    }
+                    _ => {
+                        sink(TurnEvent::TextDelta("follow-up-ok".to_owned()));
+                        Ok(TurnOutcome {
+                            state: TurnState::Completed,
+                            final_text: "follow-up-ok".to_owned(),
+                            real_input_tokens: None,
+                            cache_tokens: None,
+                            real_output_tokens: None,
+                            context_used_tokens: None,
+                            context_window_tokens: None,
+                            error: None,
+                            confirmed_model_id: None,
+                        })
+                    }
+                }
+            })
+        }
+
+        fn cancel_turn(
+            &self,
+            _logical_session_id: &SessionId,
+            _native_session: &NativeSessionHandle,
+        ) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let cfg = NexusConfig::default();
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let adapter = Arc::new(ParallelCardRuntime {
+        runtime_id: RuntimeId::new("codex")?,
+    });
+    let server = build_test_server(
+        cfg,
+        store,
+        vec![adapter as Arc<dyn RuntimeAdapter>],
+        SecretRedactor::new(),
+        false,
+    )
+    .await
+    .map_err(|e| format!("{e}"))?;
+
+    use crate::support::wire::{read_json, read_until_response_id, send_json};
+
+    let (mut client_to_srv, srv_read) = tokio::io::duplex(65_536);
+    let (srv_write, client_from_srv) = tokio::io::duplex(65_536);
+    let server_task =
+        tokio::spawn(async move { server.serve_io(BufReader::new(srv_read), srv_write).await });
+    let mut client_reader = BufReader::new(client_from_srv);
+
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": ClientProfile::FullV1.initialize_params()
+        }),
+    )
+    .await?;
+    let _ = read_until_response_id(&mut client_reader, 1).await?;
+
+    let workspace = TempDir::new()?;
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": { "cwd": workspace.path().canonicalize()?, "mcpServers": [] }
+        }),
+    )
+    .await?;
+    let (new_resp, _) = read_until_response_id(&mut client_reader, 2).await?;
+    let session_id = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+
+    // 1. "Send now" while a real interactive permission dialog is open + 3 parallel cards open.
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "ask-and-cancel"}]
+            }
+        }),
+    )
+    .await?;
+
+    let mut pre_cancel_frames = Vec::new();
+    let perm_req_id = loop {
+        let frame =
+            tokio::time::timeout(DEFAULT_IO_TIMEOUT, read_json(&mut client_reader)).await??;
+        if frame.get("method").and_then(Value::as_str) == Some("session/request_permission") {
+            break frame["id"].clone();
+        }
+        pre_cancel_frames.push(frame);
+    };
+
+    let send_now_started = std::time::Instant::now();
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": { "sessionId": session_id }
+        }),
+    )
+    .await?;
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "follow-up"}]
+            }
+        }),
+    )
+    .await?;
+
+    let mut turn1_frames = pre_cancel_frames;
+    let mut resp1 = None;
+    let mut resp2 = None;
+    while resp1.is_none() || resp2.is_none() {
+        let frame =
+            tokio::time::timeout(DEFAULT_IO_TIMEOUT, read_json(&mut client_reader)).await??;
+        match frame.get("id").and_then(Value::as_u64) {
+            Some(3) => resp1 = Some(frame),
+            Some(4) => resp2 = Some(frame),
+            _ => {
+                if resp1.is_none() {
+                    turn1_frames.push(frame);
+                }
+            }
+        }
+    }
+    let send_now_elapsed = send_now_started.elapsed();
+    assert!(
+        send_now_elapsed <= Duration::from_secs(3),
+        "Send now must claim slot within 3s CANCEL_DRAIN_TIMEOUT, took {send_now_elapsed:?}"
+    );
+    assert_eq!(
+        resp1
+            .as_ref()
+            .and_then(|r| r["result"]["stopReason"].as_str()),
+        Some("cancelled")
+    );
+    assert_eq!(
+        resp2
+            .as_ref()
+            .and_then(|r| r["result"]["stopReason"].as_str()),
+        Some("end_turn")
+    );
+    assert!(
+        turn1_frames
+            .iter()
+            .any(|f| f["method"] == "$/cancel_request" && f["params"]["requestId"] == perm_req_id),
+        "expected $/cancel_request for open permission before Turn 1 finishes"
+    );
+    for idx in 1..=3 {
+        let call_id = format!("cancel-card-{idx}");
+        let closures = turn1_frames
+            .iter()
+            .filter(|f| {
+                f["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                    && f["params"]["update"]["toolCallId"] == call_id
+                    && f["params"]["update"]["status"] == "failed"
+            })
+            .count();
+        assert_eq!(
+            closures, 1,
+            "expected single failed closure for {call_id} before Turn 1 response"
+        );
+    }
+
+    // 2. Runtime error and child exit paths each close all 3 open cards once before final response.
+    for (req_id, prompt, prefix) in [
+        (5_i64, "runtime-error", "err"),
+        (6_i64, "child-exit", "exit"),
+    ] {
+        send_json(
+            &mut client_to_srv,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": prompt}]
+                }
+            }),
+        )
+        .await?;
+        let (resp, updates) = tokio::time::timeout(
+            DEFAULT_IO_TIMEOUT,
+            read_until_response_id(&mut client_reader, req_id),
+        )
+        .await??;
+        assert!(
+            resp.get("error").is_some(),
+            "expected error response for {prompt}: {resp}"
+        );
+        for idx in 1..=3 {
+            let call_id = format!("{prefix}-card-{idx}");
+            let closures = updates
+                .iter()
+                .filter(|f| {
+                    f["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                        && f["params"]["update"]["toolCallId"] == call_id
+                        && f["params"]["update"]["status"] == "failed"
+                })
+                .count();
+            assert_eq!(
+                closures, 1,
+                "expected single failed closure for {call_id} on {prompt}"
+            );
+        }
+    }
+
+    drop(client_to_srv);
+    let _ = tokio::time::timeout(DEFAULT_IO_TIMEOUT, server_task).await?;
+    Ok(())
+}

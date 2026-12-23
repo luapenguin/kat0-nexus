@@ -290,6 +290,29 @@ impl<'a> Child<'a> {
         let line = timeout_at(deadline, self.output.read_line())
             .await
             .map_err(|_| Self::timed_out())??;
+        self.decode_line(line).await
+    }
+
+    pub(super) async fn receive_with_pause(
+        &mut self,
+        idle: std::time::Duration,
+        max_budget: &crate::jsonrpc::PauseAwareBudget,
+        pause_observer: Option<&std::sync::Arc<dyn kat0_nexus_core::runtime::HumanWaitObserver>>,
+    ) -> Result<wire::Frame, CoreError> {
+        if max_budget.is_expired() {
+            return Err(Self::timed_out());
+        }
+        let idle_budget = crate::jsonrpc::PauseAwareBudget::new(idle, pause_observer.cloned());
+        let line = tokio::select! {
+            biased;
+            result = self.output.read_line() => result?,
+            () = max_budget.expired() => return Err(Self::timed_out()),
+            () = idle_budget.expired() => return Err(Self::timed_out()),
+        };
+        self.decode_line(line).await
+    }
+
+    async fn decode_line(&mut self, line: Option<String>) -> Result<wire::Frame, CoreError> {
         let Some(line) = line else {
             if !self.redactions.is_empty() {
                 return Err(CoreError::RuntimeExited("Claude closed stdout".into()));
@@ -375,6 +398,24 @@ impl<'a> Child<'a> {
                 }
                 _ => {}
             }
+        }
+    }
+
+    pub(super) async fn host_callback_with_pause<T>(
+        &mut self,
+        max_budget: &crate::jsonrpc::PauseAwareBudget,
+        callback: impl Future<Output = T>,
+    ) -> Result<T, CoreError> {
+        if max_budget.is_expired() {
+            return Err(Self::timed_out());
+        }
+        tokio::select! {
+            biased;
+            _ = self.process.wait_for_exit() => Err(CoreError::RuntimeExited(
+                "Claude runtime exited during a host callback".to_owned(),
+            )),
+            result = callback => Ok(result),
+            () = max_budget.expired() => Err(Self::timed_out()),
         }
     }
 

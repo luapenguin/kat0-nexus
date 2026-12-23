@@ -18,11 +18,11 @@ use kat0_nexus_core::time::now_epoch_ms;
 use kat0_nexus_core::unicode::escape_for_prompt_title;
 use serde_json::Value;
 
+use super::WorkspacePermissionManager;
 use super::denial::PolicyDenial;
 use super::mediation::requires_permission_audit;
 use super::pending::{PendingPermission, SyntheticCard};
 use super::session_grants::GrantKey;
-use super::{PERMISSION_PROMPT_TIMEOUT, WorkspacePermissionManager};
 
 impl WorkspacePermissionManager {
     /// Prompts Zed for an explicit single-operation escalation (`git commit`,
@@ -51,7 +51,7 @@ impl WorkspacePermissionManager {
             .map_err(|err| PolicyDenial::approval_failure("escalation", &err))?;
         let request = build_escalation_request(seq, &req);
         let (choice, card) = pending
-            .ask(&self.rpc, &request, PERMISSION_PROMPT_TIMEOUT)
+            .ask_interactive(&self.rpc, &request)
             .await
             .map_err(|err| PolicyDenial::approval_failure("escalation", &err))?;
         let (decision, for_session) = match choice.as_str() {

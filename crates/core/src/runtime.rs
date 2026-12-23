@@ -237,12 +237,29 @@ pub enum RuntimePermissionDenial {
     UnsupportedToolRequest,
 }
 
+/// Read-only view of interactive human approval pauses for the active runtime
+/// attempt so adapters can discount human wait time from turn deadlines without
+/// depending on `kat0-nexus-acp` or wall-clock I/O.
+pub trait HumanWaitObserver: Send + Sync {
+    /// Returns `(is_waiting, cumulative_paused_duration, monotonic_version)` at
+    /// the current runtime clock.
+    fn pause_state(&self) -> (bool, std::time::Duration, u64);
+
+    /// Resolves once the monotonic pause version differs from `since_version`.
+    fn wait_for_change(&self, since_version: u64) -> BoxFuture<'_, ()>;
+}
+
 /// Bidirectional host-mediation boundary (`proxy-approver`) injected into
 /// runtime adapters during turns so `codex app-server` (`requestApproval`) and
 /// ACP runtimes (`session/request_permission`, `fs/*`, `terminal/*`) enforce
 /// the exact same centralized workspace policy, `cap-std` containment, and
 /// `kat0-nexus ∩ runtime` intersection.
 pub trait RuntimeHostMediator: Send + Sync {
+    /// Returns the human-wait pause observer for the active attempt of `session_id`, if any.
+    fn human_wait_observer(&self, _session_id: &SessionId) -> Option<Arc<dyn HumanWaitObserver>> {
+        None
+    }
+
     /// Reports a runtime-side denial using a fixed, host-rendered category.
     fn notify_runtime_denial(
         &self,

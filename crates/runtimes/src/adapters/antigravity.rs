@@ -415,12 +415,16 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                 let mut context_usage = events::ContextUsage::default();
                 let callback_started = AtomicBool::new(false);
                 let callback_started_ref = &callback_started;
+                let pause_observer = mediator
+                    .as_ref()
+                    .and_then(|mediator| mediator.human_wait_observer(&session_id));
                 let raw_resp_res = active
                     .client
-                    .send_request_with_handler(
+                    .send_request_with_pause_handler(
                         "session/prompt",
                         params,
                         self.turn_timeouts,
+                        pause_observer,
                         |method, notif| {
                             if method == "session/update" {
                                 context_usage

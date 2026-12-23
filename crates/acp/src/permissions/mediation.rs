@@ -50,6 +50,13 @@ pub(super) fn requires_permission_audit(
 }
 
 impl RuntimeHostMediator for WorkspacePermissionManager {
+    fn human_wait_observer(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<std::sync::Arc<dyn kat0_nexus_core::runtime::HumanWaitObserver>> {
+        self.rpc.permissions.human_wait_observer(session_id)
+    }
+
     fn broker_message(
         &self,
         session_id: SessionId,

@@ -8,7 +8,7 @@ mod reader;
 mod tests;
 mod writer;
 
-pub(crate) use correlation::TurnTimeouts;
+pub(crate) use correlation::{PauseAwareBudget, TurnTimeouts};
 pub(crate) use reader::ChildReader;
 pub use reader::read_bounded_line;
 pub(crate) use writer::ChildStdinHandle;

@@ -130,8 +130,18 @@ pub(super) async fn run(
             // Once a write starts, even a failed write can leave an ambiguous turn.
             submitted = true;
             child.send(&frame, deadline()).await?;
+            let pause_observer = input
+                .host_mediator
+                .as_ref()
+                .and_then(|mediator| mediator.human_wait_observer(&input.session_id));
+            let remaining_max = total_deadline.saturating_duration_since(Instant::now());
+            let max_budget =
+                crate::jsonrpc::PauseAwareBudget::new(remaining_max, pause_observer.clone());
             loop {
-                match child.receive(deadline()).await? {
+                match child
+                    .receive_with_pause(adapter.timeouts.idle, &max_budget, pause_observer.as_ref())
+                    .await?
+                {
                     wire::Frame::System { subtype, session_id } if subtype == "init" => {
                         if session_id.as_deref().is_some_and(|id| id != native.id) {
                             return Err(CoreError::Runtime("Claude reported a different session ID".to_owned()));
@@ -150,7 +160,7 @@ pub(super) async fn run(
                         events.tool_results(message, adapter, &mut sink);
                     }
                     wire::Frame::ControlRequest { request_id, request } => {
-                        let decision = child.host_callback(total_deadline, async {
+                        let decision = child.host_callback_with_pause(&max_budget, async {
                             if request["subtype"] == "mcp_message" {
                                 let tool_name = request["message"]["params"]["name"].as_str();
                                 let discovery = tool_name
@@ -167,7 +177,11 @@ pub(super) async fn run(
                                 super::approvals::respond(adapter, native, &input, &request_id, &request, bash_sandboxed).await
                             }
                         }).await?;
-                        child.send(&decision, deadline()).await?;
+                        let send_budget = adapter.timeouts.idle.min(max_budget.remaining());
+                        if send_budget.is_zero() {
+                            return Err(CoreError::RuntimeTimedOut("Claude stream timed out".to_owned()));
+                        }
+                        child.send(&decision, Instant::now() + send_budget).await?;
                     }
                     wire::Frame::Result { subtype, is_error, usage, errors, result, session_id, model_usage } => {
                         if is_error || subtype != "success" {
