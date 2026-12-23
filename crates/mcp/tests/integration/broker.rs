@@ -1107,14 +1107,15 @@ async fn large_tool_result_without_confirmed_spill_is_bounded_and_inline()
 }
 
 #[tokio::test]
-async fn broker_deadline_includes_approval_and_completes_the_call_sse_body()
+async fn broker_deadline_excludes_approval_and_bounds_upstream_execution()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::time::Duration;
     use tokio::time::{Instant, sleep, timeout};
 
-    #[derive(Default)]
     struct SlowCall {
-        approval_deadline: Mutex<Option<Instant>>,
+        approval_delay: Duration,
+        hang_upstream: std::sync::atomic::AtomicBool,
+        approval_finished_at: Mutex<Option<Instant>>,
         call_deadline: Mutex<Option<Instant>>,
         calls: AtomicUsize,
     }
@@ -1122,11 +1123,11 @@ async fn broker_deadline_includes_approval_and_completes_the_call_sse_body()
     impl McpPermissionPrompter for SlowCall {
         fn request_approval(
             &self,
-            request: McpApprovalRequest,
+            _request: McpApprovalRequest,
         ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>> {
             Box::pin(async move {
-                *self.approval_deadline.lock().await = request.deadline;
-                sleep(Duration::from_millis(40)).await;
+                sleep(self.approval_delay).await;
+                *self.approval_finished_at.lock().await = Some(Instant::now());
                 Ok(McpApprovalOutcome::AllowOnce)
             })
         }
@@ -1160,18 +1161,36 @@ async fn broker_deadline_includes_approval_and_completes_the_call_sse_body()
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 *self.call_deadline.lock().await = Some(deadline);
-                std::future::pending().await
+                if self.hang_upstream.load(Ordering::SeqCst) {
+                    std::future::pending().await
+                } else {
+                    Ok(McpToolInvocationResult {
+                        is_error: false,
+                        text: "upstream-ok".to_owned(),
+                        structured: None,
+                    })
+                }
             })
         }
     }
 
-    let slow = Arc::new(SlowCall::default());
+    let budget = Duration::from_millis(150);
+    // Exceeds `broker_budget (150ms) + BROKER_RESPONSE_GRACE (2s) = 2.15s` to
+    // prove empirically that Tower's TimeoutLayer only bounds HTTP headers and
+    // does not cut an open SSE stream during human approval.
+    let slow = Arc::new(SlowCall {
+        approval_delay: Duration::from_millis(2_300),
+        hang_upstream: std::sync::atomic::AtomicBool::new(false),
+        approval_finished_at: Mutex::new(None),
+        call_deadline: Mutex::new(None),
+        calls: AtomicUsize::new(0),
+    });
     let registry = ToolRegistry::new(vec![slow.clone()]);
     assert!(registry.refresh().await.is_empty());
     let service = McpBrokerService::new(
         registry,
         McpBrokerServiceConfig {
-            broker_budget: Duration::from_millis(250),
+            broker_budget: budget,
             discovery_mode: ToolDiscoveryMode::Direct,
             permissions: McpPermissions::default(),
             read_only: false,
@@ -1216,6 +1235,7 @@ async fn broker_deadline_includes_approval_and_completes_the_call_sse_body()
         .await?
         .error_for_status()?;
 
+    // 1. Approval longer than broker_budget succeeds and gives upstream its fresh budget.
     let response = post(json!({
         "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow_tool"}
     }))
@@ -1228,12 +1248,816 @@ async fn broker_deadline_includes_approval_and_completes_the_call_sse_body()
             .to_str()?
             .starts_with("text/event-stream")
     );
-    let body = timeout(Duration::from_secs(2), response.text()).await??;
-    assert!(body.contains("exceeded the broker deadline"), "{body}");
+    let body = timeout(Duration::from_secs(5), response.text()).await??;
+    assert!(body.contains("upstream-ok"), "{body}");
     assert_eq!(slow.calls.load(Ordering::SeqCst), 1);
-    let approval = *slow.approval_deadline.lock().await;
-    assert!(approval.is_some());
-    assert_eq!(*slow.call_deadline.lock().await, approval);
+    let approved_at = slow
+        .approval_finished_at
+        .lock()
+        .await
+        .ok_or("missing approval completion timestamp")?;
+    let call_deadline = slow
+        .call_deadline
+        .lock()
+        .await
+        .ok_or("missing upstream deadline")?;
+    assert!(call_deadline > approved_at);
+    assert!(call_deadline.saturating_duration_since(approved_at) <= budget);
+
+    // 2. Slow upstream still times out strictly at broker_budget after approval.
+    slow.hang_upstream.store(true, Ordering::SeqCst);
+    let response = post(json!({
+        "jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slow_tool"}
+    }))
+    .header("mcp-session-id", &session)
+    .send()
+    .await?
+    .error_for_status()?;
+    let body = timeout(Duration::from_secs(5), response.text()).await??;
+    assert!(body.contains("exceeded the broker deadline"), "{body}");
+    assert_eq!(slow.calls.load(Ordering::SeqCst), 2);
+    broker.shutdown().await;
+
+    // 3. Production start_scoped() stateless + negotiated 2026-07-28 request
+    //    (which defers HTTP headers until the first message) also survives an
+    //    approval exceeding `broker_budget + BROKER_RESPONSE_GRACE` (2.3s > 2.15s).
+    slow.hang_upstream.store(false, Ordering::SeqCst);
+    let registry_scoped = ToolRegistry::new(vec![slow.clone()]);
+    assert!(registry_scoped.refresh().await.is_empty());
+    let scoped_service = McpBrokerService::new(
+        registry_scoped,
+        McpBrokerServiceConfig {
+            broker_budget: budget,
+            discovery_mode: ToolDiscoveryMode::Direct,
+            permissions: McpPermissions::default(),
+            read_only: false,
+            limits: PayloadLimits::default(),
+        },
+        SharedRedactor::default(),
+        None,
+        None,
+        slow.clone(),
+        Arc::new(NoopToolEventRecorder),
+    );
+    let mut scoped_broker =
+        LocalHttpBroker::start_scoped(BrokerBindTarget::ephemeral_loopback(), true, scoped_service)
+            .await?;
+    let ws = CanonicalWorkspaceRoot::new("/workspace/negotiated-timeout")?;
+    let scoped_token =
+        scoped_broker.issue_session_token(SessionId::new("negotiated-session")?, ws)?;
+    let negotiated_resp = http
+        .post(scoped_broker.endpoint_url())
+        .bearer_auth(scoped_token.expose_secret())
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", "slow_tool")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "slow_tool",
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1.0"}
+                }
+            }
+        }))
+        .send()
+        .await?;
+    let status = negotiated_resp.status();
+    let negotiated_body = timeout(Duration::from_secs(5), negotiated_resp.text()).await??;
+    assert!(
+        status.is_success(),
+        "negotiated 2026-07-28 failed: status={status} body={negotiated_body}"
+    );
+    assert!(negotiated_body.contains("upstream-ok"), "{negotiated_body}");
+    assert_eq!(slow.calls.load(Ordering::SeqCst), 3);
+    scoped_broker.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn broker_http_cancel_and_disconnect_drop_pending_approval_without_invoking_upstream()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+
+    struct DropTrackingPrompter {
+        started: Notify,
+        dropped: Notify,
+        dropped_count: AtomicUsize,
+        calls: AtomicUsize,
+    }
+
+    struct DropGuard<'a>(&'a Notify, &'a AtomicUsize);
+    impl Drop for DropGuard<'_> {
+        fn drop(&mut self) {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.notify_one();
+        }
+    }
+
+    impl McpPermissionPrompter for DropTrackingPrompter {
+        fn request_approval(
+            &self,
+            _request: McpApprovalRequest,
+        ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>> {
+            Box::pin(async move {
+                let _guard = DropGuard(&self.dropped, &self.dropped_count);
+                self.started.notify_one();
+                std::future::pending().await
+            })
+        }
+    }
+
+    impl McpUpstreamClient for DropTrackingPrompter {
+        fn server_name(&self) -> &str {
+            "cancel_upstream"
+        }
+
+        fn list_tools(&self) -> BoxFuture<'_, Result<Vec<McpToolDescriptor>, CoreError>> {
+            Box::pin(async {
+                Ok(vec![McpToolDescriptor {
+                    server_name: "cancel_upstream".to_owned(),
+                    name: "cancel_tool".to_owned(),
+                    upstream_name: "cancel_tool".to_owned(),
+                    description: None,
+                    input_schema: json!({"type": "object"}),
+                    sensitive: false,
+                    external_resource: false,
+                }])
+            })
+        }
+
+        fn call_tool(
+            &self,
+            _: &str,
+            _: Option<Map<String, Value>>,
+            _: tokio::time::Instant,
+        ) -> BoxFuture<'_, Result<McpToolInvocationResult, CoreError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(McpToolInvocationResult {
+                    is_error: false,
+                    text: "should-not-run".to_owned(),
+                    structured: None,
+                })
+            })
+        }
+    }
+
+    let tracker = Arc::new(DropTrackingPrompter {
+        started: Notify::new(),
+        dropped: Notify::new(),
+        dropped_count: AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
+    });
+    let wait_dropped = |target: usize| {
+        let tracker = Arc::clone(&tracker);
+        async move {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if tracker.dropped_count.load(Ordering::SeqCst) >= target {
+                        return;
+                    }
+                    tracker.dropped.notified().await;
+                }
+            })
+            .await
+        }
+    };
+    let registry = ToolRegistry::new(vec![tracker.clone()]);
+    assert!(registry.refresh().await.is_empty());
+    let service = McpBrokerService::new(
+        registry,
+        McpBrokerServiceConfig {
+            broker_budget: Duration::from_secs(5),
+            discovery_mode: ToolDiscoveryMode::Direct,
+            permissions: McpPermissions::default(),
+            read_only: false,
+            limits: PayloadLimits::default(),
+        },
+        SharedRedactor::default(),
+        None,
+        None,
+        tracker.clone(),
+        Arc::new(NoopToolEventRecorder),
+    );
+    let mut broker =
+        LocalHttpBroker::start_scoped(BrokerBindTarget::ephemeral_loopback(), true, service)
+            .await?;
+    let ws = CanonicalWorkspaceRoot::new("/workspace/cancel-test")?;
+    let ws_c = ws.clone();
+    let session_a = SessionId::new("mcp-cancel-session-a")?;
+    let session_b = SessionId::new("mcp-cancel-session-b")?;
+    let token_a = broker.issue_session_token(session_a.clone(), ws.clone())?;
+    let token_b = broker.issue_session_token(session_b.clone(), ws)?;
+    let http = reqwest::Client::new();
+    let post_with = |tok: &SecretString, body: Value| {
+        http.post(broker.endpoint_url())
+            .bearer_auth(tok.expose_secret())
+            .header("accept", "application/json, text/event-stream")
+            .json(&body)
+    };
+
+    // Case A: Production start_scoped() stateless HTTP mode correlates notifications/cancelled
+    // strictly by authenticated session token (cross-session cancel is ignored).
+    let response_a = post_with(
+        &token_a,
+        json!({"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"cancel_tool"}}),
+    )
+    .send()
+    .await?
+    .error_for_status()?;
+    timeout(Duration::from_secs(5), tracker.started.notified()).await?;
+
+    // Cross-session cancellation with session B's token must NOT cancel session A's request.
+    post_with(
+        &token_b,
+        json!({
+            "jsonrpc":"2.0",
+            "method":"notifications/cancelled",
+            "params":{"requestId":42,"reason":"wrong session"}
+        }),
+    )
+    .send()
+    .await?
+    .error_for_status()?;
+    assert!(
+        timeout(Duration::from_millis(150), tracker.dropped.notified())
+            .await
+            .is_err(),
+        "notifications/cancelled from another session must not cancel session A"
+    );
+
+    // Same-session cancellation with session A's token immediately drops approval.
+    post_with(
+        &token_a,
+        json!({
+            "jsonrpc":"2.0",
+            "method":"notifications/cancelled",
+            "params":{"requestId":42,"reason":"client timeout"}
+        }),
+    )
+    .send()
+    .await?
+    .error_for_status()?;
+    timeout(Duration::from_secs(5), tracker.dropped.notified()).await?;
+    let body_a = timeout(Duration::from_secs(5), response_a.text()).await??;
+    assert!(body_a.contains("cancelled"), "{body_a}");
+    assert_eq!(tracker.calls.load(Ordering::SeqCst), 0);
+
+    // Case B: Session identity revocation drops in-flight approval immediately with 0 upstream calls.
+    let response_rev = post_with(
+        &token_a,
+        json!({"jsonrpc":"2.0","id":43,"method":"tools/call","params":{"name":"cancel_tool"}}),
+    )
+    .send()
+    .await?
+    .error_for_status()?;
+    timeout(Duration::from_secs(5), tracker.started.notified()).await?;
+    broker.revoke_session_tokens(&session_a);
+    timeout(Duration::from_secs(5), tracker.dropped.notified()).await?;
+    drop(response_rev);
+    assert_eq!(tracker.calls.load(Ordering::SeqCst), 0);
+
+    // Case C: 64 concurrent real HTTP approvals in start_scoped() + 65th rejected as overloaded.
+    let mut responses = Vec::with_capacity(64);
+    for idx in 1..=64_u64 {
+        let resp = post_with(
+            &token_b,
+            json!({"jsonrpc":"2.0","id":1000 + idx,"method":"tools/call","params":{"name":"cancel_tool"}}),
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+        timeout(Duration::from_secs(5), tracker.started.notified()).await?;
+        responses.push(resp);
+    }
+    let resp_65 = post_with(
+        &token_b,
+        json!({"jsonrpc":"2.0","id":2000,"method":"tools/call","params":{"name":"cancel_tool"}}),
+    )
+    .send()
+    .await?;
+    assert_eq!(resp_65.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let body_65 = timeout(Duration::from_secs(5), resp_65.text()).await??;
+    assert!(body_65.contains("overloaded"), "{body_65}");
+
+    // Cancel one slot (1001) and prove a new call immediately acquires the recovered slot.
+    post_with(
+        &token_b,
+        json!({
+            "jsonrpc":"2.0",
+            "method":"notifications/cancelled",
+            "params":{"requestId":1001,"reason":"free slot"}
+        }),
+    )
+    .send()
+    .await?
+    .error_for_status()?;
+    timeout(Duration::from_secs(5), tracker.dropped.notified()).await?;
+
+    let recovered = post_with(
+        &token_b,
+        json!({"jsonrpc":"2.0","id":2001,"method":"tools/call","params":{"name":"cancel_tool"}}),
+    )
+    .send()
+    .await?
+    .error_for_status()?;
+    timeout(Duration::from_secs(5), tracker.started.notified()).await?;
+    responses.push(recovered);
+
+    // Revoking session B drops all 64 open approvals and restores all 64 slots.
+    let before_b_revoke = tracker.dropped_count.load(Ordering::SeqCst);
+    broker.revoke_session_tokens(&session_b);
+    wait_dropped(before_b_revoke + 64).await?;
+    drop(responses);
+    let session_c = SessionId::new("mcp-cancel-session-c")?;
+    let token_c = broker.issue_session_token(session_c.clone(), ws_c.clone())?;
+    let mut recovered_all = Vec::with_capacity(64);
+    for idx in 1..=64_u64 {
+        let resp = post_with(
+            &token_c,
+            json!({"jsonrpc":"2.0","id":3000 + idx,"method":"tools/call","params":{"name":"cancel_tool"}}),
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+        timeout(Duration::from_secs(5), tracker.started.notified()).await?;
+        recovered_all.push(resp);
+    }
+    let before_c_revoke = tracker.dropped_count.load(Ordering::SeqCst);
+    broker.revoke_session_tokens(&session_c);
+    wait_dropped(before_c_revoke + 64).await?;
+    drop(recovered_all);
+
+    // Case D1: Post-header SSE body drop alone (no notifications/cancelled) triggers
+    // rmcp's CancelOnDisconnect -> RequestContext.ct -> drops approval with 0 upstream calls.
+    let session_d = SessionId::new("mcp-cancel-session-d")?;
+    let token_d = broker.issue_session_token(session_d, ws_c)?;
+    let post_header_resp = post_with(
+        &token_d,
+        json!({"jsonrpc":"2.0","id":4001,"method":"tools/call","params":{"name":"cancel_tool"}}),
+    )
+    .send()
+    .await?
+    .error_for_status()?;
+    timeout(Duration::from_secs(5), tracker.started.notified()).await?;
+    let before_d1 = tracker.dropped_count.load(Ordering::SeqCst);
+    drop(post_header_resp);
+    wait_dropped(before_d1 + 1)
+        .await
+        .map_err(|_| "Case D1 post-header SSE drop timed out")?;
+    assert_eq!(tracker.calls.load(Ordering::SeqCst), 0);
+
+    // Case D2: Pre-header client abort (negotiated 2026-07-28 defers headers until first
+    // message; aborting the in-flight HTTP request after handler entry drops the approval).
+    let pre_header_client = reqwest::Client::new();
+    let pre_header_url = broker.endpoint_url().to_owned();
+    let pre_header_tok = token_d.expose_secret().to_owned();
+    let pre_header_task = tokio::spawn(async move {
+        let _ = pre_header_client
+            .post(pre_header_url)
+            .bearer_auth(pre_header_tok)
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", "tools/call")
+            .header("mcp-name", "cancel_tool")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4002,
+                "method": "tools/call",
+                "params": {
+                    "name": "cancel_tool",
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                        "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1.0"}
+                    }
+                }
+            }))
+            .send()
+            .await;
+    });
+    timeout(Duration::from_secs(5), tracker.started.notified())
+        .await
+        .map_err(|_| "Case D2 started timed out")?;
+    let before_d2 = tracker.dropped_count.load(Ordering::SeqCst);
+    pre_header_task.abort();
+    let _ = pre_header_task.await;
+    wait_dropped(before_d2 + 1)
+        .await
+        .map_err(|_| "Case D2 pre-header abort timed out")?;
+    assert_eq!(tracker.calls.load(Ordering::SeqCst), 0);
+
+    broker.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn broker_64_negotiated_approvals_do_not_block_tools_list_cancel_or_fail_fast_503()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+
+    struct SaturationPrompter {
+        started: Notify,
+        started_count: AtomicUsize,
+        dropped: Notify,
+        dropped_count: AtomicUsize,
+        calls: AtomicUsize,
+    }
+
+    struct DropCounter<'a>(&'a SaturationPrompter);
+    impl Drop for DropCounter<'_> {
+        fn drop(&mut self) {
+            self.0.dropped_count.fetch_add(1, Ordering::SeqCst);
+            self.0.dropped.notify_one();
+        }
+    }
+
+    impl McpPermissionPrompter for SaturationPrompter {
+        fn request_approval(
+            &self,
+            _request: McpApprovalRequest,
+        ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>> {
+            Box::pin(async move {
+                let _guard = DropCounter(self);
+                self.started_count.fetch_add(1, Ordering::SeqCst);
+                self.started.notify_one();
+                std::future::pending().await
+            })
+        }
+    }
+
+    impl McpUpstreamClient for SaturationPrompter {
+        fn server_name(&self) -> &str {
+            "sat"
+        }
+        fn list_tools(&self) -> BoxFuture<'_, Result<Vec<McpToolDescriptor>, CoreError>> {
+            Box::pin(async {
+                Ok(vec![McpToolDescriptor {
+                    server_name: "sat".to_owned(),
+                    name: "sat_tool".to_owned(),
+                    upstream_name: "sat_tool".to_owned(),
+                    description: Some("Blocks in approval".to_owned()),
+                    input_schema: json!({"type":"object"}),
+                    sensitive: true,
+                    external_resource: true,
+                }])
+            })
+        }
+        fn call_tool(
+            &self,
+            _: &str,
+            _: Option<Map<String, Value>>,
+            _: tokio::time::Instant,
+        ) -> BoxFuture<'_, Result<McpToolInvocationResult, CoreError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(McpToolInvocationResult {
+                    is_error: false,
+                    text: "should-not-run".to_owned(),
+                    structured: None,
+                })
+            })
+        }
+    }
+
+    let tracker = Arc::new(SaturationPrompter {
+        started: Notify::new(),
+        started_count: AtomicUsize::new(0),
+        dropped: Notify::new(),
+        dropped_count: AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
+    });
+    let wait_started = |target: usize, limit: Duration| {
+        let tracker = Arc::clone(&tracker);
+        async move {
+            timeout(limit, async {
+                loop {
+                    if tracker.started_count.load(Ordering::SeqCst) >= target {
+                        return;
+                    }
+                    tracker.started.notified().await;
+                }
+            })
+            .await
+        }
+    };
+    let wait_dropped = |target: usize, limit: Duration| {
+        let tracker = Arc::clone(&tracker);
+        async move {
+            timeout(limit, async {
+                loop {
+                    if tracker.dropped_count.load(Ordering::SeqCst) >= target {
+                        return;
+                    }
+                    tracker.dropped.notified().await;
+                }
+            })
+            .await
+        }
+    };
+
+    let registry = ToolRegistry::new(vec![tracker.clone()]);
+    assert!(registry.refresh().await.is_empty());
+    let service = McpBrokerService::new(
+        registry,
+        McpBrokerServiceConfig {
+            broker_budget: Duration::from_secs(5),
+            discovery_mode: ToolDiscoveryMode::Direct,
+            permissions: McpPermissions::default(),
+            read_only: false,
+            limits: PayloadLimits::default(),
+        },
+        SharedRedactor::default(),
+        None,
+        None,
+        tracker.clone(),
+        Arc::new(NoopToolEventRecorder),
+    );
+    let mut broker =
+        LocalHttpBroker::start_scoped(BrokerBindTarget::ephemeral_loopback(), true, service)
+            .await?;
+    let ws = CanonicalWorkspaceRoot::new("/workspace/sat-negotiated")?;
+    let session_a = SessionId::new("mcp-sat-session-a")?;
+    let session_b = SessionId::new("mcp-sat-session-b")?;
+    let token_a = broker.issue_session_token(session_a.clone(), ws.clone())?;
+    let token_b = broker.issue_session_token(session_b.clone(), ws)?;
+    let http = reqwest::Client::new();
+    let endpoint = broker.endpoint_url().to_owned();
+
+    let negotiated_call_body = |id: u64| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "sat_tool",
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1.0"}
+                }
+            }
+        })
+    };
+
+    // Open 64 concurrent negotiated 2026-07-28 `tools/call` approvals on session A.
+    // Negotiated requests defer HTTP headers until the handler emits its first message.
+    let mut tasks = Vec::with_capacity(65);
+    for id in 1..=64_u64 {
+        let client = http.clone();
+        let url = endpoint.clone();
+        let tok = token_a.expose_secret().to_owned();
+        let body = negotiated_call_body(id);
+        tasks.push(tokio::spawn(async move {
+            let _ = client
+                .post(url)
+                .bearer_auth(tok)
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-protocol-version", "2026-07-28")
+                .header("mcp-method", "tools/call")
+                .header("mcp-name", "sat_tool")
+                .json(&body)
+                .send()
+                .await;
+        }));
+    }
+    wait_started(64, Duration::from_secs(5))
+        .await
+        .map_err(|_| "64 negotiated approvals did not enter prompter in time")?;
+
+    // 1. Session B `tools/list` must respond promptly (never queued behind the 64 open approvals).
+    let tools_list_resp = timeout(
+        Duration::from_secs(5),
+        http.post(&endpoint)
+            .bearer_auth(token_b.expose_secret())
+            .header("accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc":"2.0","id":9001,"method":"tools/list","params":{}}))
+            .send(),
+    )
+    .await
+    .map_err(|_| "tools/list blocked behind 64 open negotiated approvals")??;
+    assert_eq!(tools_list_resp.status(), reqwest::StatusCode::OK);
+    let tools_list_body = timeout(Duration::from_secs(5), tools_list_resp.text()).await??;
+    assert!(tools_list_body.contains("sat_tool"), "{tools_list_body}");
+
+    // 2. A 65th negotiated `tools/call` must fail fast with 503 (never queue).
+    let resp_65 = timeout(
+        Duration::from_secs(5),
+        http.post(&endpoint)
+            .bearer_auth(token_b.expose_secret())
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", "tools/call")
+            .header("mcp-name", "sat_tool")
+            .json(&negotiated_call_body(65))
+            .send(),
+    )
+    .await
+    .map_err(|_| "65th negotiated tools/call queued instead of failing fast with 503")??;
+    assert_eq!(resp_65.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let body_65 = timeout(Duration::from_secs(5), resp_65.text()).await??;
+    assert!(body_65.contains("overloaded"), "{body_65}");
+
+    // 3. `notifications/cancelled` from session A must bypass slot saturation, drop
+    //    approval #1, and free a slot so a new negotiated `tools/call` starts immediately.
+    let cancel_resp = timeout(
+        Duration::from_secs(5),
+        http.post(&endpoint)
+            .bearer_auth(token_a.expose_secret())
+            .header("accept", "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {"requestId": 1, "reason": "free saturated slot"}
+            }))
+            .send(),
+    )
+    .await
+    .map_err(|_| "notifications/cancelled blocked behind 64 open negotiated approvals")??;
+    assert!(
+        cancel_resp.status().is_success(),
+        "unexpected cancel status: {}",
+        cancel_resp.status()
+    );
+    wait_dropped(1, Duration::from_secs(5))
+        .await
+        .map_err(|_| "cancelled negotiated approval #1 was not dropped")?;
+
+    let client_66 = http.clone();
+    let url_66 = endpoint.clone();
+    let tok_66 = token_b.expose_secret().to_owned();
+    let body_66 = negotiated_call_body(66);
+    tasks.push(tokio::spawn(async move {
+        let _ = client_66
+            .post(url_66)
+            .bearer_auth(tok_66)
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", "tools/call")
+            .header("mcp-name", "sat_tool")
+            .json(&body_66)
+            .send()
+            .await;
+    }));
+    wait_started(65, Duration::from_secs(5))
+        .await
+        .map_err(|_| "new negotiated tools/call did not start after slot was freed")?;
+
+    // Clean up all remaining open approvals.
+    broker.revoke_session_tokens(&session_a);
+    broker.revoke_session_tokens(&session_b);
+    wait_dropped(65, Duration::from_secs(5))
+        .await
+        .map_err(|_| "remaining negotiated approvals did not drop after revocation")?;
+    for task in tasks {
+        task.abort();
+        let _ = task.await;
+    }
+    assert_eq!(tracker.calls.load(Ordering::SeqCst), 0);
+
+    broker.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn broker_bounds_concurrent_body_reads_fail_fast_and_recovers_on_disconnect()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpStream;
+    use tokio::time::{Instant, sleep, timeout};
+
+    const INGRESS_LIMIT: usize = 64;
+
+    let upstream = Arc::new(FakeUpstream {
+        name: "ingress".to_owned(),
+        tools: vec![McpToolDescriptor {
+            server_name: "ingress".to_owned(),
+            name: "ingress_tool".to_owned(),
+            upstream_name: "ingress_tool".to_owned(),
+            description: Some("Ingress limit probe".to_owned()),
+            input_schema: json!({"type":"object"}),
+            sensitive: false,
+            external_resource: false,
+        }],
+        secret_echo: None,
+    });
+    let registry = ToolRegistry::new(vec![upstream]);
+    assert!(registry.refresh().await.is_empty());
+    let service = McpBrokerService::new(
+        registry,
+        McpBrokerServiceConfig {
+            broker_budget: Duration::from_secs(30),
+            discovery_mode: ToolDiscoveryMode::Direct,
+            permissions: McpPermissions::default(),
+            read_only: false,
+            limits: PayloadLimits::default(),
+        },
+        SharedRedactor::default(),
+        None,
+        None,
+        Arc::new(CountingPrompter {
+            outcome: McpApprovalOutcome::DenySession,
+            calls: AtomicUsize::new(0),
+        }),
+        Arc::new(NoopToolEventRecorder),
+    );
+    let mut broker =
+        LocalHttpBroker::start_scoped(BrokerBindTarget::ephemeral_loopback(), true, service)
+            .await?;
+    let session = SessionId::new("mcp-ingress-session")?;
+    let token = broker.issue_session_token(
+        session.clone(),
+        CanonicalWorkspaceRoot::new("/workspace/ingress")?,
+    )?;
+    let endpoint = broker.endpoint_url().to_owned();
+    let authority = endpoint
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split('/').next())
+        .ok_or("unexpected broker endpoint format")?
+        .to_owned();
+    let http = reqwest::Client::new();
+
+    // An unauthenticated stalled body must never consume an ingress slot.
+    let stalled_head = |auth: &str| {
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: {authority}\r\n{auth}Content-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nContent-Length: 4096\r\n\r\n{{"
+        )
+    };
+    let mut unauthenticated = Vec::with_capacity(INGRESS_LIMIT);
+    for _ in 0..INGRESS_LIMIT {
+        let mut stream = TcpStream::connect(&authority).await?;
+        stream.write_all(stalled_head("").as_bytes()).await?;
+        unauthenticated.push(stream);
+    }
+
+    let tools_list = || {
+        http.post(&endpoint)
+            .bearer_auth(token.expose_secret())
+            .header("accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc":"2.0","id":7001,"method":"tools/list","params":{}}))
+            .send()
+    };
+    let ok = timeout(Duration::from_secs(5), tools_list()).await??;
+    assert_eq!(ok.status(), reqwest::StatusCode::OK);
+    drop(unauthenticated);
+
+    // Authenticated clients that send headers but stall the body hold an
+    // ingress slot each while their body is buffered.
+    let bearer = format!("Authorization: Bearer {}\r\n", token.expose_secret());
+    let mut stalled = Vec::with_capacity(INGRESS_LIMIT);
+    for _ in 0..INGRESS_LIMIT {
+        let mut stream = TcpStream::connect(&authority).await?;
+        stream.write_all(stalled_head(&bearer).as_bytes()).await?;
+        stalled.push(stream);
+    }
+
+    // Once every slot is held, further POSTs fail fast with 503 instead of
+    // buffering another body (they never wait for a slot).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let started = Instant::now();
+        let resp = timeout(Duration::from_secs(2), tools_list()).await??;
+        if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            assert!(started.elapsed() < Duration::from_secs(2));
+            let body = timeout(Duration::from_secs(2), resp.text()).await??;
+            assert!(body.contains("overloaded"), "{body}");
+            break;
+        }
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        if Instant::now() >= deadline {
+            return Err("ingress slots were never saturated by stalled bodies".into());
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    // Disconnecting the stalled clients releases their slots.
+    drop(stalled);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let resp = timeout(Duration::from_secs(2), tools_list()).await??;
+        if resp.status() == reqwest::StatusCode::OK {
+            break;
+        }
+        assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        if Instant::now() >= deadline {
+            return Err("ingress slots were not released after client disconnect".into());
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    broker.revoke_session_tokens(&session);
     broker.shutdown().await;
     Ok(())
 }

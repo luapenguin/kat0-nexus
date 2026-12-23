@@ -506,11 +506,15 @@ impl RuntimeAdapter for CodexAppServerAdapter {
 
                 let callback_started = AtomicBool::new(false);
                 let callback_started_ref = &callback_started;
+                let pause_observer = mediator
+                    .as_ref()
+                    .and_then(|mediator| mediator.human_wait_observer(&session_id));
                 let start_res = client
-                    .send_request_with_handler(
+                    .send_request_with_pause_handler(
                         "turn/start",
                         params,
                         TurnTimeouts::fixed(CODEX_RPC_TIMEOUT),
+                        pause_observer.clone(),
                         |method, notif| {
                             if !notifications.observe(method, notif) {
                                 handle_codex_notification(
@@ -625,8 +629,9 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                         Ok(done)
                     } else {
                         client
-                            .read_notifications_until_with_handler(
+                            .read_notifications_until_with_pause_handler(
                                 self.turn_timeouts,
+                                pause_observer,
                                 |method, notif| {
                                     if !notifications.observe(method, notif) {
                                         handle_codex_notification(

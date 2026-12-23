@@ -23,7 +23,7 @@ pub(crate) enum OutboundRpcError {
     Disconnected,
     ChannelClosed,
     QueueTimedOut,
-    ApprovalDeadlineElapsed,
+    ApprovalWaitCapExceeded,
     TimedOut,
     Cancelled,
     IdRangeExhausted,
@@ -43,8 +43,8 @@ impl std::fmt::Display for OutboundRpcError {
             Self::ChannelClosed => {
                 f.write_str("the ACP outbound channel closed before sending the request")
             }
-            Self::ApprovalDeadlineElapsed => {
-                f.write_str("the approval deadline elapsed before preparation")
+            Self::ApprovalWaitCapExceeded => {
+                f.write_str("the cumulative interactive approval wait cap was exceeded")
             }
             Self::QueueTimedOut => {
                 f.write_str("the ACP outbound queue did not accept the request before its deadline")
@@ -155,24 +155,32 @@ impl OutboundClientRpc {
     }
 
     /// Correlates a client request with its single terminal response.
+    ///
+    /// Enqueue and response waits share a single absolute deadline so
+    /// conventional client RPCs (`fs/*`, `elicitation/create`) never exceed
+    /// their configured timeout under queue backpressure.
     pub(crate) async fn send_request(
         &self,
         method: &str,
         params: Value,
         timeout: Duration,
     ) -> Result<Value, OutboundRpcError> {
-        self.request_with_enqueue(method, params, timeout, None, || {})
+        let now = Instant::now();
+        let deadline = now.checked_add(timeout);
+        self.request_with_enqueue(method, params, timeout, None, move || Ok(deadline))
             .await
     }
 
-    /// Sends a request whose lifetime is also bounded by a local cancellation signal.
+    /// Sends a request whose enqueue wait is bounded by `enqueue_timeout` and
+    /// whose response deadline is computed atomically inside `on_enqueue` once
+    /// the outbound slot is acquired.
     pub(crate) async fn request_with_enqueue(
         &self,
         method: &str,
         params: Value,
-        timeout: Duration,
+        enqueue_timeout: Duration,
         cancellation: Option<&watch::Sender<bool>>,
-        on_enqueue: impl FnOnce(),
+        on_enqueue: impl FnOnce() -> Result<Option<Instant>, OutboundRpcError>,
     ) -> Result<Value, OutboundRpcError> {
         let mut disconnected = self.disconnected.subscribe();
         let (response, rx) = oneshot::channel();
@@ -215,15 +223,21 @@ impl OutboundClientRpc {
             }
         };
         tokio::pin!(cancelled);
-        let deadline = Instant::now() + timeout;
+        let enqueue_deadline = Instant::now().checked_add(enqueue_timeout);
         let permit = tokio::select! {
             biased;
             _ = &mut cancelled => return Err(OutboundRpcError::Cancelled),
             _ = disconnected.wait_for(|closed| *closed) => return Err(OutboundRpcError::Disconnected),
-            _ = tokio::time::sleep_until(deadline) => return Err(OutboundRpcError::QueueTimedOut),
+            _ = async {
+                if let Some(deadline) = enqueue_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => return Err(OutboundRpcError::QueueTimedOut),
             permit = self.out_tx.reserve() => permit.map_err(|_| OutboundRpcError::ChannelClosed)?,
         };
-        {
+        let response_deadline = {
             let mut pending = self.lock();
             let request = pending
                 .requests
@@ -237,17 +251,23 @@ impl OutboundClientRpc {
             if *self.disconnected.borrow() {
                 return Err(OutboundRpcError::Disconnected);
             }
+            let deadline = on_enqueue()?;
             permit.send(frame);
             request.enqueued = true;
-            on_enqueue();
-        }
-
+            deadline
+        };
         tokio::pin!(rx);
         let outcome = tokio::select! {
             biased;
             result = &mut rx => return result.unwrap_or(Err(OutboundRpcError::Disconnected)),
             _ = &mut cancelled => OutboundRpcError::Cancelled,
-            _ = tokio::time::sleep_until(deadline) => OutboundRpcError::TimedOut,
+            _ = async {
+                if let Some(deadline) = response_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => OutboundRpcError::TimedOut,
         };
         if let Some(frame) = cleanup.abandon() {
             self.deliver_cleanup(frame).await;
@@ -373,6 +393,46 @@ mod tests {
             serde_json::json!({
                 "jsonrpc":"2.0", "method":"$/cancel_request", "params":{"requestId":frame["id"]}
             })
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_request_shares_single_absolute_deadline_across_enqueue_and_response()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (tx, mut rx) = mpsc::channel::<Value>(1);
+        // Saturate the single outbound slot to induce enqueue backpressure.
+        tx.send(serde_json::json!({"filler": true})).await?;
+        let rpc = OutboundClientRpc::new(tx);
+
+        let started = Instant::now();
+        let req = rpc.send_request(
+            "fs/read_text_file",
+            serde_json::json!({"path": "a.txt"}),
+            Duration::from_millis(120),
+        );
+        tokio::pin!(req);
+
+        // Hold queue backpressure for 70ms, then free the slot so the request enqueues
+        // with only ~50ms remaining on its single absolute deadline.
+        tokio::select! {
+            biased;
+            res = &mut req => return Err(format!("unexpected early completion: {res:?}").into()),
+            () = tokio::time::sleep(Duration::from_millis(70)) => {}
+        }
+        let _filler = rx.recv().await.ok_or("missing filler")?;
+        let frame = tokio::select! {
+            frame = rx.recv() => frame.ok_or("missing request frame")?,
+            res = &mut req => return Err(format!("unexpected completion before enqueue: {res:?}").into()),
+        };
+        assert_eq!(frame["method"], "fs/read_text_file");
+
+        let outcome = req.await;
+        let elapsed = started.elapsed();
+        assert!(matches!(outcome, Err(OutboundRpcError::TimedOut)));
+        assert!(
+            elapsed < Duration::from_millis(180),
+            "enqueue + response must share one 120ms deadline (elapsed {elapsed:?})"
         );
         Ok(())
     }

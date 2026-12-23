@@ -35,8 +35,6 @@ pub use http_auth::LocalHttpBroker;
 /// an MCP tool invocation evaluates to [`kat0_nexus_core::permissions::PermissionDecision::Ask`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpApprovalRequest {
-    /// Absolute broker deadline for approval and upstream execution.
-    pub deadline: Option<tokio::time::Instant>,
     /// Logical server name owning the tool.
     pub server_name: String,
     /// Exposed tool name requested.
@@ -66,10 +64,38 @@ pub enum McpApprovalOutcome {
     Deny,
 }
 
-/// Deferred notification of the broker's final approval decision.
-///
-/// Returns whether approval still permits invocation after the notification.
-pub type McpApprovalCompletion<'a> = Box<dyn FnOnce(bool) -> BoxFuture<'a, bool> + Send + 'a>;
+/// Deferred liveness probe and terminal card closure for an MCP approval.
+pub struct McpApprovalCompletion<'a> {
+    is_live: Box<dyn Fn() -> bool + Send + Sync + 'a>,
+    finish: Box<dyn FnOnce(bool) -> BoxFuture<'a, bool> + Send + 'a>,
+}
+
+impl<'a> McpApprovalCompletion<'a> {
+    /// Creates a completion handle backed by a synchronous liveness check and
+    /// a terminal card closure callback.
+    #[must_use]
+    pub fn new(
+        is_live: impl Fn() -> bool + Send + Sync + 'a,
+        finish: impl FnOnce(bool) -> BoxFuture<'a, bool> + Send + 'a,
+    ) -> Self {
+        Self {
+            is_live: Box::new(is_live),
+            finish: Box::new(finish),
+        }
+    }
+
+    /// Returns `true` while the originating approval remains live and uncancelled.
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        (self.is_live)()
+    }
+
+    /// Closes the approval card with its final decision and returns whether
+    /// execution is still permitted after the notification.
+    pub fn finish(self, granted: bool) -> BoxFuture<'a, bool> {
+        (self.finish)(granted)
+    }
+}
 
 /// A client's choice and optional final notification.
 pub type McpApproval<'a> = (McpApprovalOutcome, Option<McpApprovalCompletion<'a>>);
@@ -196,6 +222,7 @@ pub struct McpBrokerService {
     recorder: Arc<dyn ToolEventRecorder>,
     revoked: Arc<AtomicBool>,
     session_grants: Arc<tokio::sync::Mutex<crate::session_grants::SessionGrants>>,
+    inflight_calls: Arc<tokio::sync::Semaphore>,
 }
 
 impl fmt::Debug for McpBrokerService {
@@ -230,6 +257,9 @@ impl McpBrokerService {
             recorder,
             revoked: Arc::new(AtomicBool::new(false)),
             session_grants: Arc::default(),
+            inflight_calls: Arc::new(tokio::sync::Semaphore::new(
+                http_auth::MAX_BROKER_INFLIGHT_REQUESTS,
+            )),
         }
     }
 

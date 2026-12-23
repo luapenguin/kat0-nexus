@@ -56,3 +56,80 @@ MCP conserva la prioridad del perfil de solo lectura y de los grants persistidos
 incluido el rechazo heredado por nombre corto. Los grants de sesión usan una
 identidad de turno autenticada y un nombre de herramienta cualificado. Se
 mantienen en memoria y se invalidan al cerrar la sesión o revocar la raíz.
+
+## Actualización (fixes v0.5.1, Etapa 2)
+
+- **Espera humana sin cortes cortos y cota defensiva (`8 h`):** se eliminan los
+  cortes fijos de `120 s` y `108 s` para `session/request_permission`. Las
+  aprobaciones de un mismo intento comparten una cota defensiva acumulada de
+  `8 h` (`MAX_INTERACTIVE_APPROVAL_WAIT`) calculada como unión exacta de
+  intervalos mediante `std::sync::Mutex<HumanWaitTracker>` + `watch::Sender<u64>`.
+  Al agotarse la cota defensiva, se invoca `cancel_session` para cancelar todas
+  las solicitudes pendientes de la sesión, emitir `$/cancel_request` y cerrar
+  las tarjetas sintéticas como `failed`. Los plazos de `fs/*` (`30 s`) y
+  `elicitation/create` (`120 s`) conservan un único vencimiento absoluto.
+- **Pausa de relojes de turno:** `PauseAwareBudget` descuenta la unión exacta de
+  espera humana sobre `idle`, `max_total` y `CODEX_RPC_TIMEOUT` (`turn/start`)
+  en Codex, Antigravity y Claude. Una vez agotado el presupuesto de trabajo, el
+  vencimiento es irreversible.
+- **Broker MCP HTTP (timeout por fase, desconexión, cupos y cancelación sin estado):**
+  - En `rmcp 3.13.0`, las peticiones que negocian la versión `2026-07-28`
+    (`_meta["io.modelcontextprotocol/protocolVersion"]`) se sirven siempre en
+    modo sin estado y difieren las cabeceras HTTP hasta el primer mensaje del
+    *handler*. Por ello, `require_local_auth` mantiene el timeout
+    `broker_budget + BROKER_RESPONSE_GRACE` para la lectura del cuerpo `POST` y
+    para los métodos que no son `tools/call` (`initialize`, `tools/list`,
+    `ping`, etc.), mientras que `tools/call` queda exento del timeout exterior
+    y acotado internamente por `broker_budget` (fase previa, post-aprobación y
+    upstream) más la cota defensiva de `8 h` durante la espera humana.
+  - En modo de producción sin estado (`start_scoped()`, `LocalSessionManager::default()`
+    sin *event store*), `rmcp 3.13.0` envuelve la respuesta con
+    `CancelOnDisconnect`, por lo que tanto el aborto pre-cabeceras como el
+    cierre del cuerpo SSE post-cabeceras cancelan `RequestContext.ct`,
+    descartan la aprobación pendiente con `0` invocaciones upstream y liberan
+    el cupo. En ambos modos (`start` y `start_scoped`), `notifications/cancelled`
+    (correlacionado por hash del token Bearer) y la revocación cancelan de
+    inmediato.
+  - La concurrencia HTTP se aplica *fail-fast* con `503 Service Unavailable`
+    (`"local MCP broker overloaded"`) sin capa exterior que encole peticiones
+    (se elimina `ConcurrencyLimitLayer`, que en `tower 0.5` encola en
+    `poll_ready` y bloquearía el broker entero si 64 peticiones negociadas
+    `2026-07-28` retuvieran las cabeceras):
+    - `tools/call` está acotado a 64 cupos por `InflightHttpRequests` +
+      `McpBrokerService::inflight_calls` (rechazo inmediato `503` al saturarse).
+    - `notifications/cancelled` no consume cupo de clase, de modo que un
+      cliente puede cancelar aprobaciones abiertas aunque `tools/call` y
+      `control_slots` estén saturados.
+    - Toda petición `POST` autenticada toma antes de `to_bytes` un permiso
+      *fail-fast* de `ingress_slots` (`MAX_BROKER_INGRESS_READS = 64`) mientras
+      se almacena y parsea su cuerpo. Así la memoria de entrada queda acotada
+      a `64 × max_body_bytes`, la misma cota que ofrecía la capa global
+      retirada. `notifications/cancelled` conserva ese permiso durante su
+      despacho (breve y sin bloqueo), lo que acota también las cancelaciones;
+      el resto lo libera nada más leer el cuerpo. Las peticiones no
+      autenticadas se rechazan antes y nunca consumen permiso. Si 64 clientes
+      autenticados retienen cuerpos lentos, las cancelaciones reciben `503`
+      hasta que se liberen permisos (como máximo, `broker_budget +
+      BROKER_RESPONSE_GRACE`), por desconexión o por revocación.
+    - El resto de métodos (`initialize`, `tools/list`, `ping`, etc.) usa un
+      semáforo independiente `control_slots` (64 cupos, `try_acquire_owned()`,
+      rechazo inmediato `503`) más el timeout `broker_budget + BROKER_RESPONSE_GRACE`.
+    - **Riesgo residual en clientes headless:** un cliente desatendido que nunca
+      responda un diálogo mantiene ocupado 1/64 cupos de `tools/call` hasta
+      revocación, cancelación o vencimiento de la cota defensiva de `8 h`.
+  - Tras recibir la aprobación humana, el broker revalida turno, confianza,
+    política efectiva y `Deny` persistido (*fail-closed* ante error de lectura
+    SQLite) antes de instalar grants, comprobando `is_live()` antes de mutar
+    autorizaciones y cerrando la tarjeta sintética mediante `finish(bool)` con
+    el estado final real (`completed` o `failed`). Se acepta como riesgo
+    residual la ventana entre `is_live()` y `finish(true)`: no está cerrada por
+    un lock compartido e incluye la E/S de SQLite en `AllowPersistent`, por lo
+    que si el turno termina justo durante esa ventana un grant
+    (`AllowSession`/`AllowPersistent`) puede quedar instalado aunque la llamada
+    responda `"expired"`.
+  - **Limitaciones aceptadas del middleware HTTP de cancelación:** en modo
+    sin estado (`start_scoped()`, `legacy_session_mode = false`),
+    `require_local_auth` almacena en memoria el cuerpo `POST` hasta
+    `max_body_bytes` y realiza un parseo JSON previo al de `rmcp` para
+    correlacionar `tools/call` y `notifications/cancelled` por hash del token
+    Bearer; los lotes (*batches*) JSON-RPC no registran cancelación individual.

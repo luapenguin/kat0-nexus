@@ -83,9 +83,10 @@ impl PolicyDenial {
                 ("approval_send_failed", None)
             }
             OutboundRpcError::TimedOut => ("approval_timed_out", None),
-            OutboundRpcError::Serialization
-            | OutboundRpcError::IdRangeExhausted
-            | OutboundRpcError::ApprovalDeadlineElapsed => ("approval_preparation_failed", None),
+            OutboundRpcError::ApprovalWaitCapExceeded => ("approval_wait_cap_exceeded", None),
+            OutboundRpcError::Serialization | OutboundRpcError::IdRangeExhausted => {
+                ("approval_preparation_failed", None)
+            }
             OutboundRpcError::PermissionCapacity => ("approval_capacity", None),
             OutboundRpcError::MalformedPermission => ("approval_malformed_response", None),
             OutboundRpcError::UnknownOption => ("approval_unknown_option", None),

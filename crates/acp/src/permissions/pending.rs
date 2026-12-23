@@ -13,13 +13,18 @@ use agent_client_protocol::v1::schema::{
 };
 use kat0_nexus_core::jsonrpc::build_notification;
 use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nexus_core::runtime::{BoxFuture, HumanWaitObserver};
 use kat0_nexus_core::session::SessionId;
+use kat0_nexus_core::timeouts::{HumanWaitTracker, MAX_INTERACTIVE_APPROVAL_WAIT};
 use serde_json::Value;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::outbound_rpc::{OutboundClientRpc, OutboundRpcError};
 
 const MAX_PENDING_PERMISSIONS_PER_SESSION: usize = 64;
+/// Upper bound on waiting for room in the outbound queue before failing fast.
+const PERMISSION_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 struct Entry {
@@ -33,10 +38,128 @@ struct SessionPermissions {
     attempt: Option<Arc<Attempt>>,
 }
 
-#[derive(Debug, Default)]
+/// Tracks cumulative interactive human-wait intervals for a single attempt.
+///
+/// Uses a brief synchronous `std::sync::Mutex<HumanWaitTracker>` paired with a
+/// `tokio::sync::watch::Sender<u64>` rather than a standalone `AtomicUsize` so
+/// exact interval-union accounting (`active_dialogs`, `active_since`, and
+/// `closed_paused`) updates atomically without ever holding a lock across `.await`.
+#[derive(Debug)]
+struct AttemptPause {
+    origin: Instant,
+    tracker: Mutex<HumanWaitTracker>,
+    changed: watch::Sender<u64>,
+}
+
+impl AttemptPause {
+    fn new(cap: Duration) -> Self {
+        Self {
+            origin: Instant::now(),
+            tracker: Mutex::new(HumanWaitTracker::new(cap)),
+            changed: watch::Sender::new(0),
+        }
+    }
+
+    fn now_offset(&self) -> Duration {
+        Instant::now().saturating_duration_since(self.origin)
+    }
+
+    /// Enters a human-wait interval only when defensive cap remains, returning
+    /// the remaining budget measured at the exact entry instant.
+    fn enter_and_remaining(&self) -> Duration {
+        let now = self.now_offset();
+        let remaining = {
+            let mut tracker = self.tracker.lock().unwrap_or_else(PoisonError::into_inner);
+            let remaining = tracker.remaining_cap(now);
+            if remaining.is_zero() {
+                return Duration::ZERO;
+            }
+            tracker.enter(now);
+            remaining
+        };
+        self.changed.send_modify(|ver| *ver = ver.wrapping_add(1));
+        remaining
+    }
+
+    fn leave(&self) {
+        let now = self.now_offset();
+        self.tracker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .leave(now);
+        self.changed.send_modify(|ver| *ver = ver.wrapping_add(1));
+    }
+
+    fn remaining_cap(&self) -> Duration {
+        let now = self.now_offset();
+        self.tracker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remaining_cap(now)
+    }
+}
+
+impl HumanWaitObserver for AttemptPause {
+    fn pause_state(&self) -> (bool, Duration, u64) {
+        let now = self.now_offset();
+        let tracker = self.tracker.lock().unwrap_or_else(PoisonError::into_inner);
+        let version = *self.changed.borrow();
+        (tracker.is_active(), tracker.paused_total(now), version)
+    }
+
+    fn wait_for_change(&self, since_version: u64) -> BoxFuture<'_, ()> {
+        let mut rx = self.changed.subscribe();
+        Box::pin(async move {
+            let _ = rx.wait_for(|&ver| ver != since_version).await;
+        })
+    }
+}
+
+struct HumanWaitGuard {
+    pause: Option<Arc<AttemptPause>>,
+}
+
+impl HumanWaitGuard {
+    fn inactive() -> Self {
+        Self { pause: None }
+    }
+
+    fn activate_checked(&mut self, pause: Arc<AttemptPause>) -> Result<Duration, OutboundRpcError> {
+        if self.pause.is_some() {
+            return Ok(pause.remaining_cap());
+        }
+        let remaining = pause.enter_and_remaining();
+        if remaining.is_zero() {
+            return Err(OutboundRpcError::ApprovalWaitCapExceeded);
+        }
+        self.pause = Some(pause);
+        Ok(remaining)
+    }
+}
+
+impl Drop for HumanWaitGuard {
+    fn drop(&mut self) {
+        if let Some(pause) = self.pause.take() {
+            pause.leave();
+        }
+    }
+}
+
+#[derive(Debug)]
 struct Attempt {
     cancelled: std::sync::atomic::AtomicBool,
     prompted: std::sync::atomic::AtomicBool,
+    pause: Arc<AttemptPause>,
+}
+
+impl Attempt {
+    fn new(cap: Duration) -> Self {
+        Self {
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+            prompted: std::sync::atomic::AtomicBool::new(false),
+            pause: Arc::new(AttemptPause::new(cap)),
+        }
+    }
 }
 
 /// Tracks dialog decisions until their caller has finished applying them.
@@ -50,7 +173,16 @@ impl PendingPermissionRegistry {
 
     /// Begins a runtime attempt and records whether it asks for a permission.
     pub(crate) fn begin_attempt<'a>(&'a self, session: &'a SessionId) -> PermissionAttempt<'a> {
-        let attempt = Arc::new(Attempt::default());
+        self.begin_attempt_with_cap(session, MAX_INTERACTIVE_APPROVAL_WAIT)
+    }
+
+    /// Begins a runtime attempt with an explicit cumulative human-wait cap.
+    pub(crate) fn begin_attempt_with_cap<'a>(
+        &'a self,
+        session: &'a SessionId,
+        approval_wait_cap: Duration,
+    ) -> PermissionAttempt<'a> {
+        let attempt = Arc::new(Attempt::new(approval_wait_cap));
         let mut sessions = self.lock();
         let state = sessions.entry(session.clone()).or_default();
         Self::cancel(state);
@@ -60,6 +192,17 @@ impl PendingPermissionRegistry {
             session,
             attempt,
         }
+    }
+
+    /// Returns the human-wait pause observer for the active attempt of `session`.
+    pub(crate) fn human_wait_observer(
+        &self,
+        session: &SessionId,
+    ) -> Option<Arc<dyn HumanWaitObserver>> {
+        self.lock()
+            .get(session)
+            .and_then(|state| state.attempt.as_ref())
+            .map(|attempt| Arc::clone(&attempt.pause) as Arc<dyn HumanWaitObserver>)
     }
 
     /// Registers a native permission before it can enter the outbound queue.
@@ -213,6 +356,11 @@ impl PendingPermission<'_> {
         *self.cancelled.borrow()
     }
 
+    /// Returns a shareable cancellation signal for synchronous liveness checks.
+    pub(crate) fn cancellation_signal(&self) -> Arc<watch::Sender<bool>> {
+        Arc::clone(&self.cancelled)
+    }
+
     /// Applies a synchronous decision only while its cancellation signal is live.
     pub(super) fn apply_if_current(&self, apply: impl FnOnce()) -> bool {
         let cancelled = self.cancelled.borrow();
@@ -223,13 +371,52 @@ impl PendingPermission<'_> {
         true
     }
 
+    /// Returns the remaining defensive human-wait budget for this attempt.
+    pub(crate) fn remaining_approval_wait(&self) -> Duration {
+        self.attempt
+            .as_ref()
+            .map_or(MAX_INTERACTIVE_APPROVAL_WAIT, |attempt| {
+                attempt.pause.remaining_cap()
+            })
+    }
+
+    /// Requests an offered option waiting until the user answers, the session
+    /// is cancelled/disconnected, or the attempt's defensive human-wait cap elapses.
+    pub(crate) async fn ask_interactive<'r>(
+        &self,
+        rpc: &'r OutboundClientRpc,
+        request: &RequestPermissionRequest,
+    ) -> Result<(String, SyntheticCard<'r>), OutboundRpcError> {
+        let remaining = self.remaining_approval_wait();
+        if remaining.is_zero() {
+            return Err(OutboundRpcError::ApprovalWaitCapExceeded);
+        }
+        let enqueue_timeout = PERMISSION_ENQUEUE_TIMEOUT.min(remaining);
+        self.ask_bounded(rpc, request, enqueue_timeout, None, true)
+            .await
+    }
+
     /// Requests an offered option and returns a synthetic card handle that must
     /// be closed once the caller finishes committing or rejecting the decision.
+    #[cfg(test)]
     pub(crate) async fn ask<'r>(
         &self,
         rpc: &'r OutboundClientRpc,
         request: &RequestPermissionRequest,
         timeout: Duration,
+    ) -> Result<(String, SyntheticCard<'r>), OutboundRpcError> {
+        let deadline = Instant::now().checked_add(timeout);
+        self.ask_bounded(rpc, request, timeout, deadline, false)
+            .await
+    }
+
+    async fn ask_bounded<'r>(
+        &self,
+        rpc: &'r OutboundClientRpc,
+        request: &RequestPermissionRequest,
+        enqueue_timeout: Duration,
+        fixed_deadline: Option<Instant>,
+        use_attempt_cap: bool,
     ) -> Result<(String, SyntheticCard<'r>), OutboundRpcError> {
         let params = serde_json::to_value(request).map_err(|_| OutboundRpcError::Serialization)?;
         let fail_frame =
@@ -237,6 +424,7 @@ impl PendingPermission<'_> {
 
         // The RPC marks this only after putting the request into the ordered queue.
         let enqueued = std::sync::atomic::AtomicBool::new(false);
+        let mut wait_guard = HumanWaitGuard::inactive();
         let mut card_guard = EnqueuedCardGuard {
             rpc,
             enqueued: &enqueued,
@@ -246,27 +434,81 @@ impl PendingPermission<'_> {
             .request_with_enqueue(
                 "session/request_permission",
                 params,
-                timeout,
+                enqueue_timeout,
                 Some(&self.cancelled),
                 || {
                     use std::sync::atomic::Ordering::Relaxed;
+                    let response_deadline = if let Some(attempt) = &self.attempt {
+                        let remaining = wait_guard.activate_checked(Arc::clone(&attempt.pause))?;
+                        let cap_deadline = Instant::now().checked_add(remaining);
+                        if use_attempt_cap {
+                            cap_deadline
+                        } else {
+                            match (fixed_deadline, cap_deadline) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (Some(a), None) => Some(a),
+                                (None, Some(b)) => Some(b),
+                                (None, None) => None,
+                            }
+                        }
+                    } else if use_attempt_cap {
+                        Instant::now().checked_add(MAX_INTERACTIVE_APPROVAL_WAIT)
+                    } else {
+                        fixed_deadline
+                    };
                     enqueued.store(true, Relaxed);
                     if let Some(attempt) = &self.attempt {
                         attempt.prompted.store(true, Relaxed);
                     }
+                    Ok(response_deadline)
                 },
             )
             .await;
+
+        let cap_exhausted = use_attempt_cap
+            && self
+                .attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.pause.remaining_cap().is_zero());
+        drop(wait_guard);
+
+        let mut cap_exceeded = false;
+        let raw = match raw {
+            Ok(_) if cap_exhausted => {
+                cap_exceeded = true;
+                self.registry.cancel_session(&self.session);
+                Err(OutboundRpcError::ApprovalWaitCapExceeded)
+            }
+            Err(OutboundRpcError::TimedOut) if use_attempt_cap => {
+                cap_exceeded = true;
+                self.registry.cancel_session(&self.session);
+                Err(OutboundRpcError::ApprovalWaitCapExceeded)
+            }
+            Err(OutboundRpcError::ApprovalWaitCapExceeded) => {
+                cap_exceeded = true;
+                self.registry.cancel_session(&self.session);
+                Err(OutboundRpcError::ApprovalWaitCapExceeded)
+            }
+            other => other,
+        };
         let decision = raw.and_then(|raw| decode_option(request, raw));
         if !enqueued.load(std::sync::atomic::Ordering::Relaxed) {
             card_guard.frame = None;
-            return if self.is_cancelled() {
+            return if cap_exceeded {
+                Err(OutboundRpcError::ApprovalWaitCapExceeded)
+            } else if self.is_cancelled() {
                 Err(OutboundRpcError::Cancelled)
             } else {
                 Err(decision.err().unwrap_or(OutboundRpcError::Cancelled))
             };
         }
         let fail_frame = card_guard.frame.take();
+        if cap_exceeded {
+            if let Some(frame) = fail_frame {
+                rpc.deliver_cleanup(frame).await;
+            }
+            return Err(OutboundRpcError::ApprovalWaitCapExceeded);
+        }
         if self.is_cancelled() {
             if let Some(frame) = fail_frame {
                 rpc.deliver_cleanup(frame).await;
@@ -563,25 +805,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_with_full_queue_logs_warning_without_blocking()
+    async fn cleanup_with_full_queue_never_blocks_and_releases_pending_state()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::io::{self, Write};
-        use tracing::instrument::WithSubscriber;
-
-        #[derive(Clone, Default)]
-        struct LogBuf(Arc<Mutex<Vec<u8>>>);
-        impl Write for LogBuf {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.0
-                    .lock()
-                    .map_err(|_| io::Error::other("poisoned"))?
-                    .write(buf)
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
         let (tx, mut rx) = mpsc::channel(1);
         let rpc = OutboundClientRpc::new(tx.clone());
         let sid = SessionId::new("full-cleanup")?;
@@ -589,40 +814,210 @@ mod tests {
         let pending = rpc.permissions.register(&sid, &root)?;
         let req = request(&sid);
 
-        let logs = LogBuf::default();
-        let writer = logs.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .without_time()
-            .with_writer(move || writer.clone())
-            .finish();
-
-        async {
-            {
-                let ask = pending.ask(&rpc, &req, Duration::from_secs(30));
-                tokio::pin!(ask);
-                let frame = tokio::select! {
-                    frame = rx.recv() => frame.ok_or("missing request")?,
-                    res = &mut ask => return Err(format!("unexpected ask completion: {res:?}").into()),
-                };
-                assert_eq!(frame["method"], "session/request_permission");
-                // Saturate the outbound queue before dropping the in-flight waiter.
-                tx.try_send(Value::Null)?;
-            }
-            drop(pending);
-            Ok::<_, Box<dyn std::error::Error>>(())
+        // Saturate the 1-slot outbound queue before dropping the in-flight waiter.
+        // Drop cleanup must return immediately without blocking and without
+        // evicting the queued filler frame.
+        let started = Instant::now();
+        {
+            let ask = pending.ask(&rpc, &req, Duration::from_secs(30));
+            tokio::pin!(ask);
+            let frame = tokio::select! {
+                frame = rx.recv() => frame.ok_or("missing request")?,
+                res = &mut ask => return Err(format!("unexpected ask completion: {res:?}").into()),
+            };
+            assert_eq!(frame["method"], "session/request_permission");
+            tx.try_send(Value::Null)?;
         }
-        .with_subscriber(subscriber)
-        .await?;
+        drop(pending);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "full-queue cleanup must never block"
+        );
 
         assert_eq!(rpc.pending_len(), 0);
         assert_eq!(rpc.permissions.total_pending_count(), 0);
-        let captured = logs.0.lock().map_err(|_| io::Error::other("poisoned"))?;
-        let captured = std::str::from_utf8(&captured)?;
+        // Only the filler frame is in the saturated queue (no $/cancel_request could be queued).
+        assert_eq!(rx.try_recv()?, Value::Null);
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn attempt_approval_wait_cap_emits_cancel_request_closes_card_and_returns_cap_exceeded()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (tx, mut rx) = mpsc::channel(16);
+        let rpc = OutboundClientRpc::new(tx);
+        let sid = SessionId::new("wait-cap")?;
+        let root = CanonicalWorkspaceRoot::new("/workspace")?;
+        let _attempt = rpc
+            .permissions
+            .begin_attempt_with_cap(&sid, Duration::from_millis(60));
+        let observer = rpc
+            .permissions
+            .human_wait_observer(&sid)
+            .ok_or("expected human wait observer for active attempt")?;
+        let req = request(&sid);
+        let (req_id, outcome) = {
+            let pending = rpc.permissions.register(&sid, &root)?;
+            let ask = pending.ask_interactive(&rpc, &req);
+            tokio::pin!(ask);
+            let first_frame = tokio::select! {
+                frame = rx.recv() => frame.ok_or("missing permission request")?,
+                res = &mut ask => return Err(format!("unexpected early completion: {res:?}").into()),
+            };
+            assert_eq!(first_frame["method"], "session/request_permission");
+            let req_id = first_frame["id"].clone();
+            assert!(
+                observer.pause_state().0,
+                "observer must be paused while dialog is open"
+            );
+            (req_id, ask.await)
+        };
         assert!(
-            captured.contains("could not queue abandoned ACP request cleanup"),
-            "{captured}"
+            matches!(outcome, Err(OutboundRpcError::ApprovalWaitCapExceeded)),
+            "expected ApprovalWaitCapExceeded, got {outcome:?}"
         );
+        assert!(
+            !observer.pause_state().0,
+            "observer must resume after cap expires"
+        );
+        assert_eq!(rpc.pending_len(), 0);
+        assert_eq!(rpc.permissions.total_pending_count(), 0);
+
+        let mut frames = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            frames.push(frame);
+        }
+        assert!(
+            frames
+                .iter()
+                .any(|f| f["method"] == "$/cancel_request" && f["params"]["requestId"] == req_id),
+            "expected $/cancel_request in {frames:?}"
+        );
+        assert!(
+            frames.iter().any(|f| {
+                f["method"] == "session/update"
+                    && f["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                    && f["params"]["update"]["status"] == "failed"
+            }),
+            "expected failed card closure in {frames:?}"
+        );
+
+        let denial = super::super::denial::PolicyDenial::approval_failure(
+            "escalation",
+            &OutboundRpcError::ApprovalWaitCapExceeded,
+        );
+        let debug = format!("{denial:?}");
+        assert!(debug.contains("approval_wait_cap_exceeded"), "{debug}");
+        assert!(debug.contains("ApprovalFailed"), "{debug}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overlapping_approvals_under_backpressure_share_cumulative_cap_and_reject_late_answers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        tokio::time::pause();
+
+        // Channel capacity 1 lets us hold the second approval in queue backpressure.
+        let (tx, mut rx) = mpsc::channel(1);
+        let rpc = OutboundClientRpc::new(tx);
+        let sid = SessionId::new("shared-cap")?;
+        let root = CanonicalWorkspaceRoot::new("/workspace")?;
+        let _attempt = rpc
+            .permissions
+            .begin_attempt_with_cap(&sid, Duration::from_secs(60));
+        let req1 = request(&sid);
+        let req2 = request(&sid);
+
+        let p1 = rpc.permissions.register(&sid, &root)?;
+        let p2 = rpc.permissions.register(&sid, &root)?;
+
+        let ask1 = p1.ask_interactive(&rpc, &req1);
+        let ask2 = p2.ask_interactive(&rpc, &req2);
+        tokio::pin!(ask1);
+        tokio::pin!(ask2);
+
+        // Poll ask1 so it enqueues into the 1-slot channel at t = 0s, then poll ask2
+        // so it blocks waiting for queue space at t = 0s.
+        tokio::select! {
+            biased;
+            res = &mut ask1 => return Err(format!("unexpected ask1 completion: {res:?}").into()),
+            () = tokio::task::yield_now() => {}
+        }
+        tokio::select! {
+            biased;
+            res = &mut ask2 => return Err(format!("unexpected ask2 completion: {res:?}").into()),
+            () = tokio::task::yield_now() => {}
+        }
+
+        // Advance to t = 20s, then drain ask1's frame so ask2 enqueues at t = 20s.
+        tokio::time::advance(Duration::from_secs(20)).await;
+        let frame1 = rx.recv().await.ok_or("missing frame1")?;
+        assert_eq!(frame1["method"], "session/request_permission");
+        tokio::select! {
+            biased;
+            res = &mut ask2 => return Err(format!("unexpected ask2 completion: {res:?}").into()),
+            () = tokio::task::yield_now() => {}
+        }
+        let frame2 = rx.recv().await.ok_or("missing frame2")?;
+        assert_eq!(frame2["method"], "session/request_permission");
+
+        // Advance to t = 60s (exact cumulative cap of 60s reached for both).
+        tokio::time::advance(Duration::from_secs(40)).await;
+        let res1 = tokio::time::timeout(Duration::from_secs(1), &mut ask1).await?;
+        let res2 = tokio::time::timeout(Duration::from_secs(1), &mut ask2).await?;
+        assert!(
+            matches!(res1, Err(OutboundRpcError::ApprovalWaitCapExceeded)),
+            "expected ApprovalWaitCapExceeded for first, got {res1:?}"
+        );
+        assert!(
+            matches!(
+                res2,
+                Err(OutboundRpcError::ApprovalWaitCapExceeded | OutboundRpcError::Cancelled)
+            ),
+            "expected cap exhaustion/cancellation for second, got {res2:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pause_observer_is_isolated_between_concurrent_sessions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (tx, mut rx) = mpsc::channel(8);
+        let rpc = OutboundClientRpc::new(tx);
+        let sid_a = SessionId::new("iso-session-a")?;
+        let sid_b = SessionId::new("iso-session-b")?;
+        let root = CanonicalWorkspaceRoot::new("/workspace")?;
+
+        let _attempt_a = rpc.permissions.begin_attempt(&sid_a);
+        let _attempt_b = rpc.permissions.begin_attempt(&sid_b);
+        let obs_a = rpc
+            .permissions
+            .human_wait_observer(&sid_a)
+            .ok_or("missing observer A")?;
+        let obs_b = rpc
+            .permissions
+            .human_wait_observer(&sid_b)
+            .ok_or("missing observer B")?;
+
+        let req_a = request(&sid_a);
+        {
+            let pending_a = rpc.permissions.register(&sid_a, &root)?;
+            let ask_a = pending_a.ask_interactive(&rpc, &req_a);
+            tokio::pin!(ask_a);
+            let frame = tokio::select! {
+                frame = rx.recv() => frame.ok_or("missing frame A")?,
+                res = &mut ask_a => return Err(format!("unexpected early return: {res:?}").into()),
+            };
+            assert_eq!(frame["method"], "session/request_permission");
+            assert!(obs_a.pause_state().0, "session A must be paused");
+            assert!(
+                !obs_b.pause_state().0,
+                "concurrent session B must not be paused by session A's dialog"
+            );
+        }
+        assert!(!obs_a.pause_state().0);
+        assert!(!obs_b.pause_state().0);
         Ok(())
     }
 }

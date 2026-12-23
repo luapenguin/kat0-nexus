@@ -6,7 +6,6 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
 
 use agent_client_protocol::v1::schema::{
     PermissionOption, PermissionOptionId, PermissionOptionKind, RequestPermissionRequest,
@@ -30,10 +29,7 @@ use kat0_nexus_mcp::{
 use kat0_nexus_store::AsyncSqliteStore;
 use serde_json::Value;
 
-use tokio::time::Instant;
-
 use crate::outbound_rpc::OutboundClientRpc;
-use crate::outbound_rpc::OutboundRpcError;
 use crate::payload_spill::spill_output;
 use crate::permissions::denial::PolicyDenial;
 use crate::server::{ServerState, TurnLifecycle};
@@ -43,20 +39,14 @@ use crate::server::{ServerState, TurnLifecycle};
 pub(crate) struct AcpMcpPrompter {
     rpc: Arc<OutboundClientRpc>,
     call_seq: AtomicU64,
-    permission_prompt_cap: Duration,
     state: Weak<ServerState>,
 }
 
 impl AcpMcpPrompter {
-    pub(crate) fn new(
-        rpc: Arc<OutboundClientRpc>,
-        permission_prompt_cap: Duration,
-        state: Weak<ServerState>,
-    ) -> Self {
+    pub(crate) fn new(rpc: Arc<OutboundClientRpc>, state: Weak<ServerState>) -> Self {
         Self {
             rpc,
             call_seq: AtomicU64::new(1),
-            permission_prompt_cap,
             state,
         }
     }
@@ -75,12 +65,6 @@ impl McpPermissionPrompter for AcpMcpPrompter {
             let Some(state) = self.state.upgrade() else {
                 return Ok((McpApprovalOutcome::Deny, None));
             };
-            let now = Instant::now();
-            let deadline = request
-                .deadline
-                .map_or(now + self.permission_prompt_cap, |deadline| {
-                    deadline.min(now + self.permission_prompt_cap)
-                });
             let (can_grant_session, pending) = {
                 let sessions = state.sessions.lock().await;
                 let Some(session) = sessions.get(&turn.session.session_id) else {
@@ -97,17 +81,13 @@ impl McpPermissionPrompter for AcpMcpPrompter {
                 let can_grant = session.parent_session_id.is_none()
                     && turn.workspace_trusted
                     && request.workspace_root.as_ref() == Some(&turn.session.workspace_root);
-                let pending = if deadline > now {
-                    self.rpc.permissions.register_for_attempt(
-                        &turn.session.session_id,
-                        request
-                            .workspace_root
-                            .as_ref()
-                            .unwrap_or(&turn.session.workspace_root),
-                    )
-                } else {
-                    Err(OutboundRpcError::ApprovalDeadlineElapsed)
-                };
+                let pending = self.rpc.permissions.register_for_attempt(
+                    &turn.session.session_id,
+                    request
+                        .workspace_root
+                        .as_ref()
+                        .unwrap_or(&turn.session.workspace_root),
+                );
                 (can_grant, pending)
             };
 
@@ -161,13 +141,11 @@ impl McpPermissionPrompter for AcpMcpPrompter {
                 tool_call,
                 options,
             );
-            let remaining = deadline.saturating_duration_since(Instant::now());
             let choice = match pending {
-                Ok(pending) if !remaining.is_zero() => pending
-                    .ask(&self.rpc, &acp_req, remaining)
+                Ok(pending) => pending
+                    .ask_interactive(&self.rpc, &acp_req)
                     .await
                     .map(|(choice, card)| (choice, card, pending)),
-                Ok(_) => Err(OutboundRpcError::ApprovalDeadlineElapsed),
                 Err(err) => Err(err),
             };
             match choice {
@@ -179,13 +157,17 @@ impl McpPermissionPrompter for AcpMcpPrompter {
                         "deny_session" => McpApprovalOutcome::DenySession,
                         _ => McpApprovalOutcome::Deny,
                     };
-                    let complete: McpApprovalCompletion<'_> = Box::new(move |granted| {
-                        Box::pin(async move {
-                            let granted = granted && !pending.is_cancelled();
-                            card.finish(granted).await;
-                            granted && !pending.is_cancelled()
-                        })
-                    });
+                    let cancelled = pending.cancellation_signal();
+                    let complete = McpApprovalCompletion::new(
+                        move || !*cancelled.borrow(),
+                        move |granted| {
+                            Box::pin(async move {
+                                let granted = granted && !pending.is_cancelled();
+                                card.finish(granted).await;
+                                granted && !pending.is_cancelled()
+                            })
+                        },
+                    );
                     Ok((outcome, Some(complete)))
                 }
                 Err(err) => {
@@ -497,11 +479,7 @@ mod tests {
             )
             .await;
         }
-        let prompter = AcpMcpPrompter::new(
-            Arc::clone(&rpc),
-            Duration::from_secs(30),
-            Arc::downgrade(server.state()),
-        );
+        let prompter = AcpMcpPrompter::new(Arc::clone(&rpc), Arc::downgrade(server.state()));
         let turn = McpTurnContext {
             session: McpSessionIdentity {
                 session_id: session_id.clone(),
@@ -529,7 +507,6 @@ mod tests {
         turn: &McpTurnContext,
     ) -> McpApprovalRequest {
         McpApprovalRequest {
-            deadline: Some(Instant::now() + Duration::from_secs(30)),
             server_name: "local-srv".to_owned(),
             tool_name: "inspect".to_owned(),
             description: Some("inspect tool".to_owned()),
@@ -562,6 +539,7 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
 
+        let _log_guard = crate::lock_log_capture().await;
         let (result, answered) = async {
             let req = approval_request(&root, &turn);
             let prepare = prompter.prepare_approval(req);
@@ -684,7 +662,8 @@ mod tests {
             let (outcome, completion) = result?;
             assert_eq!(outcome, McpApprovalOutcome::AllowOnce);
             let complete = completion.ok_or("expected completion callback")?;
-            assert_eq!(complete(granted).await, granted);
+            assert!(complete.is_live());
+            assert_eq!(complete.finish(granted).await, granted);
 
             let card = out_rx.try_recv()?;
             assert_eq!(
@@ -714,6 +693,11 @@ mod tests {
             _temp,
         } = setup_prompter(None).await?;
         let attempt = rpc.permissions.begin_attempt(&session_id);
+        let observer = rpc
+            .permissions
+            .human_wait_observer(&session_id)
+            .ok_or("expected human wait observer for active attempt")?;
+        assert!(!observer.pause_state().0);
         let req = approval_request(&root, &turn);
         let prepare = prompter.prepare_approval(req);
         tokio::pin!(prepare);
@@ -727,10 +711,15 @@ mod tests {
         };
         assert_eq!(frame["method"], "session/request_permission");
         let req_id = frame["id"].clone();
+        assert!(
+            observer.pause_state().0,
+            "AcpMcpPrompter dialog must activate the attempt's human_wait_observer"
+        );
 
         // Simulate turn / runtime exit while the MCP dialog is still open.
         drop(attempt);
         let (outcome, completion) = prepare.await?;
+        assert!(!observer.pause_state().0);
         assert_eq!(outcome, McpApprovalOutcome::Deny);
         assert!(completion.is_none());
 

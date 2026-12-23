@@ -277,7 +277,6 @@ impl AcpServer {
 
         let prompter = Arc::new(AcpMcpPrompter::new(
             Arc::clone(&outbound_rpc),
-            timeouts.permission_prompt_cap,
             Arc::downgrade(&self.state),
         ));
         let recorder = Arc::new(AcpMcpEventRecorder::new(

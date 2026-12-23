@@ -810,4 +810,157 @@ mod tests {
         assert!(rx.try_recv().is_err());
         Ok(())
     }
+
+    #[tokio::test]
+    async fn closes_parallel_cards_once_on_success_and_failure_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (label, final_status, expected_wire) in [
+            ("success", ToolCallEventStatus::Completed, "completed"),
+            ("failure", ToolCallEventStatus::Failed, "failed"),
+        ] {
+            let (tx, mut rx) = mpsc::channel(64);
+            let sid = SessionId::new(format!("parallel-cards-{label}"))?;
+            let cwd = CanonicalWorkspaceRoot::new("/workspace".to_owned())?;
+            let redactor = SecretRedactor::new();
+            let tracker = TurnActivityTracker::default();
+            let limits = PayloadLimits::default();
+            let delivery = super::super::delivery::TurnDelivery::new(
+                tx,
+                &sid,
+                "message".to_owned(),
+                PendingLabel::default(),
+                limits,
+                &redactor,
+            );
+            let mut sink = make_turn_sink(TurnSinkContext {
+                caps: NegotiatedClientCapabilities::default(),
+                session_id: &sid,
+                roots: WorkspaceRootSet::single(cwd),
+                credentials: Default::default(),
+                limits,
+                redactor: &redactor,
+                tracker: &tracker,
+                outbox: delivery.outbox(),
+            });
+
+            for idx in 1..=3 {
+                sink.forward(TurnEvent::ToolCallStarted {
+                    call_id: format!("parallel-{idx}"),
+                    title: format!("Tool {idx}"),
+                    kind: ToolCallEventKind::Execute,
+                    status: ToolCallEventStatus::InProgress,
+                    locations: vec![],
+                    diff: None,
+                });
+            }
+            assert!(sink.finish(final_status));
+            // Calling finish a second time must be a no-op (single closure per card).
+            assert!(sink.finish(final_status));
+            drop(sink);
+
+            let (finished, frames) = tokio::join!(delivery.finish(), async {
+                let mut frames = Vec::new();
+                while let Some(frame) = rx.recv().await {
+                    frames.push(frame);
+                }
+                frames
+            });
+            assert_eq!(finished, Ok(()));
+
+            for idx in 1..=3 {
+                let call_id = format!("parallel-{idx}");
+                let closures = frames
+                    .iter()
+                    .filter(|f| {
+                        f["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                            && f["params"]["update"]["toolCallId"] == call_id
+                            && f["params"]["update"]["status"] == expected_wire
+                    })
+                    .count();
+                assert_eq!(closures, 1, "expected 1 closure for {call_id} in {label}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_tool_beyond_max_activity_ids_without_announcing_or_closing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (tx, mut rx) = mpsc::channel(16);
+        let sid = SessionId::new("activity-cap-4096")?;
+        let cwd = CanonicalWorkspaceRoot::new("/workspace".to_owned())?;
+        let redactor = SecretRedactor::new();
+        let tracker = TurnActivityTracker::default();
+        let limits = PayloadLimits::default();
+        let delivery = super::super::delivery::TurnDelivery::new(
+            tx,
+            &sid,
+            "message".to_owned(),
+            PendingLabel::default(),
+            limits,
+            &redactor,
+        );
+        let mut sink = make_turn_sink(TurnSinkContext {
+            caps: NegotiatedClientCapabilities::default(),
+            session_id: &sid,
+            roots: WorkspaceRootSet::single(cwd),
+            credentials: Default::default(),
+            limits,
+            redactor: &redactor,
+            tracker: &tracker,
+            outbox: delivery.outbox(),
+        });
+
+        let drain = tokio::spawn(async move {
+            let mut frames = Vec::new();
+            while let Some(frame) = rx.recv().await {
+                frames.push(frame);
+            }
+            frames
+        });
+
+        for idx in 0..MAX_ACTIVITY_IDS {
+            sink.forward(TurnEvent::ToolCallStarted {
+                call_id: format!("t-{idx}"),
+                title: "ok".to_owned(),
+                kind: ToolCallEventKind::Read,
+                status: ToolCallEventStatus::InProgress,
+                locations: vec![],
+                diff: None,
+            });
+            sink.forward(TurnEvent::ToolCallUpdated {
+                call_id: format!("t-{idx}"),
+                title: None,
+                kind: None,
+                status: Some(ToolCallEventStatus::Completed),
+                locations: vec![],
+                output: None,
+                diff: None,
+            });
+        }
+        // The 4097th distinct tool ID exceeds MAX_ACTIVITY_IDS and must never be announced or closed.
+        sink.forward(TurnEvent::ToolCallStarted {
+            call_id: "overflow-4097".to_owned(),
+            title: "rejected".to_owned(),
+            kind: ToolCallEventKind::Execute,
+            status: ToolCallEventStatus::InProgress,
+            locations: vec![],
+            diff: None,
+        });
+        assert!(sink.finish(ToolCallEventStatus::Failed));
+        drop(sink);
+
+        assert_eq!(
+            delivery.finish().await,
+            Err(DeliveryFailure::ActivityLimitExceeded)
+        );
+        let frames = drain.await?;
+        assert!(
+            !frames
+                .iter()
+                .any(|f| f["params"]["update"]["toolCallId"] == "overflow-4097"),
+            "4097th tool ID must never be announced or closed"
+        );
+        Ok(())
+    }
 }

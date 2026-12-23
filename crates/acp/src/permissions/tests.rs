@@ -107,6 +107,7 @@ async fn audit_storage_failure_blocks_mutations_and_redacts_the_warning()
         .without_time()
         .with_writer(move || writer.clone())
         .finish();
+    let _log_guard = crate::lock_log_capture().await;
     async {
         let write = manager
             .write_file(
@@ -1687,6 +1688,7 @@ async fn post_choice_audit_failure_closes_card_as_failed_and_hides_sentinel_secr
         .with_writer(move || writer.clone())
         .finish();
 
+    let _log_guard = crate::lock_log_capture().await;
     let (decision, answered) = async {
         let auth = manager.authorize_operation(
             session.clone(),
@@ -1951,6 +1953,7 @@ async fn client_rpc_error_sentinel_secret_never_leaks_to_notices_logs_or_sqlite(
         .with_writer(move || writer.clone())
         .finish();
 
+    let _log_guard = crate::lock_log_capture().await;
     let (decision, answered) = async {
         let auth = manager.authorize_operation(
             session.clone(),

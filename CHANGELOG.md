@@ -11,6 +11,10 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 - Fail local MCP tool calls when persisting an `allow_always` grant fails instead of warning and continuing, and deny `trust_session` workspace trust grants when the mandatory audit record cannot be persisted.
 - Skip automatic native-session reconstruction once a turn attempt has presented an interactive permission dialog.
 - Interrupt blocked Claude and JSON-RPC host callbacks immediately when a child runtime exits, and report structured timeout errors from Claude turns.
+- Remove fixed `120 s` / `108 s` interactive permission timeouts so `session/request_permission` waits for the human under a shared per-attempt defensive cap (`8 h`) while preserving single-deadline timeouts for `fs/*` and `elicitation/create`.
+- Pause `idle`, `max_total`, and Codex `turn/start` turn clocks across Codex, Antigravity, and Claude using the exact interval union of open approval dialogs, keeping expiration irreversible once exhausted.
+- Separate local MCP human approval waits from upstream `broker_budget` (exempting `tools/call` from the outer HTTP header timeout so negotiated `2026-07-28` requests survive long approvals), revalidating policy and persisted `Deny` grants fail-closed after approval and closing synthetic cards with the final authorization outcome.
+- Enforce fail-fast `503` 64-slot concurrency limits in the HTTP MCP broker without blocking `notifications/cancelled` or non-tool methods (`tools/list`, `initialize`, `ping`), bound concurrent authenticated POST body reads with a fail-fast 64-permit ingress limit, and correlate `notifications/cancelled` per authenticated session in stateless mode (`start_scoped`).
 
 ## [0.5.0] - 2026-12-22
 
