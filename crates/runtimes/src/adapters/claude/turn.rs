@@ -150,7 +150,7 @@ pub(super) async fn run(
                         events.tool_results(message, adapter, &mut sink);
                     }
                     wire::Frame::ControlRequest { request_id, request } => {
-                        let decision = tokio::time::timeout_at(total_deadline, async {
+                        let decision = child.host_callback(total_deadline, async {
                             if request["subtype"] == "mcp_message" {
                                 let tool_name = request["message"]["params"]["name"].as_str();
                                 let discovery = tool_name
@@ -166,7 +166,7 @@ pub(super) async fn run(
                             } else {
                                 super::approvals::respond(adapter, native, &input, &request_id, &request, bash_sandboxed).await
                             }
-                        }).await.map_err(|_| CoreError::RuntimeTimedOut("Claude tool approval timed out".into()))?;
+                        }).await?;
                         child.send(&decision, deadline()).await?;
                     }
                     wire::Frame::Result { subtype, is_error, usage, errors, result, session_id, model_usage } => {

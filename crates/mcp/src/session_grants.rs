@@ -14,6 +14,7 @@ const MAX_TOTAL_GRANTS: usize = 8192;
 #[derive(Default)]
 pub(crate) struct SessionGrants {
     pub(crate) generation: u64,
+    pub(crate) workspace_generation: u64,
     entries: VecDeque<(McpSessionIdentity, String, PermissionDecision)>,
 }
 
@@ -59,6 +60,7 @@ impl SessionGrants {
     }
 
     pub(crate) fn revoke_workspace(&mut self, root: &CanonicalWorkspaceRoot) {
+        self.workspace_generation = self.workspace_generation.wrapping_add(1);
         self.generation = self.generation.wrapping_add(1);
         self.entries
             .retain(|(owner, _, _)| &owner.workspace_root != root);

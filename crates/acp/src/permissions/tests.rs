@@ -315,6 +315,10 @@ async fn denials_without_a_dialog_send_one_redacted_bounded_notice()
         let update = &frame["params"]["update"];
         assert_eq!(update["sessionUpdate"], "agent_message_chunk");
         let text = update["content"]["text"].as_str().ok_or("missing text")?;
+        assert!(
+            text.contains("Operation blocked without asking"),
+            "{label}: {text}"
+        );
         assert!(text.contains(category), "{label}: {text}");
         assert!(!text.contains(SECRET), "{text}");
         assert!(!text.contains("protected-file-content"), "{text}");
@@ -362,7 +366,11 @@ async fn trailing_slash_command_asks_and_only_unanswered_requests_send_a_notice(
                 let request = out_rx.recv().await.ok_or("missing request")?;
                 assert_eq!(request["method"], "session/request_permission");
                 let (result, error) = if rejected_by_user {
-                    let outcome = json!({"outcome": "selected", "optionId": "reject_once"});
+                    let outcome = if trusted {
+                        json!({"outcome": "selected", "optionId": "reject_once"})
+                    } else {
+                        json!({"outcome": "cancelled"})
+                    };
                     (Some(json!({ "outcome": outcome })), None)
                 } else {
                     (None, Some(JsonRpcError::new(-32601, "unsupported")))
@@ -384,13 +392,68 @@ async fn trailing_slash_command_asks_and_only_unanswered_requests_send_a_notice(
             );
             answered?;
             assert_eq!(decision?, PermissionDecision::Deny);
+            let card = out_rx.try_recv()?;
+            assert_eq!(card["params"]["update"]["status"], "failed");
             let notice = out_rx.try_recv().ok();
             assert_eq!(notice.is_none(), rejected_by_user, "{notice:?}");
             if let Some(notice) = notice {
-                assert!(notice.to_string().contains("approval_unavailable"));
+                assert!(notice.to_string().contains("approval_rpc_error"));
+                assert!(!notice.to_string().contains("without asking"));
+                assert!(!notice.to_string().contains("unsupported"));
             }
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_revocation_discards_a_trust_choice_waiting_to_be_persisted()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = CanonicalWorkspaceRoot::new("/workspace")?;
+    let session = SessionId::new("trust-revocation")?;
+    let runtime = RuntimeId::new("test-runtime")?;
+    let (manager, mut out_rx) = test_manager(
+        AsyncSqliteStore::open_in_memory().await?,
+        SharedRedactor::default(),
+        ProtectedCredentialRoots::default(),
+        PermissionsConfig::default(),
+    );
+    let blocked_write = manager.trust_writes.lock().await;
+    let trust = manager.prompt_lazy_workspace_trust(&session, &root, &runtime);
+    tokio::pin!(trust);
+    let request = tokio::select! {
+        frame = out_rx.recv() => frame.ok_or("missing trust request")?,
+        result = &mut trust => return Err(format!("unexpected trust decision: {result:?}").into()),
+    };
+    manager.rpc.resolve_response(
+        request["id"].clone(),
+        Some(json!({"outcome":{"outcome":"selected","optionId":"trust_persistent"}})),
+        None,
+    );
+    tokio::select! {
+        biased;
+        result = &mut trust => return Err(format!("trust bypassed the write lock: {result:?}").into()),
+        () = std::future::ready(()) => {}
+    }
+    let revoke = manager.revoke_workspace_hot(&root);
+    tokio::pin!(revoke);
+    tokio::select! {
+        biased;
+        result = &mut revoke => return Err(format!("revocation bypassed the write lock: {result:?}").into()),
+        () = std::future::ready(()) => {}
+    }
+    drop(blocked_write);
+    let (trust, revoked) = tokio::join!(trust, revoke);
+    assert!(trust.is_err());
+    assert!(!revoked?);
+    assert_eq!(manager.effective_trust(&session, &root).await?, None);
+    assert!(
+        manager
+            .store
+            .get_workspace_trust(root.clone())
+            .await?
+            .is_none()
+    );
     Ok(())
 }
 
@@ -1173,6 +1236,7 @@ async fn session_deny_overrides_accept_edits_and_auto_while_allow_survives_dont_
         None,
     );
     assert_eq!(denied_write.await?, PermissionDecision::Deny);
+    assert_eq!(out_rx.try_recv()?["params"]["update"]["status"], "failed");
 
     // Switching to AcceptEdits or Auto must still enforce the session Deny.
     for mode in [
@@ -1345,6 +1409,10 @@ async fn session_grants_exclude_high_risk_support_relative_exact_paths_and_enfor
         None,
     );
     assert_eq!(relative_fut.await?, PermissionDecision::Allow);
+    assert_eq!(
+        out_rx.try_recv()?["params"]["update"]["status"],
+        "completed"
+    );
 
     // 2. High-risk operations (`git push`, `.claude/settings.json`, traversal arg, subagent)
     //    must NEVER offer `allow_session` / `deny_session`.
@@ -1405,6 +1473,13 @@ async fn session_grants_exclude_high_risk_support_relative_exact_paths_and_enfor
             None,
         );
         assert_eq!(fut.await?, PermissionDecision::Deny);
+        assert_eq!(out_rx.try_recv()?["params"]["update"]["status"], "failed");
+        assert!(
+            out_rx
+                .try_recv()?
+                .to_string()
+                .contains("approval_unknown_option")
+        );
     }
 
     // 3. Compound shell expression is denied when any declarative Exec deny rule exists (C-3).
@@ -1572,5 +1647,445 @@ async fn external_system_alias_blocks_workspace_and_credential_targets_and_allow
         );
         assert_eq!(fut.await?, PermissionDecision::Allow);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn post_choice_audit_failure_closes_card_as_failed_and_hides_sentinel_secret()
+-> Result<(), Box<dyn std::error::Error>> {
+    const SENTINEL: &str = "e1-audit-sentinel-secret-999";
+    let temp = tempfile::tempdir()?;
+    let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let db_path = temp.path().join("post-choice-audit.sqlite");
+    let store = AsyncSqliteStore::open(&db_path).await?;
+    let redactor = SharedRedactor::default();
+    redactor.register(SENTINEL.into());
+    let conn = rusqlite::Connection::open(&db_path)?;
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER fail_audit_sentinel BEFORE INSERT ON permission_audit
+         BEGIN SELECT RAISE(ABORT, '{SENTINEL}'); END;"
+    ))?;
+    let (manager, mut out_rx) = test_manager(
+        store,
+        redactor,
+        ProtectedCredentialRoots::default(),
+        PermissionsConfig::default(),
+    );
+    let session = SessionId::new("post-choice-audit")?;
+    let runtime = RuntimeId::new("test-runtime")?;
+    manager
+        .session_trusts
+        .write()
+        .await
+        .insert((session.clone(), root.clone()), TrustScope::Session);
+
+    let logs = CapturedLogs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || writer.clone())
+        .finish();
+
+    let (decision, answered) = async {
+        let auth = manager.authorize_operation(
+            session.clone(),
+            root.clone(),
+            runtime.clone(),
+            OperationKind::TerminalCommand {
+                command: "git".to_owned(),
+                args: vec!["push".to_owned()],
+            },
+            PermissionDecision::Allow,
+        );
+        let reply = async {
+            let req = out_rx.recv().await.ok_or("missing escalation request")?;
+            assert_eq!(req["method"], "session/request_permission");
+            manager.rpc.resolve_response(
+                req["id"].clone(),
+                Some(json!({"outcome":{"outcome":"selected","optionId":"allow_once"}})),
+                None,
+            );
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        tokio::join!(auth, reply)
+    }
+    .with_subscriber(subscriber)
+    .await;
+    answered?;
+    assert_eq!(decision?, PermissionDecision::Deny);
+
+    let card = out_rx.try_recv()?;
+    assert_eq!(card["method"], "session/update");
+    assert_eq!(card["params"]["update"]["status"], "failed");
+    let notice = out_rx.try_recv()?;
+    let notice_text = notice.to_string();
+    assert!(
+        notice_text.contains("Operation blocked because approval failed"),
+        "{notice_text}"
+    );
+    assert!(notice_text.contains("audit_unavailable"), "{notice_text}");
+    assert!(!notice_text.contains("without asking"), "{notice_text}");
+    assert!(!notice_text.contains(SENTINEL), "{notice_text}");
+
+    let captured = logs
+        .0
+        .lock()
+        .map_err(|_| io::Error::other("log capture lock poisoned"))?;
+    let captured = std::str::from_utf8(&captured)?;
+    assert!(!captured.contains(SENTINEL), "{captured}");
+    assert_eq!(manager.rpc.pending_len(), 0);
+    assert_eq!(manager.rpc.permissions.total_pending_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn trust_persistence_failure_after_dialog_closes_card_as_failed_with_approval_failed_notice()
+-> Result<(), Box<dyn std::error::Error>> {
+    const SENTINEL: &str = "e1-trust-persist-sentinel-secret";
+    let temp = tempfile::tempdir()?;
+    let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let db_path = temp.path().join("trust-persist-fail.sqlite");
+    let store = AsyncSqliteStore::open(&db_path).await?;
+    let redactor = SharedRedactor::default();
+    redactor.register(SENTINEL.into());
+    let conn = rusqlite::Connection::open(&db_path)?;
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER fail_trust_insert BEFORE INSERT ON workspace_policies
+         BEGIN SELECT RAISE(ABORT, '{SENTINEL}'); END;"
+    ))?;
+    let (manager, mut out_rx) = test_manager(
+        store,
+        redactor,
+        ProtectedCredentialRoots::default(),
+        PermissionsConfig::default(),
+    );
+    let session = SessionId::new("trust-persist-fail")?;
+    let runtime = RuntimeId::new("test-runtime")?;
+
+    let auth = manager.authorize_operation(
+        session.clone(),
+        root.clone(),
+        runtime.clone(),
+        OperationKind::FilesystemRead {
+            path: "README.md".to_owned(),
+        },
+        PermissionDecision::Allow,
+    );
+    let reply = async {
+        let req = out_rx.recv().await.ok_or("missing trust request")?;
+        assert_eq!(req["method"], "session/request_permission");
+        manager.rpc.resolve_response(
+            req["id"].clone(),
+            Some(json!({"outcome":{"outcome":"selected","optionId":"trust_persistent"}})),
+            None,
+        );
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (result, answered) = tokio::join!(auth, reply);
+    answered?;
+    assert!(result.is_err());
+
+    let card = out_rx.try_recv()?;
+    assert_eq!(card["method"], "session/update");
+    assert_eq!(card["params"]["update"]["status"], "failed");
+    let notice = out_rx.try_recv()?;
+    let notice_text = notice.to_string();
+    assert!(
+        notice_text.contains("Operation blocked because approval failed"),
+        "{notice_text}"
+    );
+    assert!(
+        notice_text.contains("approval_persistence_failed"),
+        "{notice_text}"
+    );
+    assert!(!notice_text.contains("without asking"), "{notice_text}");
+    assert!(!notice_text.contains(SENTINEL), "{notice_text}");
+    assert_eq!(manager.rpc.pending_len(), 0);
+    assert_eq!(manager.rpc.permissions.total_pending_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_revocation_during_escalation_denies_and_closes_card_as_failed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let mut cfg = PermissionsConfig::default();
+    cfg.terminal.test = PermissionDecision::Ask;
+    let (manager, mut out_rx) = test_manager(
+        AsyncSqliteStore::open_in_memory().await?,
+        SharedRedactor::default(),
+        ProtectedCredentialRoots::default(),
+        cfg,
+    );
+    let session = SessionId::new("escalation-revoke")?;
+    let runtime = RuntimeId::new("test-runtime")?;
+    manager
+        .session_trusts
+        .write()
+        .await
+        .insert((session.clone(), root.clone()), TrustScope::Session);
+
+    let auth = manager.authorize_operation(
+        session.clone(),
+        root.clone(),
+        runtime.clone(),
+        OperationKind::TerminalCommand {
+            command: "cargo".to_owned(),
+            args: vec!["test".to_owned()],
+        },
+        PermissionDecision::Allow,
+    );
+    tokio::pin!(auth);
+    let req = tokio::select! {
+        frame = out_rx.recv() => frame.ok_or("missing escalation request")?,
+        res = &mut auth => return Err(format!("unexpected completion: {res:?}").into()),
+    };
+    // Hold the write lock on `session_grants` so `apply_operation_decision` pauses
+    // after `record_escalation_audit` and `record_eval_audit`, then revoke the workspace.
+    let grants_lock = manager.session_grants.write().await;
+    manager.rpc.resolve_response(
+        req["id"].clone(),
+        Some(json!({"outcome":{"outcome":"selected","optionId":"allow_session"}})),
+        None,
+    );
+    // Let the escalation advance past dialog + audit until it blocks on `session_grants.write()`.
+    tokio::task::yield_now().await;
+    manager.cancel_root_permissions(&root);
+    drop(grants_lock);
+
+    assert_eq!(auth.await?, PermissionDecision::Deny);
+    let card = out_rx.try_recv()?;
+    assert_eq!(card["method"], "session/update");
+    assert_eq!(card["params"]["update"]["status"], "failed");
+    assert_eq!(manager.rpc.pending_len(), 0);
+    assert_eq!(manager.rpc.permissions.total_pending_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dialog_level_65th_permission_denies_with_approval_failed_and_no_prompt()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let (manager, mut out_rx) = test_manager(
+        AsyncSqliteStore::open_in_memory().await?,
+        SharedRedactor::default(),
+        ProtectedCredentialRoots::default(),
+        PermissionsConfig::default(),
+    );
+    let session = SessionId::new("capacity-65")?;
+    let runtime = RuntimeId::new("test-runtime")?;
+    manager
+        .session_trusts
+        .write()
+        .await
+        .insert((session.clone(), root.clone()), TrustScope::Session);
+
+    let mut held = Vec::new();
+    for _ in 0..64 {
+        held.push(manager.rpc.permissions.register(&session, &root)?);
+    }
+
+    let decision = manager
+        .authorize_operation(
+            session.clone(),
+            root.clone(),
+            runtime.clone(),
+            OperationKind::TerminalCommand {
+                command: "git".to_owned(),
+                args: vec!["push".to_owned()],
+            },
+            PermissionDecision::Allow,
+        )
+        .await?;
+    assert_eq!(decision, PermissionDecision::Deny);
+
+    let notice = out_rx.try_recv()?;
+    assert_eq!(notice["method"], "session/update");
+    let notice_text = notice.to_string();
+    assert!(
+        notice_text.contains("Operation blocked because approval failed"),
+        "{notice_text}"
+    );
+    assert!(notice_text.contains("approval_capacity"), "{notice_text}");
+    assert!(!notice_text.contains("without asking"), "{notice_text}");
+    // No `session/request_permission`, no `$/cancel_request`, and no extra frames.
+    assert!(out_rx.try_recv().is_err());
+
+    drop(held);
+    assert_eq!(manager.rpc.permissions.pending_count(&session), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_rpc_error_sentinel_secret_never_leaks_to_notices_logs_or_sqlite()
+-> Result<(), Box<dyn std::error::Error>> {
+    const SENTINEL: &str = "e1-client-rpc-sentinel-secret-42";
+    let temp = tempfile::tempdir()?;
+    let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let db_path = temp.path().join("sentinel-rpc.sqlite");
+    let store = AsyncSqliteStore::open(&db_path).await?;
+    let redactor = SharedRedactor::default();
+    redactor.register(SENTINEL.into());
+    let (manager, mut out_rx) = test_manager(
+        store,
+        redactor,
+        ProtectedCredentialRoots::default(),
+        PermissionsConfig::default(),
+    );
+    let session = SessionId::new("sentinel-rpc")?;
+    let runtime = RuntimeId::new("test-runtime")?;
+    manager
+        .session_trusts
+        .write()
+        .await
+        .insert((session.clone(), root.clone()), TrustScope::Session);
+
+    let logs = CapturedLogs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || writer.clone())
+        .finish();
+
+    let (decision, answered) = async {
+        let auth = manager.authorize_operation(
+            session.clone(),
+            root.clone(),
+            runtime.clone(),
+            OperationKind::TerminalCommand {
+                command: "git".to_owned(),
+                args: vec!["push".to_owned()],
+            },
+            PermissionDecision::Allow,
+        );
+        let reply = async {
+            let req = out_rx.recv().await.ok_or("missing request")?;
+            manager.rpc.resolve_response(
+                req["id"].clone(),
+                None,
+                Some(JsonRpcError::new(-32001, format!("client leak {SENTINEL}"))),
+            );
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        tokio::join!(auth, reply)
+    }
+    .with_subscriber(subscriber)
+    .await;
+    answered?;
+    assert_eq!(decision?, PermissionDecision::Deny);
+
+    let card = out_rx.try_recv()?;
+    assert_eq!(card["params"]["update"]["status"], "failed");
+    let notice = out_rx.try_recv()?;
+    let notice_text = notice.to_string();
+    assert!(notice_text.contains("approval_rpc_error"), "{notice_text}");
+    assert!(!notice_text.contains(SENTINEL), "{notice_text}");
+
+    let captured = logs
+        .0
+        .lock()
+        .map_err(|_| io::Error::other("log capture lock poisoned"))?;
+    let captured = std::str::from_utf8(&captured)?;
+    assert!(!captured.contains(SENTINEL), "{captured}");
+
+    let conn = rusqlite::Connection::open(&db_path)?;
+    let leaked_rows: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM permission_audit WHERE action LIKE ?1 OR scope LIKE ?1",
+        [format!("%{SENTINEL}%")],
+        |row| row.get(0),
+    )?;
+    assert_eq!(leaked_rows, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_unavailable_distinguishes_auto_allowed_writes_from_prompted_escalations()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let db_path = temp.path().join("audit-origin.sqlite");
+    let store = AsyncSqliteStore::open(&db_path).await?;
+    let connection = rusqlite::Connection::open(&db_path)?;
+    connection.execute_batch(
+        "CREATE TRIGGER fail_audit BEFORE INSERT ON permission_audit
+         BEGIN SELECT RAISE(ABORT, 'simulated audit failure'); END;",
+    )?;
+    let (manager, mut out_rx) = test_manager(
+        store,
+        SharedRedactor::default(),
+        ProtectedCredentialRoots::default(),
+        PermissionsConfig::default(),
+    );
+    let session = SessionId::new("audit-origin")?;
+    let runtime = RuntimeId::new("test-runtime")?;
+    manager
+        .session_trusts
+        .write()
+        .await
+        .insert((session.clone(), root.clone()), TrustScope::Session);
+
+    // 1. Auto-permitted workspace write (no dialog opened): must report "without asking".
+    let write = manager
+        .write_file(
+            session.clone(),
+            root.clone(),
+            runtime.clone(),
+            "auto.txt".to_owned(),
+            "blocked-by-audit".to_owned(),
+        )
+        .await;
+    assert!(matches!(write, Err(CoreError::PermissionDenied(_))));
+    let auto_notice = out_rx.try_recv()?.to_string();
+    assert!(
+        auto_notice.contains("Operation blocked without asking"),
+        "{auto_notice}"
+    );
+    assert!(auto_notice.contains("audit_unavailable"), "{auto_notice}");
+    assert!(!auto_notice.contains("approval failed"), "{auto_notice}");
+    assert!(out_rx.try_recv().is_err());
+
+    // 2. Prompted escalation (`git push`): must report "approval failed" and close card.
+    let auth = manager.authorize_operation(
+        session.clone(),
+        root.clone(),
+        runtime.clone(),
+        OperationKind::TerminalCommand {
+            command: "git".to_owned(),
+            args: vec!["push".to_owned()],
+        },
+        PermissionDecision::Allow,
+    );
+    let reply = async {
+        let req = out_rx.recv().await.ok_or("missing escalation request")?;
+        manager.rpc.resolve_response(
+            req["id"].clone(),
+            Some(json!({"outcome":{"outcome":"selected","optionId":"allow_once"}})),
+            None,
+        );
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (decision, answered) = tokio::join!(auth, reply);
+    answered?;
+    assert_eq!(decision?, PermissionDecision::Deny);
+    let card = out_rx.try_recv()?;
+    assert_eq!(card["params"]["update"]["status"], "failed");
+    let prompted_notice = out_rx.try_recv()?.to_string();
+    assert!(
+        prompted_notice.contains("Operation blocked because approval failed"),
+        "{prompted_notice}"
+    );
+    assert!(
+        prompted_notice.contains("audit_unavailable"),
+        "{prompted_notice}"
+    );
+    assert!(
+        !prompted_notice.contains("without asking"),
+        "{prompted_notice}"
+    );
+    assert!(out_rx.try_recv().is_err());
     Ok(())
 }

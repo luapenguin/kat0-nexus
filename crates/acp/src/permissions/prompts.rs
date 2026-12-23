@@ -5,9 +5,9 @@
 use std::sync::atomic::Ordering;
 
 use agent_client_protocol::v1::schema::{
-    PermissionOption, PermissionOptionId, PermissionOptionKind, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SessionId as AcpSessionId, ToolCallId,
-    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    PermissionOption, PermissionOptionId, PermissionOptionKind, RequestPermissionRequest,
+    SessionId as AcpSessionId, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    ToolKind,
 };
 use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, OperationCategory, OperationKind, PermissionAuditRecord,
@@ -20,6 +20,7 @@ use serde_json::Value;
 
 use super::denial::PolicyDenial;
 use super::mediation::requires_permission_audit;
+use super::pending::{PendingPermission, SyntheticCard};
 use super::session_grants::GrantKey;
 use super::{PERMISSION_PROMPT_TIMEOUT, WorkspacePermissionManager};
 
@@ -27,10 +28,10 @@ impl WorkspacePermissionManager {
     /// Prompts Zed for an explicit single-operation escalation (`git commit`,
     /// `git push`, destructive command, outside-workspace access, etc.) without
     /// expanding the underlying workspace trust scope.
-    pub(super) async fn prompt_operation_escalation(
-        &self,
-        req: OperationEscalation<'_>,
-    ) -> Result<PermissionDecision, PolicyDenial> {
+    pub(super) async fn prompt_operation_escalation<'a>(
+        &'a self,
+        req: OperationEscalation<'a, '_>,
+    ) -> Result<OperationDecision<'a>, PolicyDenial> {
         let generation = {
             let grants = self.session_grants.read().await;
             if let Some(decision) = req
@@ -38,49 +39,89 @@ impl WorkspacePermissionManager {
                 .as_ref()
                 .and_then(|key| grants.lookup(req.session_id, req.root, key))
             {
-                return Ok(decision);
+                return Ok(OperationDecision::immediate(decision));
             }
             grants.generation
         };
         let seq = self.prompt_seq.fetch_add(1, Ordering::Relaxed);
-        let Ok(params) = serde_json::to_value(build_escalation_request(seq, &req)) else {
-            return Err(PolicyDenial::approval_unavailable());
-        };
-
-        let raw_resp = match self
+        let pending = self
             .rpc
-            .send_request(
-                "session/request_permission",
-                params,
-                PERMISSION_PROMPT_TIMEOUT,
-            )
+            .permissions
+            .register(req.session_id, req.root)
+            .map_err(|err| PolicyDenial::approval_failure("escalation", &err))?;
+        let request = build_escalation_request(seq, &req);
+        let (choice, card) = pending
+            .ask(&self.rpc, &request, PERMISSION_PROMPT_TIMEOUT)
             .await
-        {
-            Ok(val) => val,
-            Err(_) => return Err(PolicyDenial::approval_unavailable()),
+            .map_err(|err| PolicyDenial::approval_failure("escalation", &err))?;
+        let (decision, for_session) = match choice.as_str() {
+            "allow_once" => (PermissionDecision::Allow, false),
+            "allow_session" => (PermissionDecision::Allow, true),
+            "deny_session" => (PermissionDecision::Deny, true),
+            _ => (PermissionDecision::Deny, false),
         };
-
-        let (decision, for_session) =
-            parse_escalation_decision(raw_resp).ok_or_else(PolicyDenial::approval_unavailable)?;
-        if for_session && req.grant_key.is_none() {
-            return Ok(PermissionDecision::Deny);
-        }
-        let decision = self
+        let audited = self
             .record_escalation_audit(&req, decision, for_session)
-            .await?;
-        if for_session && let Some(key) = req.grant_key {
-            let mut grants = self.session_grants.write().await;
-            if grants.generation != generation {
-                return Ok(PermissionDecision::Deny);
-            }
-            grants.insert(req.session_id.clone(), req.root.clone(), key, decision);
+            .await;
+        if pending.is_cancelled() {
+            card.finish(false).await;
+            return Err(PolicyDenial::cancelled());
         }
-        Ok(decision)
+        let decision = match audited {
+            Ok(decision) => decision,
+            Err(denial) => {
+                card.finish(false).await;
+                return Err(denial);
+            }
+        };
+        Ok(OperationDecision {
+            decision,
+            pending: Some(pending),
+            card: Some(card),
+            grant: req
+                .grant_key
+                .filter(|_| for_session)
+                .map(|key| (key, generation)),
+        })
+    }
+
+    pub(super) async fn apply_operation_decision(
+        &self,
+        session: &SessionId,
+        root: &CanonicalWorkspaceRoot,
+        mut outcome: OperationDecision<'_>,
+    ) -> PermissionDecision {
+        let final_decision = if let Some((key, generation)) = outcome.grant.take() {
+            let mut grants = self.session_grants.write().await;
+            if grants.generation != generation
+                || !outcome.pending.as_ref().is_some_and(|pending| {
+                    pending.apply_if_current(|| {
+                        grants.insert(session.clone(), root.clone(), key, outcome.decision);
+                    })
+                })
+            {
+                PermissionDecision::Deny
+            } else {
+                outcome.decision
+            }
+        } else if outcome.is_cancelled() {
+            PermissionDecision::Deny
+        } else {
+            outcome.decision
+        };
+        outcome
+            .close_card(final_decision == PermissionDecision::Allow)
+            .await;
+        if outcome.is_cancelled() {
+            PermissionDecision::Deny
+        } else {
+            final_decision
+        }
     }
 
     async fn record_escalation_audit(
         &self,
-        req: &OperationEscalation<'_>,
+        req: &OperationEscalation<'_, '_>,
         decision: PermissionDecision,
         for_session: bool,
     ) -> Result<PermissionDecision, PolicyDenial> {
@@ -104,14 +145,17 @@ impl WorkspacePermissionManager {
                 || decision == PermissionDecision::Allow
                     && requires_permission_audit(req.operation, req.category))
         {
-            Err(PolicyDenial::audit_unavailable())
+            Err(PolicyDenial::audit_unavailable().after_dialog(true))
         } else {
             Ok(decision)
         }
     }
 }
 
-fn build_escalation_request(seq: u64, req: &OperationEscalation<'_>) -> RequestPermissionRequest {
+fn build_escalation_request(
+    seq: u64,
+    req: &OperationEscalation<'_, '_>,
+) -> RequestPermissionRequest {
     let (title, kind, raw_input) = describe_operation(
         req.operation,
         req.category,
@@ -170,20 +214,6 @@ fn escalation_options(key: Option<&GrantKey>) -> Vec<PermissionOption> {
         ));
     }
     options
-}
-
-/// Returns `None` when the client answer does not follow the protocol.
-fn parse_escalation_decision(raw_resp: Value) -> Option<(PermissionDecision, bool)> {
-    let parsed = serde_json::from_value::<RequestPermissionResponse>(raw_resp).ok()?;
-    Some(match parsed.outcome {
-        RequestPermissionOutcome::Selected(sel) => match sel.option_id.0.as_ref() {
-            "allow_once" => (PermissionDecision::Allow, false),
-            "allow_session" => (PermissionDecision::Allow, true),
-            "deny_session" => (PermissionDecision::Deny, true),
-            _ => (PermissionDecision::Deny, false),
-        },
-        RequestPermissionOutcome::Cancelled | _ => (PermissionDecision::Deny, false),
-    })
 }
 
 fn format_prompt_argv(command: &str, args: &[String]) -> String {
@@ -317,15 +347,49 @@ fn attach_unicode_warning(
     )
 }
 
-pub(super) struct OperationEscalation<'a> {
+pub(super) struct OperationDecision<'a> {
+    pub(super) decision: PermissionDecision,
+    pending: Option<PendingPermission<'a>>,
+    card: Option<SyntheticCard<'a>>,
+    grant: Option<(GrantKey, u64)>,
+}
+
+impl OperationDecision<'_> {
+    pub(super) fn was_prompted(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(PendingPermission::is_cancelled)
+    }
+
+    pub(super) async fn close_card(&mut self, granted: bool) {
+        if let Some(card) = self.card.take() {
+            card.finish(granted).await;
+        }
+    }
+
+    pub(super) fn immediate(decision: PermissionDecision) -> Self {
+        Self {
+            decision,
+            pending: None,
+            card: None,
+            grant: None,
+        }
+    }
+}
+
+pub(super) struct OperationEscalation<'a, 'b> {
     pub(super) session_id: &'a SessionId,
-    pub(super) root: &'a CanonicalWorkspaceRoot,
-    pub(super) runtime_id: &'a RuntimeId,
-    pub(super) operation: &'a OperationKind,
+    pub(super) root: &'b CanonicalWorkspaceRoot,
+    pub(super) runtime_id: &'b RuntimeId,
+    pub(super) operation: &'b OperationKind,
     pub(super) category: OperationCategory,
-    pub(super) reason: &'a str,
+    pub(super) reason: &'b str,
     pub(super) grant_key: Option<GrantKey>,
-    pub(super) unicode_warning: Option<&'a str>,
+    pub(super) unicode_warning: Option<&'b str>,
 }
 
 pub(super) fn short_op_label(operation: &OperationKind) -> String {

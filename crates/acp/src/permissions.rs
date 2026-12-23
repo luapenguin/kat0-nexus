@@ -8,8 +8,9 @@
 //! revocation, and isolated `permission_audit` logging that can never be
 //! mutated by agent responses, MCP tool outputs, or compressed prompt text.
 
-mod denial;
+pub(crate) mod denial;
 mod mediation;
+pub(crate) mod pending;
 mod prompts;
 mod session_grants;
 mod step_outputs;
@@ -35,7 +36,7 @@ use kat0_nexus_store::AsyncSqliteStore;
 use tokio::sync::RwLock;
 
 use crate::elicitation::ElicitationBroker;
-use crate::mcp_bridge::OutboundClientRpc;
+use crate::outbound_rpc::OutboundClientRpc;
 
 const PERMISSION_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -72,6 +73,7 @@ pub(crate) struct WorkspacePermissionManager {
     client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
     client_fs: Option<Arc<dyn ClientFsDelegate>>,
     elicitation_broker: Arc<ElicitationBroker>,
+    trust_writes: tokio::sync::Mutex<()>,
     session_trusts: RwLock<HashMap<(SessionId, CanonicalWorkspaceRoot), TrustScope>>,
     session_grants: RwLock<session_grants::SessionGrants>,
     session_roots: RwLock<HashMap<SessionId, WorkspaceRootSet>>,
@@ -101,6 +103,37 @@ impl WorkspacePermissionManager {
                 false
             }
         }
+    }
+
+    /// Begins a runtime attempt tracked by the connection permission registry.
+    pub(crate) fn begin_permission_attempt<'a>(
+        &'a self,
+        session: &'a SessionId,
+    ) -> pending::PermissionAttempt<'a> {
+        self.rpc.permissions.begin_attempt(session)
+    }
+
+    /// Cancels all pending permissions for `session` and stops its active attempt.
+    pub(crate) fn cancel_session_permissions(&self, session: &SessionId) {
+        self.rpc.permissions.cancel_session(session);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn record_session_trust_for_test(
+        &self,
+        session: SessionId,
+        root: CanonicalWorkspaceRoot,
+        scope: TrustScope,
+    ) {
+        self.session_trusts
+            .write()
+            .await
+            .insert((session, root), scope);
+    }
+
+    /// Cancels all pending permissions targeting `root` or any descendant root.
+    pub(crate) fn cancel_root_permissions(&self, root: &CanonicalWorkspaceRoot) {
+        self.rpc.permissions.cancel_root(root);
     }
 
     /// Creates a new [`WorkspacePermissionManager`] backed by `init.store` and `init.rpc`.
@@ -136,6 +169,7 @@ impl WorkspacePermissionManager {
             client_capabilities,
             client_fs,
             elicitation_broker,
+            trust_writes: tokio::sync::Mutex::new(()),
             session_trusts: RwLock::new(HashMap::new()),
             session_grants: RwLock::default(),
             session_roots: RwLock::new(HashMap::new()),

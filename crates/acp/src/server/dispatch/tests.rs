@@ -277,3 +277,245 @@ async fn client_replies_bypass_blocked_dispatch_and_eof_releases_waiters() -> Te
     tokio::time::timeout(Duration::from_secs(2), dispatch).await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn server_cancel_session_wakes_parent_and_subagent_permissions_with_cleanup() -> TestResult<()>
+{
+    use kat0_nexus_core::permissions::{OperationKind, PermissionDecision, WorkspaceRootSet};
+    use kat0_nexus_core::runtime::RuntimeHostMediator;
+
+    let server = make_server().await?;
+    let temp = tempfile::tempdir()?;
+    let cwd = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let parent_id = SessionId::new("cancel-parent")?;
+    let child_id = SessionId::new("cancel-child")?;
+    let runtime_id = RuntimeId::new("codex")?;
+
+    let (mut client, reader) = tokio::io::duplex(8192);
+    let (out_tx, mut out_rx) = mpsc::channel(32);
+    let rpc = Arc::new(OutboundClientRpc::new(out_tx.clone()));
+    let services = server
+        .start_connection_services(&out_tx, Arc::clone(&rpc))
+        .await;
+    server.state.set_services(Arc::clone(&services));
+
+    for sid in [&parent_id, &child_id] {
+        let mut logical = LogicalSessionState::new(
+            cwd.clone(),
+            SessionSelection::initial(&Default::default(), "codex", false),
+            false,
+        );
+        logical.lifecycle = TurnLifecycle::Running {
+            turn_id: TurnId::new(format!("turn-{}", sid.as_str()))?,
+        };
+        server
+            .state
+            .sessions
+            .lock()
+            .await
+            .insert(sid.clone(), logical);
+        services
+            .permission_manager
+            .register_session_roots(sid.clone(), WorkspaceRootSet::single(cwd.clone()))
+            .await;
+        services
+            .permission_manager
+            .record_session_trust_for_test(sid.clone(), cwd.clone(), TrustScope::Session)
+            .await;
+    }
+    server
+        .state
+        .subagents
+        .try_acquire_slot(child_id.clone(), parent_id.clone())
+        .map_err(|err| err.message)?;
+    services
+        .permission_manager
+        .register_subagent_parent(child_id.clone(), parent_id.clone())
+        .await;
+
+    let dispatch_rpc = Arc::clone(&rpc);
+    let dispatcher = Arc::clone(&server);
+    let dispatch_tx = out_tx.clone();
+    let dispatch = tokio::spawn(async move {
+        dispatcher
+            .dispatch_connection(BufReader::new(reader), &dispatch_tx, &dispatch_rpc)
+            .await;
+    });
+
+    let parent_auth = services.permission_manager.authorize_operation(
+        parent_id.clone(),
+        cwd.clone(),
+        runtime_id.clone(),
+        OperationKind::TerminalCommand {
+            command: "git".to_owned(),
+            args: vec!["push".to_owned()],
+        },
+        PermissionDecision::Allow,
+    );
+    let child_auth = services.permission_manager.authorize_operation(
+        child_id.clone(),
+        cwd.clone(),
+        runtime_id,
+        OperationKind::TerminalCommand {
+            command: "git".to_owned(),
+            args: vec!["push".to_owned()],
+        },
+        PermissionDecision::Allow,
+    );
+    tokio::pin!(parent_auth);
+    tokio::pin!(child_auth);
+
+    let mut request_ids = Vec::new();
+    while request_ids.len() < 2 {
+        let frame = tokio::select! {
+            frame = out_rx.recv() => frame.ok_or("missing permission request")?,
+            res = &mut parent_auth => return Err(format!("parent finished early: {res:?}").into()),
+            res = &mut child_auth => return Err(format!("child finished early: {res:?}").into()),
+        };
+        assert_eq!(frame["method"], "session/request_permission");
+        request_ids.push(frame["id"].clone());
+    }
+
+    // Cancel the parent through the real ACP reader -> `config_and_cancel::cancel_session`.
+    send(
+        &mut client,
+        json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": parent_id.as_str()}}),
+    )
+    .await?;
+
+    let (parent_res, child_res) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(parent_auth, child_auth)
+    })
+    .await?;
+    assert_eq!(parent_res?, PermissionDecision::Deny);
+    assert_eq!(child_res?, PermissionDecision::Deny);
+
+    let mut cancelled_ids = Vec::new();
+    let mut failed_cards = 0usize;
+    while let Ok(frame) = out_rx.try_recv() {
+        match frame.get("method").and_then(Value::as_str) {
+            Some("$/cancel_request") => cancelled_ids.push(frame["params"]["requestId"].clone()),
+            Some("session/update") if frame["params"]["update"]["status"] == "failed" => {
+                failed_cards += 1;
+            }
+            _ => {}
+        }
+    }
+    for req_id in &request_ids {
+        assert!(
+            cancelled_ids.contains(req_id),
+            "missing $/cancel_request for {req_id}: {cancelled_ids:?}"
+        );
+    }
+    assert_eq!(failed_cards, 2);
+    assert_eq!(rpc.pending_len(), 0);
+    assert_eq!(rpc.permissions.total_pending_count(), 0);
+
+    client.shutdown().await?;
+    tokio::time::timeout(Duration::from_secs(2), dispatch).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn server_revoke_workspace_hot_wakes_pending_permission_with_cleanup() -> TestResult<()> {
+    use kat0_nexus_core::permissions::{OperationKind, PermissionDecision, WorkspaceRootSet};
+    use kat0_nexus_core::runtime::RuntimeHostMediator;
+
+    let server = make_server().await?;
+    let temp = tempfile::tempdir()?;
+    let cwd = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let session_id = SessionId::new("revoke-live")?;
+    let runtime_id = RuntimeId::new("codex")?;
+
+    let (mut client, reader) = tokio::io::duplex(8192);
+    let (out_tx, mut out_rx) = mpsc::channel(32);
+    let rpc = Arc::new(OutboundClientRpc::new(out_tx.clone()));
+    let services = server
+        .start_connection_services(&out_tx, Arc::clone(&rpc))
+        .await;
+    server.state.set_services(Arc::clone(&services));
+
+    server
+        .state
+        .store
+        .set_workspace_trust(cwd.clone(), TrustScope::Persistent, 1)
+        .await?;
+    let mut logical = LogicalSessionState::new(
+        cwd.clone(),
+        SessionSelection::initial(&Default::default(), "codex", false),
+        false,
+    );
+    logical.lifecycle = TurnLifecycle::Running {
+        turn_id: TurnId::new("turn-revoke")?,
+    };
+    server
+        .state
+        .sessions
+        .lock()
+        .await
+        .insert(session_id.clone(), logical);
+    services
+        .permission_manager
+        .register_session_roots(session_id.clone(), WorkspaceRootSet::single(cwd.clone()))
+        .await;
+
+    let dispatch_rpc = Arc::clone(&rpc);
+    let dispatcher = Arc::clone(&server);
+    let dispatch_tx = out_tx.clone();
+    let dispatch = tokio::spawn(async move {
+        dispatcher
+            .dispatch_connection(BufReader::new(reader), &dispatch_tx, &dispatch_rpc)
+            .await;
+    });
+
+    let auth = services.permission_manager.authorize_operation(
+        session_id.clone(),
+        cwd.clone(),
+        runtime_id,
+        OperationKind::TerminalCommand {
+            command: "git".to_owned(),
+            args: vec!["push".to_owned()],
+        },
+        PermissionDecision::Allow,
+    );
+    tokio::pin!(auth);
+    let req = tokio::select! {
+        frame = out_rx.recv() => frame.ok_or("missing permission request")?,
+        res = &mut auth => return Err(format!("auth finished early: {res:?}").into()),
+    };
+    assert_eq!(req["method"], "session/request_permission");
+    let req_id = req["id"].clone();
+
+    // Trigger real `_nexus/workspace/revoke` -> `config_and_cancel::revoke_workspace_hot`.
+    send(
+        &mut client,
+        json!({"jsonrpc": "2.0", "method": "_nexus/workspace/revoke", "params": {"workspaceRoot": cwd.as_str()}}),
+    )
+    .await?;
+
+    let decision = tokio::time::timeout(Duration::from_secs(2), auth).await??;
+    assert_eq!(decision, PermissionDecision::Deny);
+
+    let mut saw_cancel = false;
+    let mut saw_failed_card = false;
+    while let Ok(frame) = out_rx.try_recv() {
+        match frame.get("method").and_then(Value::as_str) {
+            Some("$/cancel_request") if frame["params"]["requestId"] == req_id => {
+                saw_cancel = true;
+            }
+            Some("session/update") if frame["params"]["update"]["status"] == "failed" => {
+                saw_failed_card = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_cancel, "expected $/cancel_request on workspace revoke");
+    assert!(saw_failed_card, "expected failed synthetic card update");
+    assert_eq!(rpc.pending_len(), 0);
+    assert_eq!(rpc.permissions.total_pending_count(), 0);
+    assert!(server.state.store.get_workspace_trust(cwd).await?.is_none());
+
+    client.shutdown().await?;
+    tokio::time::timeout(Duration::from_secs(2), dispatch).await??;
+    Ok(())
+}

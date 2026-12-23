@@ -4,6 +4,14 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+### Fixed
+
+- Cancel abandoned ACP requests and close synthetic permission cards when an interactive approval ends. Report approval failures separately from pre-approval policy denials, reject unoffered permission option IDs, and discard client RPC error text. Workspace trust dialogs accept the option IDs they actually advertise.
+- Keep approval cards pending until authorization is resolved, and prevent stale MCP approvals from restoring revoked workspace grants.
+- Fail local MCP tool calls when persisting an `allow_always` grant fails instead of warning and continuing, and deny `trust_session` workspace trust grants when the mandatory audit record cannot be persisted.
+- Skip automatic native-session reconstruction once a turn attempt has presented an interactive permission dialog.
+- Interrupt blocked Claude and JSON-RPC host callbacks immediately when a child runtime exits, and report structured timeout errors from Claude turns.
+
 ## [0.5.0] - 2026-12-22
 
 ### Added

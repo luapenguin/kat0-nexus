@@ -354,6 +354,9 @@ pub(super) async fn cancel_session(state: &ServerState, target_ids: &[SessionId]
         let mut sessions = state.sessions.lock().await;
         let mut handles = Vec::new();
         for sid in target_ids {
+            if let Some(manager) = state.permission_manager() {
+                manager.cancel_session_permissions(sid);
+            }
             if let Some(s) = sessions.get_mut(sid) {
                 s.lifecycle.mark_cancelling();
                 if let Some(t) = s.active_turn.as_ref() {
@@ -397,15 +400,10 @@ pub(super) async fn revoke_workspace_hot(
     state: &Arc<ServerState>,
     root: &CanonicalWorkspaceRoot,
 ) -> Result<bool, CoreError> {
-    let revoked = match state.permission_manager() {
-        Some(perm_mgr) => perm_mgr.revoke_workspace_hot(root).await,
-        None => Ok(false),
-    };
-    let mcp_revoked = match state.mcp_manager() {
-        Some(mcp_mgr) => mcp_mgr.revoke_workspace(root).await,
-        None => Ok(()),
-    };
-
+    let permission_manager = state.permission_manager();
+    if let Some(manager) = &permission_manager {
+        manager.cancel_root_permissions(root);
+    }
     let (revoked_sessions, active_handles): (
         Vec<SessionId>,
         Vec<(SessionId, RuntimeId, NativeSessionHandle)>,
@@ -430,8 +428,8 @@ pub(super) async fn revoke_workspace_hot(
                 // native session so a queued prompt cannot reuse the old policy.
                 session.native_sessions.clear();
                 session.lifecycle.mark_cancelling();
-                if let Some(perm_mgr) = state.permission_manager() {
-                    perm_mgr.revoke_step_outputs(sid).await;
+                if let Some(manager) = &permission_manager {
+                    manager.cancel_session_permissions(sid);
                 }
                 if let Some(turn) = &session.active_turn {
                     turn.cancelled.send_replace(true);
@@ -445,6 +443,20 @@ pub(super) async fn revoke_workspace_hot(
         }
         (sids, handles)
     };
+    let revoked = match state.permission_manager() {
+        Some(perm_mgr) => perm_mgr.revoke_workspace_hot(root).await,
+        None => Ok(false),
+    };
+    let mcp_revoked = match state.mcp_manager() {
+        Some(mcp_mgr) => mcp_mgr.revoke_workspace(root).await,
+        None => Ok(()),
+    };
+
+    if let Some(manager) = &permission_manager {
+        for sid in &revoked_sessions {
+            manager.revoke_step_outputs(sid).await;
+        }
+    }
     if let Some(mcp_mgr) = state.mcp_manager() {
         for sid in &revoked_sessions {
             mcp_mgr.revoke_session(sid).await;

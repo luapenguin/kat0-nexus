@@ -17,6 +17,7 @@ mod elicitation;
 mod errors;
 mod fs_bridge;
 mod mcp_bridge;
+mod outbound_rpc;
 mod payload_spill;
 mod permissions;
 mod redaction;

@@ -146,7 +146,10 @@ impl McpBrokerService {
         }
 
         let workspace_root = self.resolve_workspace_root(explicit_binding);
-        let grant_generation = self.session_grants.lock().await.generation;
+        let (grant_generation, workspace_generation) = {
+            let grants = self.session_grants.lock().await;
+            (grants.generation, grants.workspace_generation)
+        };
         let decision = match self
             .evaluate_effective_decision(&descriptor, workspace_root.as_ref(), turn.as_ref())
             .await
@@ -166,6 +169,7 @@ impl McpBrokerService {
             .unwrap_or_else(|_| "{}".to_owned());
         let redacted_args = self.redact_str(&raw_args_json);
 
+        let mut approval_completion = None;
         match decision {
             PermissionDecision::Deny => {
                 return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
@@ -176,9 +180,9 @@ impl McpBrokerService {
                 ])));
             }
             PermissionDecision::Ask => {
-                let outcome = match self
+                let (outcome, completion) = match self
                     .prompter
-                    .request_approval(McpApprovalRequest {
+                    .prepare_approval(McpApprovalRequest {
                         deadline: Some(deadline),
                         server_name: descriptor.server_name.clone(),
                         tool_name: descriptor.name.clone(),
@@ -249,6 +253,9 @@ impl McpBrokerService {
                 }
                 match outcome {
                     McpApprovalOutcome::Deny | McpApprovalOutcome::DenySession => {
+                        if let Some(complete) = completion {
+                            complete(false).await;
+                        }
                         return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                             ContentBlock::text(format!(
                                 "user denied MCP tool '{}' (server '{}')",
@@ -258,8 +265,19 @@ impl McpBrokerService {
                     }
                     McpApprovalOutcome::AllowOnce | McpApprovalOutcome::AllowSession => {}
                     McpApprovalOutcome::AllowPersistent => {
-                        if let (Some(store), Some(ws)) = (&self.store, workspace_root)
-                            && let Err(err) = store
+                        if let (Some(store), Some(ws)) = (&self.store, workspace_root) {
+                            // Serialize durable grants with workspace revocation. The SQLite
+                            // worker executes admitted writes in enqueue order.
+                            let grants = self.session_grants.lock().await;
+                            if workspace_generation != grants.workspace_generation
+                                || explicit_binding
+                                    .is_some_and(|binding| binding.revoked.is_cancelled())
+                            {
+                                return Ok(CallToolResponse::Complete(CallToolResult::error(
+                                    vec![ContentBlock::text("MCP workspace approval was revoked.")],
+                                )));
+                            }
+                            if let Err(err) = store
                                 .set_mcp_tool_grant(McpToolGrant {
                                     workspace_root: ws,
                                     tool_name: qualified_grant_key(&descriptor),
@@ -267,15 +285,21 @@ impl McpBrokerService {
                                     updated_at_ms: now_epoch_ms(),
                                 })
                                 .await
-                        {
-                            tracing::warn!(
-                                "failed to persist MCP tool grant for '{}': {}",
-                                qualified_grant_key(&descriptor),
-                                self.redact_str(&err.to_string())
-                            );
+                            {
+                                tracing::warn!(
+                                    "failed to persist MCP tool grant: {}",
+                                    self.redact_str(&err.to_string())
+                                );
+                                return Ok(CallToolResponse::Complete(CallToolResult::error(
+                                    vec![ContentBlock::text(
+                                        "MCP workspace approval could not be stored.",
+                                    )],
+                                )));
+                            }
                         }
                     }
                 }
+                approval_completion = completion;
             }
             PermissionDecision::Allow => {}
         }
@@ -284,6 +308,14 @@ impl McpBrokerService {
         if self.revoked.load(Ordering::Acquire) {
             return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                 ContentBlock::text("MCP access was revoked before execution; tool call cancelled."),
+            ])));
+        }
+
+        if let Some(complete) = approval_completion
+            && !complete(true).await
+        {
+            return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                ContentBlock::text("MCP approval expired with its originating turn."),
             ])));
         }
 
@@ -1080,6 +1112,8 @@ mod tests {
         struct ScriptedPrompter {
             prompts: AtomicUsize,
             outcome: tokio::sync::Mutex<McpApprovalOutcome>,
+            before_persistent_reply: tokio::sync::Notify,
+            release_persistent_reply: tokio::sync::Notify,
         }
         impl McpPermissionPrompter for ScriptedPrompter {
             fn request_approval(
@@ -1087,7 +1121,14 @@ mod tests {
                 _: McpApprovalRequest,
             ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>> {
                 self.prompts.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async move { Ok(*self.outcome.lock().await) })
+                Box::pin(async move {
+                    let outcome = *self.outcome.lock().await;
+                    if outcome == McpApprovalOutcome::AllowPersistent {
+                        self.before_persistent_reply.notify_one();
+                        self.release_persistent_reply.notified().await;
+                    }
+                    Ok(outcome)
+                })
             }
         }
 
@@ -1135,6 +1176,8 @@ mod tests {
         let prompter = Arc::new(ScriptedPrompter {
             prompts: AtomicUsize::new(0),
             outcome: tokio::sync::Mutex::new(McpApprovalOutcome::AllowSession),
+            before_persistent_reply: tokio::sync::Notify::new(),
+            release_persistent_reply: tokio::sync::Notify::new(),
         });
         let recorder = Arc::new(OptionalTurnRecorder(tokio::sync::Mutex::new(None)));
         let grants = Arc::new(tokio::sync::Mutex::new(
@@ -1251,6 +1294,33 @@ mod tests {
         };
         assert_eq!(res.is_error, Some(true));
         assert_eq!(prompter.prompts.load(Ordering::SeqCst), 3);
+        // A late persistent approval cannot recreate a grant after workspace revocation.
+        grants.lock().await.revoke_session(&session_id);
+        *prompter.outcome.lock().await = McpApprovalOutcome::AllowPersistent;
+        let (result, revocation) = tokio::join!(
+            tokio::time::timeout_at(
+                deadline,
+                broker.execute_target_tool("echo_tool", None, None, deadline)
+            ),
+            async {
+                tokio::time::timeout_at(deadline, prompter.before_persistent_reply.notified())
+                    .await?;
+                let mut grants = grants.lock().await;
+                grants.revoke_workspace(&root);
+                store
+                    .revoke_all_mcp_tool_grants(root.clone(), now_epoch_ms())
+                    .await?;
+                prompter.release_persistent_reply.notify_one();
+                Ok::<_, Box<dyn std::error::Error>>(())
+            }
+        );
+        revocation?;
+        let CallToolResponse::Complete(res) = result?.map_err(|err| format!("{err:?}"))? else {
+            return Err("expected complete response".into());
+        };
+        assert_eq!(res.is_error, Some(true));
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
+        assert!(store.list_mcp_tool_grants(root.clone()).await?.is_empty());
         Ok(())
     }
 }

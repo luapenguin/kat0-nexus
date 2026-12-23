@@ -25,7 +25,7 @@ use tokio::task::JoinSet;
 use super::AcpServer;
 use super::config_and_cancel::{cancel_session, handle_workspace_revoke_notification};
 use super::turn::handle_session_prompt;
-use crate::mcp_bridge::OutboundClientRpc;
+use crate::outbound_rpc::OutboundClientRpc;
 
 const REQUEST_QUEUE_CAPACITY: usize = 32;
 const MAX_PROMPT_TASKS: usize = 128;
