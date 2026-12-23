@@ -4,8 +4,8 @@
 
 use agent_client_protocol::v1::schema::{
     PermissionOption, PermissionOptionId, PermissionOptionKind, RequestPermissionRequest,
-    SessionId as AcpSessionId, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
-    ToolKind,
+    SessionId as AcpSessionId, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, ToolKind,
 };
 use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, OperationCategory, OperationKind, PermissionAuditRecord,
@@ -192,12 +192,22 @@ fn build_escalation_request(
     );
     let mut raw_input = raw_input;
     kat0_nexus_core::jsonrpc::map_json_strings(&mut raw_input, |text| redactor.redact(text));
+    let title = redactor.redact(&title);
     let mut fields = ToolCallUpdateFields::new().raw_input(raw_input);
     if synthetic {
         fields = fields
-            .title(redactor.redact(&title))
+            .title(title)
             .kind(kind)
             .status(ToolCallStatus::Pending);
+    } else if !matches!(
+        req.operation,
+        OperationKind::FilesystemRead { .. } | OperationKind::FilesystemWrite { .. }
+    ) {
+        // A reused card keeps the runtime's title, which may be a bare tool
+        // name such as `Bash`. Show the exact operation as content instead.
+        // File cards keep their own diff and locations, which `content` would
+        // replace.
+        fields = fields.content(vec![ToolCallContent::from(title)]);
     }
     let tool_call = ToolCallUpdate::new(ToolCallId::new(id), fields);
     RequestPermissionRequest::new(
