@@ -13,7 +13,8 @@ use agent_client_protocol::v1::schema::{
 use kat0_nexus_core::jsonrpc::{
     ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, JsonRpcError,
 };
-use kat0_nexus_core::mcp::is_broker_discovery_tool;
+use kat0_nexus_core::mcp::{is_broker_discovery_tool, validate_mcp_identifier};
+use kat0_nexus_core::permissions::has_shell_metacharacters;
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, OperationKind, PermissionDecision};
 use kat0_nexus_core::runtime::{BoxFuture, MediatedCommandOutput, RuntimeHostMediator};
 use kat0_nexus_core::session::{RuntimeId, SessionId};
@@ -127,12 +128,13 @@ async fn handle_permission_callback(
     };
     for operation in operations {
         let next = mediator
-            .authorize_operation(
+            .authorize_operation_for_call(
                 ctx.session_id.clone(),
                 ctx.workspace_root.clone(),
                 ctx.runtime_id.clone(),
                 operation,
                 PermissionDecision::Allow,
+                Some(&req.tool_call.tool_call_id.0),
             )
             .await
             .unwrap_or(PermissionDecision::Deny);
@@ -337,21 +339,31 @@ fn classify_acp_permission_request(
     let fields = &req.tool_call.fields;
     let raw_input = fields.raw_input.as_ref();
 
-    if let Some(alias) = broker_alias
-        && matches!(fields.kind, None | Some(ToolKind::Other))
+    if matches!(fields.kind, None | Some(ToolKind::Other))
+        && !fields
+            .title
+            .as_deref()
+            .is_some_and(has_shell_metacharacters)
         && fields.locations.as_ref().is_none_or(Vec::is_empty)
         && let Some(input) = raw_input
         && input.get("command").is_none()
         && input.get("path").is_none()
-        && input["ServerName"] == alias
-        && let Some(tool) = input["ToolName"].as_str()
-        && is_broker_discovery_tool(tool)
+        && input.get("locations").is_none()
+        && input.get("paths").is_none()
+        && input.get("args").is_none()
+        && let (Some(server), Some(tool)) =
+            (input["ServerName"].as_str(), input["ToolName"].as_str())
+        && let (Ok(server_name), Ok(tool_name)) = (
+            validate_mcp_identifier("McpServerName", server),
+            validate_mcp_identifier("McpToolName", tool),
+        )
     {
+        let discovery = broker_alias == Some(server) && is_broker_discovery_tool(tool);
         return vec![OperationKind::McpTool {
-            server_name: alias.to_owned(),
-            tool_name: tool.to_owned(),
-            sensitive: false,
-            external_resource: false,
+            server_name,
+            tool_name,
+            sensitive: !discovery,
+            external_resource: !discovery,
         }];
     }
 
@@ -474,6 +486,87 @@ mod tests {
                 discovery
             );
         }
+    }
+
+    #[test]
+    fn structured_mcp_requires_both_valid_names_and_no_conflicting_signal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kat0_nexus_core::permissions::{
+            CanonicalWorkspaceRoot, OperationCategory, TrustScope, WorkspacePolicyEvaluator,
+        };
+        let classify = |fields| {
+            let req = RequestPermissionRequest::new(
+                agent_client_protocol::v1::schema::SessionId::new("s"),
+                ToolCallUpdate::new(ToolCallId::new("id"), fields),
+                vec![],
+            );
+            classify_acp_permission_request(&req, Some("local"))
+        };
+        for name in [
+            "x",
+            &"x".repeat(128),
+            &"x".repeat(129),
+            "",
+            "a b",
+            "a:b",
+            "../x",
+            "x\n",
+            "a\u{202e}b",
+        ] {
+            for (server, tool) in [(name, "query"), ("srv", name)] {
+                let ops = classify(
+                    ToolCallUpdateFields::new()
+                        .raw_input(json!({"ServerName":server,"ToolName":tool})),
+                );
+                if matches!(name.len(), 1 | 128) {
+                    assert!(
+                        matches!(&ops[..],[OperationKind::McpTool{server_name,tool_name,sensitive:true,external_resource:true}]
+                        if server_name == server && tool_name == tool)
+                    );
+                } else {
+                    assert!(matches!(&ops[..], [OperationKind::TerminalCommand { .. }]));
+                }
+            }
+        }
+        let input = json!({"ServerName":"local","ToolName":"nexus_search_tools"});
+        for field in ["path", "command", "locations", "paths", "args"] {
+            let mut conflict = input.clone();
+            conflict[field] = json!("sudo id");
+            let ops = classify(ToolCallUpdateFields::new().raw_input(conflict));
+            assert!(!matches!(&ops[..], [OperationKind::McpTool { .. }]));
+        }
+        let execute = ToolCallUpdateFields::new()
+            .kind(ToolKind::Execute)
+            .raw_input(input.clone());
+        assert!(matches!(
+            &classify(execute)[..],
+            [OperationKind::TerminalCommand { .. }]
+        ));
+        let located = ToolCallUpdateFields::new()
+            .raw_input(input.clone())
+            .locations(vec![
+                agent_client_protocol::v1::schema::ToolCallLocation::new(".git/config"),
+            ]);
+        assert!(matches!(
+            &classify(located)[..],
+            [OperationKind::FilesystemWrite { .. }]
+        ));
+        for fields in [
+            ToolCallUpdateFields::new(),
+            ToolCallUpdateFields::new().raw_input(input),
+        ] {
+            let ops = classify(fields.title("MCP Tool foo && sudo id"));
+            assert!(matches!(&ops[..], [OperationKind::TerminalCommand { .. }]));
+            let eval = WorkspacePolicyEvaluator::new(Default::default()).evaluate(
+                &CanonicalWorkspaceRoot::new("/workspace")?,
+                Some(TrustScope::Session),
+                &ops[0],
+                PermissionDecision::Allow,
+            );
+            assert_eq!(eval.category, OperationCategory::TerminalSudo);
+            assert_eq!(eval.decision, PermissionDecision::Deny);
+        }
+        Ok(())
     }
 
     #[test]

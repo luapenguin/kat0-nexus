@@ -21,7 +21,7 @@ metadatos Git, traversal, symlinks internos o límites de ancestros prevalecen.
 Un grant explícito `Deny for this session` prevalece también sobre `Accept edits`
 y `Auto`, mientras que `Don't ask` respeta los grants de sesión `Allow` ya
 concedidos tanto en workspace como en MCP.
-Las alertas Unicode, escrituras de control de agentes, operaciones externas,
+Las alertas Unicode, escrituras de control de agentes, operaciones externas salvo la excepción MCP cualificada,
 comandos destructivos y Git push quedan fuera de los grants de workspace.
 Bypass se excluye porque eliminaría capas de autorización que el operador espera
 que sigan vigentes durante toda la sesión.
@@ -133,3 +133,32 @@ mantienen en memoria y se invalidan al cerrar la sesión o revocar la raíz.
     `max_body_bytes` y realiza un parseo JSON previo al de `rmcp` para
     correlacionar `tools/call` y `notifications/cancelled` por hash del token
     Bearer; los lotes (*batches*) JSON-RPC no registran cancelación individual.
+
+## Mediación nativa de MCP y tarjetas de permiso (etapa 3)
+
+La única excepción para operaciones externas es una invocación MCP nativa con
+servidor y herramienta válidos. La clave incluye el runtime y ambos nombres,
+dentro de la sesión y la raíz canónica. Solo se ofrece y consulta en sesiones
+principales con confianza de sesión o persistente, perfil compatible, permiso
+del runtime, sin regla coincidente ni alerta Unicode. Siguen excluidos el acceso
+de red directo, las rutas externas, los archivos protegidos y los comandos
+destructivos. Un subagente queda sujeto a los límites de sus ancestros.
+
+El gestor conserva como máximo 128 decisiones por sesión en memoria. Antes
+de aplicar una decisión de sesión o autorizar una llamada sensible o externa,
+deben quedar registradas la elección solicitada, si la hubo, y la evaluación
+final. La etiqueta `mcp:servidor/herramienta` omite los argumentos. Se conserva
+el esquema v13. El broker mantiene su propia autorización, incluso cuando
+Antigravity ya obtuvo permiso para invocar el intermediario.
+
+El identificador de tarjeta solo vincula la presentación durante un intento.
+La cola confirma el despacho del anuncio antes de reutilizar un ID abierto
+e inequívoco de la misma sesión y runtime. La tarjeta nativa conserva su cierre
+en el flujo de eventos. El diálogo solo cierra las tarjetas que crea.
+Una alerta Unicode o una operación protegida usa siempre una tarjeta propia,
+porque la tarjeta reutilizada conserva el título del runtime y ocultaría la
+advertencia.
+
+Una respuesta pendiente solo se invalida al revocar su propia sesión o raíz.
+El gestor recuerda como máximo las últimas 64 revocaciones. Si la instantánea
+de una respuesta es anterior a ese historial, se deniega.

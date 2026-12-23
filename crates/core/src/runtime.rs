@@ -297,6 +297,26 @@ pub trait RuntimeHostMediator: Send + Sync {
         runtime_decision: PermissionDecision,
     ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>>;
 
+    /// Authorizes an operation with an optional runtime tool identifier for display.
+    /// The identifier never establishes authority or changes the permission decision.
+    fn authorize_operation_for_call<'a>(
+        &'a self,
+        session_id: SessionId,
+        workspace_root: CanonicalWorkspaceRoot,
+        runtime_id: RuntimeId,
+        operation: OperationKind,
+        runtime_decision: PermissionDecision,
+        _tool_call_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PermissionDecision, CoreError>> {
+        self.authorize_operation(
+            session_id,
+            workspace_root,
+            runtime_id,
+            operation,
+            runtime_decision,
+        )
+    }
+
     /// Reads a workspace file strictly through `cap-std` after authorization.
     fn read_file(
         &self,

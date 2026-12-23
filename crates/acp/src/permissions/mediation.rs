@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 
 use kat0_nexus_core::config::FsBackend;
 use kat0_nexus_core::error::CoreError;
+use kat0_nexus_core::mcp::validate_mcp_identifier;
 use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, OperationCategory, OperationKind, PermissionAuditRecord,
     PermissionDecision, PolicyEvaluation, SessionPermissionMode, StepOutputScope, TrustScope,
@@ -44,7 +45,16 @@ pub(super) fn requires_permission_audit(
 ) -> bool {
     matches!(
         operation,
-        OperationKind::FilesystemWrite { .. } | OperationKind::NetworkAccess { .. }
+        OperationKind::FilesystemWrite { .. }
+            | OperationKind::NetworkAccess { .. }
+            | OperationKind::McpTool {
+                sensitive: true,
+                ..
+            }
+            | OperationKind::McpTool {
+                external_resource: true,
+                ..
+            }
     ) || (matches!(operation, OperationKind::TerminalCommand { .. })
         && category != OperationCategory::GitRead)
 }
@@ -124,6 +134,25 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
         operation: OperationKind,
         runtime_decision: PermissionDecision,
     ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>> {
+        self.authorize_operation_for_call(
+            session_id,
+            workspace_root,
+            runtime_id,
+            operation,
+            runtime_decision,
+            None,
+        )
+    }
+
+    fn authorize_operation_for_call<'a>(
+        &'a self,
+        session_id: SessionId,
+        workspace_root: CanonicalWorkspaceRoot,
+        runtime_id: RuntimeId,
+        operation: OperationKind,
+        runtime_decision: PermissionDecision,
+        tool_call_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PermissionDecision, CoreError>> {
         Box::pin(async move {
             let outcome = self
                 .resolve_authorization(
@@ -132,6 +161,7 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                     &runtime_id,
                     &operation,
                     runtime_decision,
+                    tool_call_id,
                 )
                 .await;
             match outcome {
@@ -342,6 +372,7 @@ struct AuthContext<'a> {
     effective_root: &'a CanonicalWorkspaceRoot,
     runtime_id: &'a RuntimeId,
     operation: &'a OperationKind,
+    tool_call_id: Option<&'a str>,
     runtime_decision: PermissionDecision,
     /// Exception of the requesting session, never the one of an ancestor.
     step_outputs: Option<&'a StepOutputScope>,
@@ -360,6 +391,7 @@ impl WorkspacePermissionManager {
         runtime_id: &RuntimeId,
         operation: &OperationKind,
         runtime_decision: PermissionDecision,
+        tool_call_id: Option<&str>,
     ) -> Result<PermissionDecision, AuthorizationHalt> {
         // 0. Deterministic Unicode confusable / Trojan Source guard runs before any prompt.
         let unicode_audit = audit_operation_for_confusables(operation);
@@ -427,6 +459,7 @@ impl WorkspacePermissionManager {
             effective_root: &effective_root,
             runtime_id,
             operation,
+            tool_call_id,
             runtime_decision: if external_alias.is_some() {
                 runtime_decision.intersect(PermissionDecision::Ask)
             } else {
@@ -439,7 +472,7 @@ impl WorkspacePermissionManager {
         let is_subagent = !ancestors.is_empty();
         let (mut trust, parent_decision_cap) = self.resolve_trust_and_cap(&ctx, &ancestors).await?;
 
-        let mut eval = self
+        let (mut eval, mut grant) = self
             .evaluate_with_warnings(
                 &ctx,
                 trust,
@@ -451,7 +484,7 @@ impl WorkspacePermissionManager {
 
         // Hard denials (sudo, personal credentials, `.git` writes, AF_UNIX, deny rules, denied workspace) are never escalated.
         if eval.decision == PermissionDecision::Deny {
-            self.record_eval_audit(&effective_root, runtime_id, &eval, PermissionDecision::Deny)
+            self.record_eval_audit(&ctx, &eval, PermissionDecision::Deny)
                 .await;
             return Err(PolicyDenial::from(&eval).into());
         }
@@ -463,16 +496,11 @@ impl WorkspacePermissionManager {
                 .prompt_lazy_workspace_trust(session_id, &effective_root, runtime_id)
                 .await;
             if matches!(answer, Err(AuthorizationHalt::Blocked(_))) {
-                self.record_eval_audit(
-                    &effective_root,
-                    runtime_id,
-                    &eval,
-                    PermissionDecision::Deny,
-                )
-                .await;
+                self.record_eval_audit(&ctx, &eval, PermissionDecision::Deny)
+                    .await;
             }
             trust = answer?;
-            eval = self
+            (eval, grant) = self
                 .evaluate_with_warnings(
                     &ctx,
                     trust,
@@ -484,7 +512,13 @@ impl WorkspacePermissionManager {
         }
 
         let mut outcome = self
-            .resolve_final_decision(&ctx, &eval, trust, unicode_warning.as_deref())
+            .resolve_final_decision(
+                &ctx,
+                &eval,
+                trust,
+                unicode_warning.as_deref(),
+                grant.as_ref().map(|(key, _)| key),
+            )
             .await;
         let prompted = outcome
             .as_ref()
@@ -548,18 +582,17 @@ impl WorkspacePermissionManager {
                     outcome.decision
                 }
             });
-        let audited = self
-            .record_eval_audit(&effective_root, runtime_id, &eval, recorded)
-            .await;
+        let audited = self.record_eval_audit(&ctx, &eval, recorded).await;
 
         let mut decision = outcome?;
         if decision.is_cancelled() {
             decision.close_card(false).await;
             return Ok(PermissionDecision::Deny);
         }
-        if decision.decision == PermissionDecision::Allow
-            && !audited
-            && requires_permission_audit(operation, eval.category)
+        if !audited
+            && (decision.for_session
+                || decision.decision == PermissionDecision::Allow
+                    && requires_permission_audit(operation, eval.category))
         {
             let prompted = decision.was_prompted();
             decision.close_card(false).await;
@@ -568,7 +601,7 @@ impl WorkspacePermissionManager {
                 .into());
         }
         Ok(self
-            .apply_operation_decision(session_id, &effective_root, decision)
+            .apply_operation_decision(session_id, &effective_root, decision, grant)
             .await)
     }
 
@@ -581,14 +614,14 @@ impl WorkspacePermissionManager {
     ) -> PolicyDenial {
         tracing::warn!(
             runtime = %runtime_id,
-            op = %short_op_label(operation),
+            op = %short_op_label(operation,&self.redactor),
             banner = ?unicode_audit.format_banner(),
             "hard-denied operation containing Trojan Source bidi or invisible Unicode characters"
         );
         let action = format!(
             "{}:unicode_confusable_denied:{}",
             runtime_id.as_str(),
-            short_op_label(operation)
+            short_op_label(operation, &self.redactor)
         );
         self.record_denied_audit(workspace_root, action).await;
         PolicyDenial::new(
@@ -724,6 +757,24 @@ impl WorkspacePermissionManager {
         if let Some(mode) = self.session_modes.read().await.get(anc_id) {
             mode.apply(ctx.operation, &mut anc_eval, false);
         }
+        // Ancestors can restrict an MCP call, never grant it to a child.
+        if matches!(ctx.operation, OperationKind::McpTool { .. })
+            && let Some(key) = session_grant_key(
+                ctx.effective_root,
+                ctx.runtime_id,
+                ctx.operation,
+                anc_eval.category,
+            )
+            .await
+            && self
+                .session_grants
+                .read()
+                .await
+                .lookup(anc_id, ctx.effective_root, &key)
+                == Some(PermissionDecision::Deny)
+        {
+            anc_eval.decision = PermissionDecision::Deny;
+        }
         Ok((anc_trust, anc_eval.decision))
     }
 
@@ -745,7 +796,7 @@ impl WorkspacePermissionManager {
         parent_cap: Option<PermissionDecision>,
         has_unicode_warnings: bool,
         unicode_warning: Option<&str>,
-    ) -> PolicyEvaluation {
+    ) -> (PolicyEvaluation, Option<(GrantKey, u64)>) {
         let mut eval = self.evaluator.evaluate_with_step_outputs(
             ctx.effective_root,
             trust,
@@ -800,37 +851,49 @@ impl WorkspacePermissionManager {
         if mode != SessionPermissionMode::DontAsk {
             mode.apply(ctx.operation, &mut eval, regular_profile_edit);
         }
-        if eval.decision != PermissionDecision::Deny
+        // The same eligible key controls lookup, offered options and insertion.
+        let candidate = if eval.decision != PermissionDecision::Deny
             && eval.matched_rule.is_none()
             && !has_unicode_warnings
             && ctx.runtime_decision == PermissionDecision::Allow
-            && matches!(trust, Some(TrustScope::Session | TrustScope::Persistent))
+            && is_trusted_scope(trust)
             && parent_cap.is_none()
+            && self.permissions_cfg.profile != "read-only"
             && !self
                 .session_parents
                 .read()
                 .await
                 .contains_key(ctx.session_id)
-            && let Some(key) =
-                session_grant_key(ctx.effective_root, ctx.operation, eval.category).await
-            && let Some(grant) =
-                self.session_grants
-                    .read()
-                    .await
-                    .lookup(ctx.session_id, ctx.effective_root, &key)
         {
-            match grant {
-                PermissionDecision::Deny => {
-                    eval.decision = PermissionDecision::Deny;
-                    eval.reason = "denied for this session".to_owned();
+            session_grant_key(
+                ctx.effective_root,
+                ctx.runtime_id,
+                ctx.operation,
+                eval.category,
+            )
+            .await
+        } else {
+            None
+        };
+        let grant = if let Some(key) = candidate {
+            let grants = self.session_grants.read().await;
+            if let Some(grant) = grants.lookup(ctx.session_id, ctx.effective_root, &key) {
+                match grant {
+                    PermissionDecision::Deny => {
+                        eval.decision = PermissionDecision::Deny;
+                        eval.reason = "denied for this session".to_owned();
+                    }
+                    PermissionDecision::Allow if eval.decision == PermissionDecision::Ask => {
+                        eval.decision = PermissionDecision::Allow;
+                        eval.reason = "allowed for this session".to_owned();
+                    }
+                    PermissionDecision::Allow | PermissionDecision::Ask => {}
                 }
-                PermissionDecision::Allow if eval.decision == PermissionDecision::Ask => {
-                    eval.decision = PermissionDecision::Allow;
-                    eval.reason = "allowed for this session".to_owned();
-                }
-                PermissionDecision::Allow | PermissionDecision::Ask => {}
             }
-        }
+            Some((key, grants.generation()))
+        } else {
+            None
+        };
         if let Some(cap) = parent_cap {
             eval.decision = eval.decision.intersect(cap);
         }
@@ -838,7 +901,7 @@ impl WorkspacePermissionManager {
         if mode == SessionPermissionMode::DontAsk {
             mode.apply(ctx.operation, &mut eval, false);
         }
-        eval
+        (eval, grant)
     }
 
     async fn resolve_final_decision<'a>(
@@ -847,6 +910,7 @@ impl WorkspacePermissionManager {
         eval: &PolicyEvaluation,
         trust: Option<TrustScope>,
         unicode_warning: Option<&str>,
+        grant_key: Option<&GrantKey>,
     ) -> Result<OperationDecision<'a>, PolicyDenial> {
         match eval.decision {
             PermissionDecision::Allow => {
@@ -858,21 +922,6 @@ impl WorkspacePermissionManager {
                     // User cancelled or failed to grant workspace trust.
                     return Ok(OperationDecision::immediate(PermissionDecision::Deny));
                 }
-                let grant_key =
-                    if matches!(trust, Some(TrustScope::Session | TrustScope::Persistent))
-                        && ctx.runtime_decision == PermissionDecision::Allow
-                        && unicode_warning.is_none()
-                        && eval.matched_rule.is_none()
-                        && !self
-                            .session_parents
-                            .read()
-                            .await
-                            .contains_key(ctx.session_id)
-                    {
-                        session_grant_key(ctx.effective_root, ctx.operation, eval.category).await
-                    } else {
-                        None
-                    };
                 self.prompt_operation_escalation(OperationEscalation {
                     session_id: ctx.session_id,
                     root: ctx.effective_root,
@@ -881,6 +930,7 @@ impl WorkspacePermissionManager {
                     category: eval.category,
                     reason: &eval.reason,
                     grant_key,
+                    tool_call_id: ctx.tool_call_id,
                     unicode_warning,
                 })
                 .await
@@ -901,15 +951,19 @@ impl WorkspacePermissionManager {
 
     async fn record_eval_audit(
         &self,
-        effective_root: &CanonicalWorkspaceRoot,
-        runtime_id: &RuntimeId,
+        ctx: &AuthContext<'_>,
         eval: &PolicyEvaluation,
         decision: PermissionDecision,
     ) -> bool {
+        let mut action = format_eval_audit_action(ctx.runtime_id, eval);
+        if matches!(ctx.operation, OperationKind::McpTool { .. }) {
+            action.push(':');
+            action.push_str(&short_op_label(ctx.operation, &self.redactor));
+        }
         self.record_audit(PermissionAuditRecord {
             audit_id: None,
-            workspace_root: effective_root.clone(),
-            action: format_eval_audit_action(runtime_id, eval),
+            workspace_root: ctx.effective_root.clone(),
+            action,
             scope: decision.as_str().to_owned(),
             recorded_at_ms: now_epoch_ms(),
         })
@@ -1141,10 +1195,23 @@ fn audit_operation_for_confusables(operation: &OperationKind) -> UnicodeAuditRep
 
 async fn session_grant_key(
     root: &CanonicalWorkspaceRoot,
+    runtime_id: &RuntimeId,
     operation: &OperationKind,
     category: OperationCategory,
 ) -> Option<GrantKey> {
     match (category, operation) {
+        (
+            OperationCategory::McpToolCall,
+            OperationKind::McpTool {
+                server_name,
+                tool_name,
+                ..
+            },
+        ) => Some(GrantKey::McpTool {
+            runtime_id: runtime_id.clone(),
+            server_name: validate_mcp_identifier("McpServerName", server_name).ok()?,
+            tool_name: validate_mcp_identifier("McpToolName", tool_name).ok()?,
+        }),
         (
             OperationCategory::TerminalBuild
             | OperationCategory::TerminalTest

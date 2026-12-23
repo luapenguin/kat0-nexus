@@ -2,6 +2,9 @@
 
 //! Permission manager regression tests.
 
+mod cards;
+mod mcp;
+
 use std::io::{self, Write};
 use std::sync::Mutex;
 use tokio::sync::mpsc;

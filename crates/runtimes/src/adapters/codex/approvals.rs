@@ -10,6 +10,8 @@ use kat0_nexus_core::runtime::{BoxFuture, RuntimeHostMediator};
 use kat0_nexus_core::session::{RuntimeId, SessionId};
 use serde_json::{Value, json};
 
+use crate::adapters::common::extract_string_field;
+
 pub(super) fn handle_codex_server_request(
     session_id: SessionId,
     workspace_root: CanonicalWorkspaceRoot,
@@ -66,15 +68,19 @@ pub(super) fn handle_codex_server_request(
             return Ok(json!({ "decision": "decline" }));
         }
 
+        // Only fields in the approval payload can identify the item. The
+        // JSON-RPC envelope id identifies a response, never a tool.
+        let call_id = tool_call_id(&params, &["itemId", "callId", "id"]);
         let mut all_allowed = true;
         for op in operations {
             let decision = mediator
-                .authorize_operation(
+                .authorize_operation_for_call(
                     session_id.clone(),
                     workspace_root.clone(),
                     runtime_id.clone(),
                     op,
                     PermissionDecision::Allow,
+                    call_id.as_deref(),
                 )
                 .await
                 .unwrap_or(PermissionDecision::Deny);
@@ -121,6 +127,25 @@ fn string_items(items: &[Value]) -> impl Iterator<Item = String> + '_ {
     items.iter().filter_map(Value::as_str).map(str::to_owned)
 }
 
+/// Returns the approval's item identity only when every present key agrees.
+/// Event placeholders for items without an ID never identify a tool.
+fn tool_call_id(payload: &Value, keys: &[&str]) -> Option<String> {
+    let id = extract_string_field(payload, keys)?;
+    if matches!(
+        id.as_str(),
+        "codex-commandExecution" | "codex-fileChange" | "codex-mcpToolCall" | "codex-webSearch"
+    ) {
+        return None;
+    }
+    keys.iter()
+        .all(|key| {
+            payload
+                .get(*key)
+                .is_none_or(|v| v.is_null() || v.as_str() == Some(&id))
+        })
+        .then_some(id)
+}
+
 fn extract_codex_file_operations(params: &Value) -> Vec<OperationKind> {
     let mut ops = Vec::new();
     if let Some(path) = params.get("path").and_then(Value::as_str) {
@@ -159,6 +184,27 @@ fn extract_codex_file_operations(params: &Value) -> Vec<OperationKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflicting_or_missing_item_identifiers_cannot_bind_a_permission() {
+        let keys = ["itemId", "callId", "id"];
+        for params in [
+            json!({"itemId":"a","callId":"b"}),
+            json!({"callId":"a","id":7}),
+            json!({"id":"codex-fileChange"}),
+            json!({}),
+        ] {
+            assert_eq!(tool_call_id(&params, &keys), None);
+        }
+        assert_eq!(
+            tool_call_id(&json!({"id":"a","itemId":"a"}), &keys).as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            tool_call_id(&json!({"id":"a","callId":"b"}), &["id", "callId"]),
+            None
+        );
+    }
 
     #[test]
     fn broker_elicitation_returns_only_a_scoped_action() {

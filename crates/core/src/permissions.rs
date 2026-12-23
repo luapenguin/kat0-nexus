@@ -22,8 +22,11 @@ use serde::{Deserialize, Serialize};
 use crate::config::PermissionsConfig;
 use crate::error::CoreError;
 
-pub use classifier::{filter_allowlisted_env, git_read_subcommand, is_allowed_subprocess_env_key};
-pub(crate) use classifier::{has_shell_metacharacters, is_shell_program};
+pub(crate) use classifier::is_shell_program;
+pub use classifier::{
+    filter_allowlisted_env, git_read_subcommand, has_shell_metacharacters,
+    is_allowed_subprocess_env_key,
+};
 /// Identifies files that control agent execution or workspace permissions.
 pub fn targets_agent_control_files(path: &str) -> bool {
     paths::targets_agent_control_files(path)

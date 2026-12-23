@@ -634,7 +634,14 @@ async fn run_turn_delivering_updates(
             },
             req.adapter.run_turn(input, sink),
         ));
-    let result = delivery.drive(scoped).await;
+    let result = delivery
+        .drive(super::sink::with_permission_cards(
+            req.session_id,
+            &req.model.runtime_id,
+            Arc::clone(&forwarder),
+            scoped,
+        ))
+        .await;
     let prompted = attempt.as_ref().is_some_and(|attempt| attempt.prompted());
     drop(attempt);
     let reported_error = match &result {
