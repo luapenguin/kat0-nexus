@@ -158,7 +158,24 @@ en el flujo de eventos. El diálogo solo cierra las tarjetas que crea.
 Una alerta Unicode o una operación protegida usa siempre una tarjeta propia,
 porque la tarjeta reutilizada conserva el título del runtime y ocultaría la
 advertencia.
+Como ese título puede ser solo el nombre de la herramienta (`Bash` en Claude),
+al reutilizar la tarjeta de un comando o de una herramienta MCP la solicitud
+añade la descripción exacta de la operación como `content`, sin cambiar el
+título, el `kind` ni el `status`. Las tarjetas de archivos no reciben
+`content`, porque sustituiría su diff y sus ubicaciones.
 
 Una respuesta pendiente solo se invalida al revocar su propia sesión o raíz.
 El gestor recuerda como máximo las últimas 64 revocaciones. Si la instantánea
 de una respuesta es anterior a ese historial, se deniega.
+
+## Nota de alcance (fixes v0.5.1, Etapa 4)
+
+Las actualizaciones de las etapas 2 y 3 cierran el alcance de este ADR en
+`v0.5.1`. No cambian el esquema SQLite (v13) ni la configuración (esquemas 1
+y 2), así que no hace falta migrar. Al sustituir `ConcurrencyLimitLayer` por
+los cupos *fail-fast* del broker, `kat0-nexus-mcp` deja de depender
+directamente de `tower`, que solo queda como dependencia transitiva de `axum`
+y `reqwest`. ADR-0010 se revisó y no cambia: su plazo de cola de salida sigue
+rigiendo las RPC salientes, mientras que la espera humana de
+`session/request_permission` queda sujeta a la cota defensiva de `8 h`
+descrita aquí.

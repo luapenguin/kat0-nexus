@@ -4,7 +4,7 @@
     {
       "id": "kat0-nexus",
       "name": "kat0-nexus",
-      "version": "0.5.0",
+      "version": "0.5.1",
       "description": "Session-centric multi-agent ACP orchestrator in Rust sharing sessions, local MCPs, and context optimization across Codex, Antigravity, and Claude Code.",
       "repository": "https://github.com/luapenguin/kat0-nexus",
       "authors": [
@@ -16,28 +16,28 @@
       "distribution": {
         "binary": {
           "darwin-aarch64": {
-            "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.5.0/kat0-nexus-v0.5.0-aarch64-apple-darwin.tar.gz",
+            "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.5.1/kat0-nexus-v0.5.1-aarch64-apple-darwin.tar.gz",
             "cmd": "./kat0-nexus",
             "args": [
               "acp"
             ]
           },
           "darwin-x86_64": {
-            "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.5.0/kat0-nexus-v0.5.0-x86_64-apple-darwin.tar.gz",
+            "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.5.1/kat0-nexus-v0.5.1-x86_64-apple-darwin.tar.gz",
             "cmd": "./kat0-nexus",
             "args": [
               "acp"
             ]
           },
           "linux-aarch64": {
-            "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.5.0/kat0-nexus-v0.5.0-aarch64-unknown-linux-gnu.tar.gz",
+            "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.5.1/kat0-nexus-v0.5.1-aarch64-unknown-linux-gnu.tar.gz",
             "cmd": "./kat0-nexus",
             "args": [
               "acp"
             ]
           },
           "linux-x86_64": {
-            "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.5.0/kat0-nexus-v0.5.0-x86_64-unknown-linux-gnu.tar.gz",
+            "archive": "https://github.com/luapenguin/kat0-nexus/releases/download/v0.5.1/kat0-nexus-v0.5.1-x86_64-unknown-linux-gnu.tar.gz",
             "cmd": "./kat0-nexus",
             "args": [
               "acp"

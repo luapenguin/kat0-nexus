@@ -279,6 +279,21 @@ async fn run_peer(
                         .iter()
                         .all(|key| call.get(key).is_none())
                 );
+                // A bare native title (`Bash`, `Lookup`) must not hide the
+                // operation; file cards keep their own diff and locations.
+                let shown = call["content"][0]["content"]["text"].as_str();
+                let expected = match id {
+                    "bash" => Some(["Execute command: ", "echo ok"]),
+                    "mcp" => Some(["MCP tool 'query' ", "(srv)"]),
+                    _ => None,
+                };
+                match expected {
+                    Some(parts) => assert!(
+                        shown.is_some_and(|text| parts.iter().all(|part| text.contains(part))),
+                        "{agent} {frame}"
+                    ),
+                    None => assert!(call.get("content").is_none(), "{agent} {frame}"),
+                }
             }
             assert!(call["rawInput"].is_object());
             let choice = if id == "mcp" {
