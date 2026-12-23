@@ -110,13 +110,17 @@ pub(super) async fn respond(
     } else {
         PermissionDecision::Allow
     };
+    let tool_call_id = request["tool_use_id"]
+        .as_str()
+        .map(|id| adapter.tracer.redact(id));
     let decision = mediator
-        .authorize_operation(
+        .authorize_operation_for_call(
             prompt.session_id.clone(),
             prompt.workspace_root.clone(),
             adapter.id.clone(),
             operation.clone(),
             runtime_decision,
+            tool_call_id.as_deref(),
         )
         .await;
     if !matches!(decision, Ok(PermissionDecision::Allow)) {

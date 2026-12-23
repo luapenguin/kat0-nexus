@@ -2,8 +2,6 @@
 
 //! ACP escalation prompts and safe operation descriptions.
 
-use std::sync::atomic::Ordering;
-
 use agent_client_protocol::v1::schema::{
     PermissionOption, PermissionOptionId, PermissionOptionKind, RequestPermissionRequest,
     SessionId as AcpSessionId, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
@@ -11,9 +9,11 @@ use agent_client_protocol::v1::schema::{
 };
 use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, OperationCategory, OperationKind, PermissionAuditRecord,
-    PermissionDecision,
+    PermissionDecision, targets_agent_control_files,
 };
+use kat0_nexus_core::redaction::SharedRedactor;
 use kat0_nexus_core::session::{RuntimeId, SessionId};
+use kat0_nexus_core::text::truncate_utf8;
 use kat0_nexus_core::time::now_epoch_ms;
 use kat0_nexus_core::unicode::escape_for_prompt_title;
 use serde_json::Value;
@@ -32,24 +32,19 @@ impl WorkspacePermissionManager {
         &'a self,
         req: OperationEscalation<'a, '_>,
     ) -> Result<OperationDecision<'a>, PolicyDenial> {
-        let generation = {
-            let grants = self.session_grants.read().await;
-            if let Some(decision) = req
-                .grant_key
-                .as_ref()
-                .and_then(|key| grants.lookup(req.session_id, req.root, key))
-            {
-                return Ok(OperationDecision::immediate(decision));
-            }
-            grants.generation
-        };
-        let seq = self.prompt_seq.fetch_add(1, Ordering::Relaxed);
-        let pending = self
+        let (id, synthetic) = crate::server::permission_card(
+            req.session_id,
+            req.runtime_id,
+            card_candidate(&req),
+            &self.prompt_seq,
+        );
+        let mut pending = self
             .rpc
             .permissions
             .register(req.session_id, req.root)
             .map_err(|err| PolicyDenial::approval_failure("escalation", &err))?;
-        let request = build_escalation_request(seq, &req);
+        pending.is_synthetic_tool_call = synthetic;
+        let request = build_escalation_request(id, synthetic, &req, &self.redactor);
         let (choice, card) = pending
             .ask_interactive(&self.rpc, &request)
             .await
@@ -78,10 +73,7 @@ impl WorkspacePermissionManager {
             decision,
             pending: Some(pending),
             card: Some(card),
-            grant: req
-                .grant_key
-                .filter(|_| for_session)
-                .map(|key| (key, generation)),
+            for_session,
         })
     }
 
@@ -90,25 +82,36 @@ impl WorkspacePermissionManager {
         session: &SessionId,
         root: &CanonicalWorkspaceRoot,
         mut outcome: OperationDecision<'_>,
+        grant: Option<(GrantKey, u64)>,
     ) -> PermissionDecision {
-        let final_decision = if let Some((key, generation)) = outcome.grant.take() {
-            let mut grants = self.session_grants.write().await;
-            if grants.generation != generation
-                || !outcome.pending.as_ref().is_some_and(|pending| {
-                    pending.apply_if_current(|| {
-                        grants.insert(session.clone(), root.clone(), key, outcome.decision);
+        let mut final_decision = outcome.decision;
+        if let Some((key, generation)) = grant {
+            // A concurrent denial or revocation during either audit wins.
+            if outcome.for_session {
+                let mut grants = self.session_grants.write().await;
+                if !grants.is_current(session, root, &key, generation)
+                    || !outcome.pending.as_ref().is_some_and(|pending| {
+                        pending.apply_if_current(|| {
+                            grants.insert(session.clone(), root.clone(), key, outcome.decision);
+                        })
                     })
-                })
+                {
+                    final_decision = PermissionDecision::Deny;
+                }
+            } else if final_decision == PermissionDecision::Allow
+                && matches!(key, GrantKey::McpTool { .. })
+                && !self
+                    .session_grants
+                    .read()
+                    .await
+                    .is_current(session, root, &key, generation)
             {
-                PermissionDecision::Deny
-            } else {
-                outcome.decision
+                final_decision = PermissionDecision::Deny;
             }
-        } else if outcome.is_cancelled() {
-            PermissionDecision::Deny
-        } else {
-            outcome.decision
-        };
+        }
+        if outcome.is_cancelled() {
+            final_decision = PermissionDecision::Deny;
+        }
         outcome
             .close_card(final_decision == PermissionDecision::Allow)
             .await;
@@ -133,7 +136,7 @@ impl WorkspacePermissionManager {
                     "escalation{}:{}:{}",
                     if for_session { "_session" } else { "" },
                     req.runtime_id.as_str(),
-                    short_op_label(req.operation)
+                    short_op_label(req.operation, &self.redactor)
                 ),
                 scope: decision.as_str().to_owned(),
                 recorded_at_ms: now_epoch_ms(),
@@ -152,9 +155,33 @@ impl WorkspacePermissionManager {
     }
 }
 
+/// Returns the runtime card a dialog may reuse. A reused card keeps the
+/// runtime's own title, so decision-relevant warnings need a dedicated card.
+pub(super) fn card_candidate<'b>(req: &OperationEscalation<'_, 'b>) -> Option<&'b str> {
+    let protected = req.unicode_warning.is_some()
+        || matches!(
+            req.category,
+            OperationCategory::FilesystemOutsideWorkspace
+                | OperationCategory::GitMetadataWrite
+                | OperationCategory::PersonalCredentialAccess
+                | OperationCategory::UnixSocketAccess
+                | OperationCategory::TerminalDestructive
+                | OperationCategory::TerminalSudo
+                | OperationCategory::GitPush
+                | OperationCategory::NetworkAccess
+        )
+        || matches!(
+            req.operation,
+            OperationKind::FilesystemWrite { path } if targets_agent_control_files(path)
+        );
+    req.tool_call_id.filter(|_| !protected)
+}
+
 fn build_escalation_request(
-    seq: u64,
+    id: String,
+    synthetic: bool,
     req: &OperationEscalation<'_, '_>,
+    redactor: &SharedRedactor,
 ) -> RequestPermissionRequest {
     let (title, kind, raw_input) = describe_operation(
         req.operation,
@@ -163,20 +190,24 @@ fn build_escalation_request(
         req.reason,
         req.unicode_warning,
     );
-    let fields = ToolCallUpdateFields::new()
-        .title(title)
-        .kind(kind)
-        .status(ToolCallStatus::Pending)
-        .raw_input(raw_input);
-    let tool_call = ToolCallUpdate::new(ToolCallId::new(format!("ws-escalate-{seq}")), fields);
+    let mut raw_input = raw_input;
+    kat0_nexus_core::jsonrpc::map_json_strings(&mut raw_input, |text| redactor.redact(text));
+    let mut fields = ToolCallUpdateFields::new().raw_input(raw_input);
+    if synthetic {
+        fields = fields
+            .title(redactor.redact(&title))
+            .kind(kind)
+            .status(ToolCallStatus::Pending);
+    }
+    let tool_call = ToolCallUpdate::new(ToolCallId::new(id), fields);
     RequestPermissionRequest::new(
         AcpSessionId::new(req.session_id.as_str()),
         tool_call,
-        escalation_options(req.grant_key.as_ref()),
+        escalation_options(req.grant_key, redactor),
     )
 }
 
-fn escalation_options(key: Option<&GrantKey>) -> Vec<PermissionOption> {
+fn escalation_options(key: Option<&GrantKey>, redactor: &SharedRedactor) -> Vec<PermissionOption> {
     let mut options = vec![
         PermissionOption::new(
             PermissionOptionId::new("allow_once"),
@@ -191,6 +222,15 @@ fn escalation_options(key: Option<&GrantKey>) -> Vec<PermissionOption> {
     ];
     if let Some(key) = key {
         let scope = match key {
+            GrantKey::McpTool {
+                server_name,
+                tool_name,
+                ..
+            } => format!(
+                "MCP tool '{}' ({})",
+                escape_for_prompt_title(&redactor.redact(tool_name)),
+                escape_for_prompt_title(&redactor.redact(server_name)),
+            ),
             GrantKey::ExactCommand(..) => "this exact command".to_owned(),
             GrantKey::CommandPrefix(program, subcommand) => format!("'{program} {subcommand} …'"),
             GrantKey::WorkspaceWriteDir(dir) => format!(
@@ -351,7 +391,7 @@ pub(super) struct OperationDecision<'a> {
     pub(super) decision: PermissionDecision,
     pending: Option<PendingPermission<'a>>,
     card: Option<SyntheticCard<'a>>,
-    grant: Option<(GrantKey, u64)>,
+    pub(super) for_session: bool,
 }
 
 impl OperationDecision<'_> {
@@ -376,7 +416,7 @@ impl OperationDecision<'_> {
             decision,
             pending: None,
             card: None,
-            grant: None,
+            for_session: false,
         }
     }
 }
@@ -388,16 +428,22 @@ pub(super) struct OperationEscalation<'a, 'b> {
     pub(super) operation: &'b OperationKind,
     pub(super) category: OperationCategory,
     pub(super) reason: &'b str,
-    pub(super) grant_key: Option<GrantKey>,
+    pub(super) tool_call_id: Option<&'b str>,
+    pub(super) grant_key: Option<&'b GrantKey>,
     pub(super) unicode_warning: Option<&'b str>,
 }
 
-pub(super) fn short_op_label(operation: &OperationKind) -> String {
-    match operation {
+pub(super) fn short_op_label(operation: &OperationKind, redactor: &SharedRedactor) -> String {
+    let label = match operation {
         OperationKind::FilesystemRead { .. } => "fs_read".to_owned(),
         OperationKind::FilesystemWrite { .. } => "fs_write".to_owned(),
         OperationKind::TerminalCommand { command, .. } => format!("cmd:{command}"),
         OperationKind::NetworkAccess { .. } => "network_access".to_owned(),
-        OperationKind::McpTool { tool_name, .. } => format!("mcp:{tool_name}"),
-    }
+        OperationKind::McpTool {
+            server_name,
+            tool_name,
+            ..
+        } => format!("mcp:{server_name}/{tool_name}"),
+    };
+    truncate_utf8(&escape_for_prompt_title(&redactor.redact(&label)), 512).to_owned()
 }

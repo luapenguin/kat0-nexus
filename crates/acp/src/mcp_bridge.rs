@@ -746,4 +746,84 @@ mod tests {
         assert_eq!(rpc.permissions.total_pending_count(), 0);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn native_session_grant_on_the_broker_wrapper_never_skips_upstream_approval()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kat0_nexus_core::permissions::{OperationKind, PermissionDecision};
+        use kat0_nexus_core::runtime::RuntimeHostMediator;
+
+        let PrompterHarness {
+            server,
+            rpc,
+            mut out_rx,
+            prompter,
+            session_id,
+            root,
+            turn,
+            _temp,
+        } = setup_prompter(None).await?;
+        let manager = server
+            .state()
+            .permission_manager()
+            .ok_or("missing permission manager")?;
+        let _attempt = rpc.permissions.begin_attempt(&session_id);
+        let wrapper = || {
+            manager.authorize_operation(
+                session_id.clone(),
+                root.clone(),
+                turn.runtime_id.clone(),
+                OperationKind::McpTool {
+                    server_name: "kat0-nexus".to_owned(),
+                    tool_name: kat0_nexus_mcp::PROGRESSIVE_CALL_TOOL.to_owned(),
+                    sensitive: true,
+                    external_resource: true,
+                },
+                PermissionDecision::Allow,
+            )
+        };
+        let reply = async {
+            let frame = loop {
+                let frame = out_rx.recv().await.ok_or("missing native prompt")?;
+                if frame["method"] == "session/request_permission" {
+                    break frame;
+                }
+            };
+            rpc.resolve_response(
+                frame["id"].clone(),
+                Some(json!({"outcome": {"outcome": "selected", "optionId": "allow_session"}})),
+                None,
+            );
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let (granted, answered) = tokio::join!(wrapper(), reply);
+        answered?;
+        assert_eq!(granted?, PermissionDecision::Allow);
+        // The native session grant is in place: the wrapper no longer asks.
+        assert_eq!(wrapper().await?, PermissionDecision::Allow);
+        while let Ok(frame) = out_rx.try_recv() {
+            assert_ne!(frame["method"], "session/request_permission", "{frame}");
+        }
+
+        // The broker still asks before the upstream tool runs.
+        let prepare = prompter.prepare_approval(approval_request(&root, &turn));
+        let reply = async {
+            let frame = out_rx.recv().await.ok_or("missing broker prompt")?;
+            assert_eq!(frame["method"], "session/request_permission");
+            rpc.resolve_response(
+                frame["id"].clone(),
+                Some(json!({"outcome": {"outcome": "selected", "optionId": "reject_once"}})),
+                None,
+            );
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let (result, answered) = tokio::join!(prepare, reply);
+        answered?;
+        let (outcome, completion) = result?;
+        assert_eq!(outcome, McpApprovalOutcome::Deny);
+        let complete = completion.ok_or("expected completion callback")?;
+        assert!(!complete.finish(false).await);
+        assert_eq!(rpc.pending_len(), 0);
+        Ok(())
+    }
 }

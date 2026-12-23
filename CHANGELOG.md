@@ -6,6 +6,8 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ### Fixed
 
+- Reuse an open, already announced tool card for matching Codex, Antigravity and Claude permission checks. Ambiguous or delayed announcements, Unicode warnings and protected operations use a separate permission card, so the warning stays visible.
+- Recognize structured Antigravity MCP requests and scope native MCP session decisions to the session, workspace root, runtime, server and tool. Sensitive and external calls require a successful audit before authorization. New native MCP audit labels use `mcp:<server>/<tool>` instead of `mcp:<tool>`. Revoking one session or workspace no longer invalidates pending native MCP approvals in other sessions and workspaces.
 - Cancel abandoned ACP requests and close synthetic permission cards when an interactive approval ends. Report approval failures separately from pre-approval policy denials, reject unoffered permission option IDs, and discard client RPC error text. Workspace trust dialogs accept the option IDs they actually advertise.
 - Keep approval cards pending until authorization is resolved, and prevent stale MCP approvals from restoring revoked workspace grants.
 - Fail local MCP tool calls when persisting an `allow_always` grant fails instead of warning and continuing, and deny `trust_session` workspace trust grants when the mandatory audit record cannot be persisted.

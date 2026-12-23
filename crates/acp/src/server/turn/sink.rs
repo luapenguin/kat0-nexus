@@ -3,7 +3,12 @@
 //! Streaming turn event sink, activity summary tracker, and ACP tool/plan/diff
 //! notification mappers.
 
+mod calls;
 mod files;
+
+use calls::ToolState;
+pub(crate) use calls::permission_card;
+pub(super) use calls::with_permission_cards;
 
 pub(super) use files::MAX_FILE_ACTIVITY;
 use files::{FileLocation, MAX_LOCATIONS, sanitize_tool_locations};
@@ -198,7 +203,7 @@ pub(super) struct TurnEventForwarder {
     redactor: SecretRedactor,
     tracker: TurnActivityTracker,
     outbox: Arc<Outbox>,
-    tools: BTreeMap<String, bool>,
+    tools: BTreeMap<String, ToolState>,
     finished: bool,
     observed_activity: bool,
 }
@@ -213,8 +218,8 @@ impl TurnEventForwarder {
             if self.terminals.rejected_activity() {
                 self.outbox.reject_activity();
             }
-            for (call_id, closed) in std::mem::take(&mut self.tools) {
-                if !closed {
+            for (call_id, state) in std::mem::take(&mut self.tools) {
+                if state != ToolState::Closed {
                     self.tracker.record_tool_updated(
                         &call_id,
                         None,
@@ -312,7 +317,14 @@ impl TurnEventForwarder {
                 locations,
                 diff,
             } => {
-                if self.tools.contains_key(&call_id) || !self.can_admit_new_tool(&call_id) {
+                let call_id = self.redactor.redact(&call_id);
+                if let Some(state) = self.tools.get_mut(&call_id) {
+                    if *state != ToolState::Closed {
+                        *state = ToolState::Uncorrelated;
+                    }
+                    return;
+                }
+                if !self.can_admit_new_tool(&call_id) {
                     return;
                 }
                 let safe_title = self.redactor.redact(&title);
@@ -334,8 +346,13 @@ impl TurnEventForwarder {
                 {
                     tc = tc.content(vec![content_item]);
                 }
-                if self.outbox.push_tool_start(tc) {
-                    self.tools.insert(call_id.clone(), is_final(status));
+                if let Some(position) = self.outbox.push_tool_start(tc) {
+                    let state = if is_final(status) {
+                        ToolState::Closed
+                    } else {
+                        ToolState::Started(position)
+                    };
+                    self.tools.insert(call_id.clone(), state);
                     self.tracker.record_tool_updated(
                         &call_id,
                         Some(&safe_title),
@@ -355,9 +372,10 @@ impl TurnEventForwarder {
                 locations,
                 diff,
             } => {
-                let already_known = match self.tools.get(&call_id).copied() {
-                    Some(true) => return,
-                    Some(false) => true,
+                let call_id = self.redactor.redact(&call_id);
+                let already_known = match self.tools.get(&call_id) {
+                    Some(ToolState::Closed) => return,
+                    Some(_) => true,
                     None => {
                         if !self.can_admit_new_tool(&call_id) {
                             return;
@@ -399,7 +417,11 @@ impl TurnEventForwarder {
                     self.outbox.push_update(update)
                 };
                 if delivered {
-                    self.tools.insert(call_id.clone(), final_status.is_some());
+                    if final_status.is_some() {
+                        self.tools.insert(call_id.clone(), ToolState::Closed);
+                    } else if !already_known {
+                        self.tools.insert(call_id.clone(), ToolState::Uncorrelated);
+                    }
                     self.tracker.record_tool_updated(
                         &call_id,
                         safe_title.as_deref(),

@@ -12,6 +12,7 @@ mod notices;
 mod persist;
 mod reserve;
 mod sink;
+pub(crate) use sink::permission_card;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

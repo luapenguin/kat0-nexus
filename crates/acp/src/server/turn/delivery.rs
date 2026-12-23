@@ -85,6 +85,8 @@ struct OutboxState {
     /// Blank start of the reply, held until the label can precede visible text.
     leading_blank: String,
     pending: VecDeque<PendingFrame>,
+    // Monotonic position in the FIFO. Immediate sends need no extra receipt.
+    drained: u64,
     pending_bytes: usize,
     failure: Option<DeliveryFailure>,
     finished: bool,
@@ -265,16 +267,21 @@ impl Outbox {
     }
 
     /// Sends the label before an admitted tool start.
-    pub(super) fn push_tool_start(&self, update: ToolCall) -> bool {
-        let Some(frame) = self.render_update(SessionUpdate::ToolCall(update), false) else {
-            return false;
-        };
+    /// Returns the FIFO position that must have drained before reusing the ID.
+    pub(super) fn push_tool_start(&self, update: ToolCall) -> Option<u64> {
+        let frame = self.render_update(SessionUpdate::ToolCall(update), false)?;
         let mut state = self.lock();
         if !state.accepts_input() {
-            return false;
+            return None;
         }
         self.enqueue_label(&mut state);
         self.enqueue_frame(&mut state, frame)
+            .then(|| state.drained + state.pending.len() as u64)
+    }
+
+    pub(super) fn dispatched(&self, position: u64) -> bool {
+        let state = self.lock();
+        state.accepts_input() && position <= state.drained
     }
 
     fn enqueue_text(&self, state: &mut OutboxState, stream: TextStream, mut text: &str) {
@@ -365,6 +372,7 @@ impl Outbox {
         if let Some(frame) = frame {
             permit.send(frame);
         }
+        state.drained += 1;
         true
     }
 
@@ -433,6 +441,7 @@ impl TurnDelivery {
                     thought_redactor: StreamingRedactor::new(redactor.clone()),
                     leading_blank: String::new(),
                     pending: VecDeque::new(),
+                    drained: 0,
                     pending_bytes: 0,
                     failure: None,
                     finished: false,

@@ -11,6 +11,7 @@ mod response_label;
 mod session_handlers;
 mod state;
 mod turn;
+pub(crate) use turn::permission_card;
 
 use std::path::PathBuf;
 use std::sync::Arc;

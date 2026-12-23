@@ -259,6 +259,7 @@ impl PendingPermissionRegistry {
             session: session.clone(),
             cancelled,
             attempt: state.attempt.clone(),
+            is_synthetic_tool_call: true,
         })
     }
 
@@ -346,6 +347,7 @@ impl Drop for PermissionAttempt<'_> {
 pub(crate) struct PendingPermission<'a> {
     registry: &'a PendingPermissionRegistry,
     session: SessionId,
+    pub(super) is_synthetic_tool_call: bool,
     cancelled: Arc<watch::Sender<bool>>,
     attempt: Option<Arc<Attempt>>,
 }
@@ -419,8 +421,13 @@ impl PendingPermission<'_> {
         use_attempt_cap: bool,
     ) -> Result<(String, SyntheticCard<'r>), OutboundRpcError> {
         let params = serde_json::to_value(request).map_err(|_| OutboundRpcError::Serialization)?;
-        let fail_frame =
-            card_update_frame(&request.session_id, &request.tool_call.tool_call_id, false);
+        // Runtime cards are finalized exclusively by the turn sink, including
+        // cancellation, malformed replies and dropped permission futures.
+        let fail_frame = if self.is_synthetic_tool_call {
+            card_update_frame(&request.session_id, &request.tool_call.tool_call_id, false)
+        } else {
+            None
+        };
 
         // The RPC marks this only after putting the request into the ordered queue.
         let enqueued = std::sync::atomic::AtomicBool::new(false);

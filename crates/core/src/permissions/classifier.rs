@@ -771,9 +771,10 @@ pub(crate) fn is_shell_program(program: &str) -> bool {
 /// `<`, `(`, `)`).
 ///
 /// Shared across command classification, declarative rules, and
-/// [`OperationKind::from_command_line`] so raw shell strings cannot bypass classification via `split_whitespace`.
+/// [`OperationKind::from_command_line`](crate::permissions::OperationKind::from_command_line)
+/// so raw shell strings cannot bypass classification via `split_whitespace`.
 #[must_use]
-pub(crate) fn has_shell_metacharacters(token: &str) -> bool {
+pub fn has_shell_metacharacters(token: &str) -> bool {
     token.chars().any(is_shell_metacharacter)
 }
 
