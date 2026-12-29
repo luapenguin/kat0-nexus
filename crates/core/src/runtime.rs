@@ -255,6 +255,12 @@ pub trait HumanWaitObserver: Send + Sync {
 /// the exact same centralized workspace policy, `cap-std` containment, and
 /// `kat0-nexus ∩ runtime` intersection.
 pub trait RuntimeHostMediator: Send + Sync {
+    /// Returns the focused [`PermissionGate`](crate::permissions::PermissionGate)
+    /// view of this host mediator during the E2 transition, when available.
+    fn permission_gate(&self) -> Option<&dyn crate::permissions::PermissionGate> {
+        None
+    }
+
     /// Returns the human-wait pause observer for the active attempt of `session_id`, if any.
     fn human_wait_observer(&self, _session_id: &SessionId) -> Option<Arc<dyn HumanWaitObserver>> {
         None

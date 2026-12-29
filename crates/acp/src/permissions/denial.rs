@@ -62,6 +62,12 @@ impl PolicyDenial {
         )
     }
 
+    /// The ticket was revoked, cancelled or no longer matches the operation
+    /// when revalidated before its effect (`StaleRejected`, ADR-0015).
+    pub(super) fn stale_rejected(reason: &'static str) -> Self {
+        Self::new("stale_permission_ticket", reason)
+    }
+
     /// A workspace trust decision chosen in a dialog could not be persisted.
     pub(super) fn approval_persistence_failed() -> Self {
         Self {

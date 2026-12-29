@@ -10,9 +10,12 @@
 
 mod classifier;
 mod evaluator;
+mod gate;
+mod paths;
+mod permit;
+mod policy_core;
 mod session_mode;
 pub use session_mode::SessionPermissionMode;
-mod paths;
 mod step_outputs;
 #[cfg(test)]
 mod tests;
@@ -33,10 +36,16 @@ pub fn targets_agent_control_files(path: &str) -> bool {
 }
 
 pub use evaluator::{PolicyEvaluation, WorkspacePolicyEvaluator};
+pub use gate::{GateRequest, PermissionGate};
 use paths::targets_personal_credentials;
 pub use paths::{
     CanonicalWorkspaceRoot, LinkedGitWorktree, MAX_ADDITIONAL_ROOTS, ProtectedCredentialRoots,
     WorkspaceRootSet, targets_git_metadata,
+};
+pub use permit::{Command, ExecutionPermit, FsWrite, McpCall, OperationFingerprint, PermitClass};
+pub use policy_core::{
+    AdmissionOutcome, ApprovalScope, MAX_PENDING_PERMISSIONS_PER_SESSION, PolicyCore,
+    RevocationHistory, TicketState, TransitionError,
 };
 pub use step_outputs::StepOutputScope;
 

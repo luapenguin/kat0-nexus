@@ -91,10 +91,7 @@ impl<'a> PermissionTicket<'a> {
         }
         let reason = "the permission ticket was revoked, cancelled or does not match the operation";
         manager
-            .notify_denial(
-                session,
-                &PolicyDenial::new("stale_permission_ticket", reason),
-            )
+            .notify_denial(session, &PolicyDenial::stale_rejected(reason))
             .await;
         Err(CoreError::PermissionDenied(reason.into()))
     }
