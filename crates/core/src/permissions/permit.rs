@@ -10,10 +10,14 @@ use crate::session::{RuntimeId, SessionId};
 
 mod private {
     /// Prevents external crates from implementing [`super::PermitClass`].
-    pub trait Sealed {}
+    pub(crate) trait Sealed {}
 }
 
 /// Sealed marker trait identifying the execution class of an [`ExecutionPermit`].
+#[expect(
+    private_bounds,
+    reason = "crate-private supertrait seals PermitClass without exporting Sealed"
+)]
 pub trait PermitClass: private::Sealed {}
 
 /// Marker class for mediated filesystem writes.
@@ -170,6 +174,17 @@ impl OperationFingerprint {
 /// fn cannot_cross_class(permit: ExecutionPermit<FsWrite>) {
 ///     invoke_upstream(permit);
 /// }
+/// ```
+///
+/// Execution classes are sealed: crates outside `kat0-nexus-core` cannot add
+/// their own:
+///
+/// ```compile_fail
+/// use kat0_nexus_core::permissions::PermitClass;
+///
+/// struct Forged;
+///
+/// impl PermitClass for Forged {}
 /// ```
 #[derive(Debug)]
 pub struct ExecutionPermit<K: PermitClass> {
