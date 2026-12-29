@@ -79,6 +79,11 @@ pub(crate) struct WorkspacePermissionManager {
     session_parents: RwLock<HashMap<SessionId, SessionId>>,
     /// Step output exception of each session whose active runtime is `agy`.
     step_outputs: RwLock<HashMap<SessionId, StepOutputScope>>,
+    /// Test-only hook that revokes the workspace trust after a sandbox write
+    /// or command has been authorized, to characterize the window before the
+    /// effect runs (plan E0, test (a)).
+    #[cfg(test)]
+    revoke_after_authorization: bool,
     prompt_seq: AtomicU64,
 }
 
@@ -174,6 +179,8 @@ impl WorkspacePermissionManager {
             session_modes: RwLock::new(HashMap::new()),
             session_parents: RwLock::new(HashMap::new()),
             step_outputs: RwLock::new(HashMap::new()),
+            #[cfg(test)]
+            revoke_after_authorization: false,
             prompt_seq: AtomicU64::new(1),
         }
     }

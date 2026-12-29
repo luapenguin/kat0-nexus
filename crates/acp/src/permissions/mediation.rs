@@ -270,6 +270,15 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                 )));
             }
 
+            #[cfg(test)]
+            if self.revoke_after_authorization
+                && !self.revoke_workspace_hot(&effective_root).await?
+            {
+                return Err(CoreError::Runtime(
+                    "test hook expected a trusted workspace to revoke".to_owned(),
+                ));
+            }
+
             if self
                 .try_client_fs_write(
                     session_id,
@@ -320,6 +329,15 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                 return Err(CoreError::PermissionDenied(format!(
                     "command denied: '{command}'"
                 )));
+            }
+
+            #[cfg(test)]
+            if self.revoke_after_authorization
+                && !self.revoke_workspace_hot(&workspace_root).await?
+            {
+                return Err(CoreError::Runtime(
+                    "test hook expected a trusted workspace to revoke".to_owned(),
+                ));
             }
 
             let seq = self.prompt_seq.fetch_add(1, Ordering::Relaxed);

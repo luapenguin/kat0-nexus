@@ -179,3 +179,12 @@ y `reqwest`. ADR-0010 se revisó y no cambia: su plazo de cola de salida sigue
 rigiendo las RPC salientes, mientras que la espera humana de
 `session/request_permission` queda sujeta a la cota defensiva de `8 h`
 descrita aquí.
+
+## Actualización (2026-12-29 · E0, admisión prevista en E3)
+
+La comprobación de `is_live()` y la finalización con `finish(true)` dejan
+una ventana para cancelar el turno o cambiar un Deny desde otra conexión.
+La [admisión transaccional](0016-revocacion-entre-procesos.md) fijará el
+orden entre revocación, auditoría y grant. Una cancelación observada tras
+confirmar impedirá ejecutar y conceder acceso de sesión. El grant persistente
+confirmado pertenece al workspace y conserva su auditoría.

@@ -1,0 +1,69 @@
+# ADR-0015 · Autoridad de permisos, ticket y ExecutionPermit
+
+**Estado** · Aceptada el 2026-12-29. Diseño objetivo de E1–E3.
+
+## Contexto
+
+Una decisión favorable puede quedar obsoleta entre el diálogo y el efecto.
+También existe ese intervalo cuando la política permite una operación sin diálogo.
+E1 introducirá el ticket interno en ACP y lo revalidará antes de leer, escribir
+o ejecutar, incluidas las decisiones de un solo uso. E2 trasladará sus reglas
+a [la máquina de estados](../diagrams/02-maquina-estados-permisos.md).
+
+La caracterización de E0 sobre v0.5.1 confirmó que, tras revocar en caliente
+entre autorización y ejecución, tanto la escritura como el comando llegan al
+sandbox. Esta evidencia activa la corrección de seguridad prevista para
+v0.5.2 en E1. En E0 se conserva el comportamiento observado.
+
+## Decisión
+
+Cada operación mediada abre un ticket con id único, clase, huella (sesión,
+runtime, raíz efectiva canónica y `OperationKind` canónico), épocas de raíz,
+sesión e intento y, desde E3, la secuencia de [ADR-0016](0016-revocacion-entre-procesos.md).
+Cambiar la huella invalida la autorización. La generación de `SessionGrants`
+y su anillo de 64 revocaciones representan las dos primeras épocas. Se revisan
+los cambios desde la decisión. Si se pierde historial se deniega, incluso si
+las últimas 64 entradas son ajenas. La cancelación de `PermissionAttempt`
+representa la época de intento.
+
+| Desde | Condición y destino |
+|---|---|
+| Abierta | Deny → Denegada, Allow → PermitidaPorPolitica, Ask → Pendiente |
+| Pendiente | Aprobación → Aprobada, negativa → Denegada, cancelación de turno o sesión → Cancelada, plazo agotado → Expirada, cambio de época aplicable incluso remoto → Revocada |
+| Aprobada o PermitidaPorPolitica | Revalidación → Admisión |
+| Admisión | Vigente → Consumida, revocación posterior o Deny nuevo → Rechazada, cancelación observada tras confirmar → Cancelada, error de auditoría obligatoria → FalloAuditoria |
+
+Los demás estados son terminales. Se rechaza cualquier transición ajena a
+la tabla. Se reutilizan `MAX_PENDING_PERMISSIONS_PER_SESSION` (64, limita
+memoria y diálogos por sesión) y `MAX_INTERACTIVE_APPROVAL_WAIT` (8 h, permite
+espera humana finita). Al agotar cupo se deniega sin encolar.
+
+`PolicyCore` en core es puro, recibe tiempo y hechos explícitos y decide
+transiciones sin E/S. `PermissionAuthority` en ACP coordina el almacén único
+de grants de sesión, incluido MCP por identidad. Solo retiene su
+`std::sync::Mutex` durante cambios síncronos, nunca a través de un `.await`,
+lo que vigila `clippy::await_holding_lock`. Entre secciones críticas revalida el ticket. Mantiene el
+registro de diálogos de `attempt.prompted()` que impide repetir efectos
+inciertos y la pausa del presupuesto durante esperas humanas.
+
+`PermissionGate` en core limita el contrato compartido por runtimes, MCP y
+mcp-bridge a autorización, admisión y emisión. Sustituye la decisión de
+`McpPermissionPrompter`. `RuntimeHostMediator` delega esa parte y conserva
+read_file, write_file, run_command y broker_message fuera de la interfaz MCP.
+El puente STDIO usa `DenyOnAskPermissionGate`. La autoridad usa `McpGrantStore`
+para políticas. El broker conserva `SessionRecallStore` para consultar contexto
+sin requerir acceso de escritura a grants.
+
+Solo al consumir el ticket se emite un `ExecutionPermit<K>` de construcción
+restringida, sin Clone ni Copy y con clases selladas FsWrite, Command y McpCall.
+Se consume por valor al ejecutar en kat0-nexus o al responder a la aprobación
+nativa. FilesystemRead conserva ticket auditable sin clase propia. Ningún
+permiso amplía las capacidades del runtime, SO o MCP.
+
+## Consecuencias
+
+La acción de `format_eval_audit_action` termina en `:ticket=<id>` sin argumentos
+ni secretos. Si falla la auditoría obligatoria se deniega el efecto. Se conserva
+la lectura con auditoría opcional. Tras consumir se retira el ticket.
+Ejecutada, Fallida e Interrumpida se reconstruyen de los eventos del turno
+y de `record_tool_exchange` en MCP, sin retener resultados en la máquina.

@@ -373,6 +373,7 @@ impl ToolEventRecorder for AcpMcpEventRecorder {
 
 #[cfg(test)]
 mod tests {
+    mod characterization;
     use std::io::{self, Write};
     use std::sync::Mutex;
 

@@ -1,0 +1,121 @@
+# ADR-0016 · Revocación entre procesos y admisión condicional
+
+**Estado** · Aceptada el 2026-12-29. Implementación prevista en E3 (v0.6.0).
+
+## Contexto
+
+Cada ventana y la CLI tienen memoria independiente. Borrar una fila inexistente
+de confianza no deja rastro y un lock local no protege una aprobación de una
+escritura desde otra conexión. SQLite será la fuente de orden compartida.
+
+## Decisión
+
+La migración transaccional v13 → v14 crea dos tablas sin reconstruir
+revocaciones históricas.
+
+- `revocation_counter(id INTEGER PRIMARY KEY CHECK(id=1), seq INTEGER NOT NULL CHECK(seq>=0)) STRICT` arranca con (1,0).
+- `workspace_revocations(workspace_root TEXT PRIMARY KEY, last_revocation_seq INTEGER NOT NULL) STRICT, WITHOUT ROWID` conserva solo la última revocación de cada raíz y nunca se purga.
+
+Las cinco escrituras de políticas toman `BEGIN IMMEDIATE` explícito por
+transacción, incluso al conceder, para evitar promover una instantánea obsoleta
+a escritura. Se conserva el comportamiento por defecto del resto de la conexión.
+Incrementan la secuencia en la misma transacción `revoke_workspace_trust`,
+`set_workspace_trust(Denied)`, `set_mcp_tool_grant(Deny)`, `revoke_mcp_tool_grant`
+y `revoke_all_mcp_tool_grants`. Las dos primeras actualizan o insertan la raíz
+incluso sin política previa. Siempre se audita la revocación. Ante un fallo de
+auditoría de `prompt_lazy_workspace_trust`, Denied mantiene el bloqueo local
+y se comunica el error de persistencia.
+
+### Admisión
+
+1. Al abrir Ask se lee N de SQLite. La autoridad revalida épocas tras el diálogo.
+   Para AllowOnce, AllowSession y AllowPersistent, tanto confianza de workspace
+   como grants MCP, y toda escalación de auditoría obligatoria, se aplica el
+   [diagrama 03](../diagrams/03-admision-allowpersistent.md) en el worker único.
+   La transacción vive en un módulo propio, `crates/store/src/sqlite/admission.rs`
+   (P-1 aprobada), separada de las escrituras sueltas de `policies.rs`.
+2. Dentro de BEGIN IMMEDIATE se lee la secuencia. Si cambió, se buscan
+   revocaciones posteriores a N sobre la ruta canónica de la operación y sus
+   ancestros (en MCP sin ruta, raíz canónica del ticket), y Deny aplicables.
+   Un cambio ajeno permite continuar. Para MCP se comprueban ambas claves con
+   `WHERE workspace_root = ?1 AND tool_name IN (?2, ?3)`, usando server/upstream
+   y descriptor.name, con NULL en ?3 si coinciden.
+3. Si quedó obsoleta, insertar `stale_rejected` y confirmar sin grant.
+   Rechazada prevalece sobre una cancelación concurrente. Si sigue vigente,
+   insertar auditoría y, si procede, confianza o grant persistente y confirmar.
+   El INSERT de permission_audit pertenece a la transacción
+   y reutiliza con `prepare_cached` el SQL de la auditoría individual. Se excluye
+   `record_permission_audit` en autocommit. Cualquier fallo obligatorio
+   revierte la transacción e impide ejecutar.
+4. Al volver del worker se observa la cancelación. Tras confirmar se conserva
+   el grant persistente y se añade `cancelled_after_commit` aparte si es posible.
+   Cancelada impide ejecutar e instalar grants de sesión. Solo con vigencia
+   se instala AllowSession y se consume el ticket. No se espera al cliente
+   ni se realiza E/S externa dentro de la transacción.
+
+En core, `CanonicalWorkspaceRoot::ancestors_bounded(&self, max_depth: usize) -> Result<Vec<&str>, CoreError>`
+usará `Path::ancestors()`, incluyendo la propia ruta y contando `/` una sola
+vez. `CanonicalWorkspaceRoot::new` no cambia: solo recorta la `/` final y no
+colapsa `//` ni `.`. `Path::ancestors()` sí los ignora y devolvería cadenas que
+no coinciden con las filas de SQLite. Con `/a/b/.` saltaría `/a/b`, y una
+revocación o un Deny guardados en `/a/b` no se verían. Por eso
+`ancestors_bounded` devuelve error, y la admisión deniega, si la ruta contiene
+segmentos vacíos (`//`) o `.` (`/./` o `/.` final). `canonicalize` nunca los
+produce. Se fijan 256 entradas para admitir árboles profundos con memoria y
+SQL acotados. Si se exceden, denegar sin truncar. Una prueba de propiedad
+comparará pertenencia con `strictly_contains_lexical`, incluidas igualdad,
+raíz y colisiones de prefijos, con aserciones explícitas para `//`, `/./` y
+`/.` final. Una sentencia `prepare_cached` usa 256 parámetros IN con relleno
+NULL para evitar variantes por profundidad.
+
+### Frescura y propagación
+
+Se lee directamente la fila de secuencia. `PRAGMA data_version` solo detecta
+commits de otras conexiones y también cambia por eventos ajenos a permisos.
+El proceso escritor actualiza su caché de revocación (RC) al confirmar.
+Las reglas de lectura de RC dependen del camino:
+
+- Admisión con auditoría obligatoria (`BEGIN IMMEDIATE`) y autorización que
+  lee la confianza en el worker: la misma llamada lee la fila de secuencia, de
+  modo que nunca usan una instantánea previa. La admisión posterior sin
+  auditoría obligatoria reutiliza esa lectura. Mientras el ticket espera, lo
+  cubre el refresco de 250 ms.
+- Allow por política sin auditoría obligatoria, sin consultar la confianza en
+  el worker: reutiliza la instantánea de RC si su lectura empezó hace como
+  máximo 1 s, amortizando ráfagas. Si ha caducado, refrescar antes de admitir,
+  y denegar si el refresco falla.
+- Tickets pendientes: una tarea refresca RC cada 250 ms mientras exista
+  alguno, para retirar diálogos en una fracción de segundo con cuatro
+  consultas periódicas por segundo por proceso.
+
+En todos los caminos, si RC supera N, revalidar en memoria la ruta y sus
+ancestros y comprobar las restricciones aplicables. No basta comparar la raíz
+exacta.
+
+Al avanzar la secuencia, procesar las raíces posteriores al último valor
+aplicado antes de publicar la nueva instantánea. Incrementar sus épocas,
+invalidar confianza y grants de sesión y revocar tickets pendientes afectados
+con `cancel_root` y auditoría `revoked_remote`.
+Revalidar también restricciones MCP aunque no haya fila nueva de raíz.
+Se elige limitar la propagación remota a la autoridad. Los turnos y sesiones
+nativas en curso continúan, pues no se puede deshacer un efecto ya admitido.
+La revocación local en caliente conserva su cancelación y retirada de handles.
+Detener y recoger la tarea de RC antes de `store.shutdown()`.
+
+## Consecuencias
+
+`kat0-nexus workspace revoke` afectará a ventanas abiertas incluso sin fila
+previa. En ese caso informará «Workspace revocation recorded (no previous
+trust)» en lugar de sugerir que no hubo efecto. El intervalo de 1 s es riesgo
+residual para permisos sin auditoría obligatoria. Una base v14 requiere un
+binario compatible. Antes de migrar se cerrarán las ventanas y se hará copia.
+
+### Umbrales para E5
+
+Tras E4 medir tres ejecuciones de 60 s con 32 sesiones concurrentes, prompts,
+FTS5 y escritura de eventos. Registrar p50 y p99 de espera del worker. Evaluar
+lectores WAL solo si p99 supera 25 ms en las tres (una décima del intervalo
+de refresco). Evaluar el limitador de CPU por separado si al menos el 10 %
+de tareas de CPU en `spawn_blocking` esperan más de 25 ms hasta empezar en
+cada ejecución. Así se separa saturación sostenida de picos aislados y del
+tiempo de cómputo. Son criterios de decisión internos, pendientes de medición.
