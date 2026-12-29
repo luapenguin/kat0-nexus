@@ -127,7 +127,20 @@ mod tests {
             .revoke_workspace_trust(ws.clone(), 1_700_000_000_100)
             .await?;
 
+        let legacy = format_workspace_audit(&store, Some(ws.clone()), 10).await?;
+        let action = "codex:filesystem_write:ticket=0123456789abcdef";
+        store
+            .record_permission_audit(kat0_nexus_core::permissions::PermissionAuditRecord {
+                audit_id: None,
+                workspace_root: ws.clone(),
+                action: action.into(),
+                scope: "allow".into(),
+                recorded_at_ms: 1_700_000_000_200,
+            })
+            .await?;
         let rendered = format_workspace_audit(&store, Some(ws), 10).await?;
+        assert!(rendered.contains(&legacy));
+        assert!(rendered.contains(action));
         assert!(rendered.contains("revoke"));
         assert!(rendered.contains("grant"));
         assert!(rendered.contains("/workspace/audit-demo"));

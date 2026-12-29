@@ -64,6 +64,7 @@ fn protected_or_warned_operations_use_a_dedicated_card() -> TestResult {
     ];
     for (operation, category, unicode_warning, reusable) in cases {
         let req = OperationEscalation {
+            ticket_id: "test",
             session_id: &session,
             root: &root,
             runtime_id: &runtime,

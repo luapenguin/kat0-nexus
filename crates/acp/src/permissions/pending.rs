@@ -146,13 +146,17 @@ impl Drop for HumanWaitGuard {
 }
 
 #[derive(Debug)]
-struct Attempt {
+pub(super) struct Attempt {
     cancelled: std::sync::atomic::AtomicBool,
     prompted: std::sync::atomic::AtomicBool,
     pause: Arc<AttemptPause>,
 }
 
 impl Attempt {
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn new(cap: Duration) -> Self {
         Self {
             cancelled: std::sync::atomic::AtomicBool::new(false),
@@ -194,6 +198,10 @@ impl PendingPermissionRegistry {
         }
     }
 
+    pub(super) fn current_attempt(&self, session: &SessionId) -> Option<Arc<Attempt>> {
+        self.lock().get(session)?.attempt.clone()
+    }
+
     /// Returns the human-wait pause observer for the active attempt of `session`.
     pub(crate) fn human_wait_observer(
         &self,
@@ -229,7 +237,6 @@ impl PendingPermissionRegistry {
         root: &CanonicalWorkspaceRoot,
         require_attempt: bool,
     ) -> Result<PendingPermission<'a>, OutboundRpcError> {
-        use std::sync::atomic::Ordering::Relaxed;
         let mut sessions = self.lock();
         if require_attempt
             && !sessions
@@ -242,7 +249,7 @@ impl PendingPermissionRegistry {
         if state
             .attempt
             .as_ref()
-            .is_some_and(|attempt| attempt.cancelled.load(Relaxed))
+            .is_some_and(|attempt| attempt.is_cancelled())
         {
             return Err(OutboundRpcError::Cancelled);
         }
@@ -304,7 +311,7 @@ impl PendingPermissionRegistry {
         if let Some(attempt) = &state.attempt {
             attempt
                 .cancelled
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+                .store(true, std::sync::atomic::Ordering::Release);
         }
         for entry in state.entries.drain(..) {
             entry.cancelled.send_replace(true);

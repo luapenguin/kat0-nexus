@@ -123,13 +123,16 @@ async fn wal_remains_writable_and_session_grants_are_qualified_and_ephemeral() -
     assert_eq!(first.await?, Allow);
     let audit = b.list_permission_audit(Some(root.clone()), 10).await?;
     assert_eq!(audit.len(), 3);
-    assert_eq!(
-        audit
-            .iter()
-            .filter(|row| row.action.ends_with(":mcp:srvA/query"))
-            .count(),
-        2
-    );
+    let tickets: Vec<_> = audit
+        .iter()
+        .filter_map(|row| {
+            row.action
+                .split_once(":mcp:srvA/query:ticket=")
+                .map(|(_, id)| id)
+        })
+        .collect();
+    assert_eq!(tickets.len(), 2);
+    assert_eq!(tickets[0], tickets[1]);
     assert!(
         audit
             .iter()
@@ -409,7 +412,7 @@ fn only_revocations_of_the_same_session_or_root_invalidate_pending_answers() -> 
     let snapshot = grants.generation();
     grants.revoke_session(&other);
     grants.revoke_workspace(&other_root);
-    assert!(grants.is_current(&session, &root, &key, snapshot));
+    assert!(grants.is_current(&session, &root, Some(&key), snapshot));
 
     for revoke in [
         |grants: &mut SessionGrants, session: &SessionId, _: &CanonicalWorkspaceRoot| {
@@ -422,7 +425,7 @@ fn only_revocations_of_the_same_session_or_root_invalidate_pending_answers() -> 
         let snapshot = grants.generation();
         revoke(&mut grants, &session, &root);
         grants.revoke_session(&other);
-        assert!(!grants.is_current(&session, &root, &key, snapshot));
+        assert!(!grants.is_current(&session, &root, Some(&key), snapshot));
     }
 
     // A snapshot older than the bounded history fails closed.
@@ -430,6 +433,6 @@ fn only_revocations_of_the_same_session_or_root_invalidate_pending_answers() -> 
     for _ in 0..=64 {
         grants.revoke_session(&other);
     }
-    assert!(!grants.is_current(&session, &root, &key, snapshot));
+    assert!(!grants.is_current(&session, &root, Some(&key), snapshot));
     Ok(())
 }

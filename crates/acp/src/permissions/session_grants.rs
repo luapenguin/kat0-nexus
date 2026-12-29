@@ -13,7 +13,7 @@ const MAX_SESSION_GRANTS: usize = 128;
 /// predates the whole history is treated as stale.
 const MAX_REVOCATIONS: usize = 64;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum GrantKey {
     ExactCommand(String, Vec<String>),
     CommandPrefix(String, String),
@@ -63,7 +63,7 @@ impl SessionGrants {
         &self,
         session: &SessionId,
         root: &CanonicalWorkspaceRoot,
-        key: &GrantKey,
+        key: Option<&GrantKey>,
         generation: u64,
     ) -> bool {
         // Only revocations of this session or root invalidate the answer.
@@ -80,7 +80,8 @@ impl SessionGrants {
                     Revocation::Session(revoked) => revoked == session,
                     Revocation::Workspace(revoked) => revoked == root,
                 })
-            && self.lookup(session, root, key) != Some(PermissionDecision::Deny)
+            && key
+                .is_none_or(|key| self.lookup(session, root, key) != Some(PermissionDecision::Deny))
     }
 
     pub(super) fn insert(
