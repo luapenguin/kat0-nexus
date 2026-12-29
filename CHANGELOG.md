@@ -4,6 +4,13 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-29
+
+### Security
+
+- Recheck mediated file access and commands immediately before dispatch so a local revocation or a cancelled runtime attempt can block a previously approved operation. This covers step-output reads, client `fs/*` delegation and the sandbox fallback after the client declines. A one-time approval (`allow_once`) of a file write or terminal command is now also rechecked against revocations made while the dialog was open, not only MCP tool calls.
+- Permission evaluation, escalation and denial audit entries now end with a `:ticket=<id>` suffix that correlates every entry of one mediated operation. Existing audit rows are unchanged.
+
 ## [0.5.1] - 2026-12-23
 
 ### Fixed

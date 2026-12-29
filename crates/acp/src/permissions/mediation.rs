@@ -35,6 +35,7 @@ use super::denial::{AuthorizationHalt, PolicyDenial};
 use super::prompts::{OperationDecision, OperationEscalation, short_op_label};
 use super::session_grants::GrantKey;
 use super::step_outputs::resolve_inside;
+use super::ticket::PermissionTicket;
 
 const CREDENTIAL_ACCESS_CATEGORY: &str = "personal_credential_access";
 const CREDENTIAL_ACCESS_REASON: &str = "the path resolves to a protected credential location";
@@ -154,8 +155,8 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
         tool_call_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<PermissionDecision, CoreError>> {
         Box::pin(async move {
-            let outcome = self
-                .resolve_authorization(
+            let (decision, ticket) = self
+                .authorize_ticket(
                     &session_id,
                     workspace_root,
                     &runtime_id,
@@ -163,27 +164,16 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                     runtime_decision,
                     tool_call_id,
                 )
-                .await;
-            match outcome {
-                Ok(decision) => Ok(decision),
-                Err(AuthorizationHalt::Blocked(denial)) => {
-                    self.notify_denial(&session_id, &denial).await;
-                    Ok(PermissionDecision::Deny)
-                }
-                Err(AuthorizationHalt::Failed(error)) => {
-                    let denial = PolicyDenial::new(
-                        "authorization_failed",
-                        "the operation could not be authorized because of an internal error",
-                    );
-                    self.notify_denial(&session_id, &denial).await;
-                    Err(error)
-                }
-                Err(AuthorizationHalt::ApprovalPersistenceFailed(error)) => {
-                    let denial = PolicyDenial::approval_persistence_failed();
-                    self.notify_denial(&session_id, &denial).await;
-                    Err(error)
-                }
+                .await?;
+            if decision == PermissionDecision::Allow
+                && ticket
+                    .validate(self, &session_id, &ticket.root, &runtime_id, &operation)
+                    .await
+                    .is_err()
+            {
+                return Ok(PermissionDecision::Deny);
             }
+            Ok(decision)
         })
     }
 
@@ -195,40 +185,47 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
         path: String,
     ) -> BoxFuture<'_, Result<String, CoreError>> {
         Box::pin(async move {
-            let effective_root = self
-                .resolve_effective_root(&session_id, &workspace_root, &path)
-                .await;
-            // Captured before authorizing, so a later revocation cannot turn an approved
-            // step output into a regular read.
-            let step_outputs = self.step_output_scope(&session_id, &runtime_id).await;
-            let decision = self
-                .authorize_operation(
-                    session_id.clone(),
-                    effective_root.clone(),
-                    runtime_id,
-                    OperationKind::FilesystemRead { path: path.clone() },
+            let operation = OperationKind::FilesystemRead { path: path.clone() };
+            let (decision, ticket) = self
+                .authorize_ticket(
+                    &session_id,
+                    workspace_root,
+                    &runtime_id,
+                    &operation,
                     PermissionDecision::Allow,
+                    None,
                 )
                 .await?;
+            let effective_root = ticket.root.clone();
             if decision != PermissionDecision::Allow {
                 return Err(CoreError::PermissionDenied(format!(
                     "read denied for '{path}'"
                 )));
             }
 
-            if let Some(scope) = step_outputs
+            if let Some(scope) = &ticket.step_outputs
                 && let Some((directory, output)) = scope.read_target(&path)
             {
-                return self.read_scoped_output(&scope, directory, output).await;
+                ticket
+                    .validate(self, &session_id, &effective_root, &runtime_id, &operation)
+                    .await?;
+                return self.read_scoped_output(scope, directory, output).await;
             }
 
-            if let Some(content) = self
-                .try_client_fs_read(session_id, effective_root.clone(), path.clone())
-                .await?
-            {
-                return Ok(content);
+            if let Some(delegate) = self.client_fs_delegate() {
+                ticket
+                    .validate(self, &session_id, &effective_root, &runtime_id, &operation)
+                    .await?;
+                if let Some(content) = delegate
+                    .try_read_text_file(session_id.clone(), effective_root.clone(), path.clone())
+                    .await?
+                {
+                    return Ok(content);
+                }
             }
-
+            ticket
+                .validate(self, &session_id, &effective_root, &runtime_id, &operation)
+                .await?;
             let max_bytes = self.limits.max_tool_output_bytes;
             let credential_roots = self.credential_roots.clone();
             let raw = tokio::task::spawn_blocking(move || {
@@ -252,45 +249,44 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
         content: String,
     ) -> BoxFuture<'_, Result<(), CoreError>> {
         Box::pin(async move {
-            let effective_root = self
-                .resolve_effective_root(&session_id, &workspace_root, &path)
-                .await;
-            let decision = self
-                .authorize_operation(
-                    session_id.clone(),
-                    effective_root.clone(),
-                    runtime_id,
-                    OperationKind::FilesystemWrite { path: path.clone() },
+            let operation = OperationKind::FilesystemWrite { path: path.clone() };
+            let (decision, ticket) = self
+                .authorize_ticket(
+                    &session_id,
+                    workspace_root,
+                    &runtime_id,
+                    &operation,
                     PermissionDecision::Allow,
+                    None,
                 )
                 .await?;
+            let effective_root = ticket.root.clone();
             if decision != PermissionDecision::Allow {
                 return Err(CoreError::PermissionDenied(format!(
                     "write denied for '{path}'"
                 )));
             }
 
-            #[cfg(test)]
-            if self.revoke_after_authorization
-                && !self.revoke_workspace_hot(&effective_root).await?
-            {
-                return Err(CoreError::Runtime(
-                    "test hook expected a trusted workspace to revoke".to_owned(),
-                ));
+            if let Some(delegate) = self.client_fs_delegate() {
+                ticket
+                    .validate(self, &session_id, &effective_root, &runtime_id, &operation)
+                    .await?;
+                if delegate
+                    .try_write_text_file(
+                        session_id.clone(),
+                        effective_root.clone(),
+                        path.clone(),
+                        content.clone(),
+                    )
+                    .await?
+                    .is_some()
+                {
+                    return Ok(());
+                }
             }
-
-            if self
-                .try_client_fs_write(
-                    session_id,
-                    effective_root.clone(),
-                    path.clone(),
-                    content.clone(),
-                )
-                .await?
-            {
-                return Ok(());
-            }
-
+            ticket
+                .validate(self, &session_id, &effective_root, &runtime_id, &operation)
+                .await?;
             let max_bytes = self.limits.max_message_bytes;
             let credential_roots = self.credential_roots.clone();
             tokio::task::spawn_blocking(move || {
@@ -313,31 +309,24 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
         output_byte_limit: Option<usize>,
     ) -> BoxFuture<'_, Result<MediatedCommandOutput, CoreError>> {
         Box::pin(async move {
-            let decision = self
-                .authorize_operation(
-                    session_id.clone(),
+            let operation = OperationKind::TerminalCommand {
+                command: command.clone(),
+                args: args.clone(),
+            };
+            let (decision, ticket) = self
+                .authorize_ticket(
+                    &session_id,
                     workspace_root.clone(),
-                    runtime_id,
-                    OperationKind::TerminalCommand {
-                        command: command.clone(),
-                        args: args.clone(),
-                    },
+                    &runtime_id,
+                    &operation,
                     PermissionDecision::Allow,
+                    None,
                 )
                 .await?;
             if decision != PermissionDecision::Allow {
                 return Err(CoreError::PermissionDenied(format!(
                     "command denied: '{command}'"
                 )));
-            }
-
-            #[cfg(test)]
-            if self.revoke_after_authorization
-                && !self.revoke_workspace_hot(&workspace_root).await?
-            {
-                return Err(CoreError::Runtime(
-                    "test hook expected a trusted workspace to revoke".to_owned(),
-                ));
             }
 
             let seq = self.prompt_seq.fetch_add(1, Ordering::Relaxed);
@@ -348,6 +337,9 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
 
             let host_limit = self.limits.max_tool_output_bytes;
             let max_output_bytes = output_byte_limit.unwrap_or(host_limit).min(host_limit);
+            ticket
+                .validate(self, &session_id, &workspace_root, &runtime_id, &operation)
+                .await?;
             let output = run_sandbox_command_with_live_terminal(LiveTerminalRunParams {
                 caps,
                 workspace_root: &workspace_root,
@@ -386,6 +378,7 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
 }
 
 struct AuthContext<'a> {
+    ticket_id: &'a str,
     session_id: &'a SessionId,
     effective_root: &'a CanonicalWorkspaceRoot,
     runtime_id: &'a RuntimeId,
@@ -397,46 +390,83 @@ struct AuthContext<'a> {
 }
 
 impl WorkspacePermissionManager {
-    /// Decides a mediated operation.
-    ///
-    /// `Ok(Deny)` means that the user rejected it in a dialog. Every denial
-    /// without a user answer is an [`AuthorizationHalt`], so the caller can
-    /// make it visible in a single place.
+    async fn authorize_ticket<'a>(
+        &self,
+        session_id: &'a SessionId,
+        workspace_root: CanonicalWorkspaceRoot,
+        runtime_id: &'a RuntimeId,
+        operation: &'a OperationKind,
+        runtime_decision: PermissionDecision,
+        tool_call_id: Option<&str>,
+    ) -> Result<(PermissionDecision, PermissionTicket<'a>), CoreError> {
+        let mut ticket =
+            PermissionTicket::open(self, session_id, workspace_root, runtime_id, operation).await?;
+        let decision = match self
+            .resolve_authorization(&mut ticket, runtime_decision, tool_call_id)
+            .await
+        {
+            Ok(decision) => decision,
+            Err(AuthorizationHalt::Blocked(denial)) => {
+                self.notify_denial(session_id, &denial).await;
+                PermissionDecision::Deny
+            }
+            Err(AuthorizationHalt::Failed(error)) => {
+                let denial = PolicyDenial::new(
+                    "authorization_failed",
+                    "the operation could not be authorized because of an internal error",
+                );
+                self.notify_denial(session_id, &denial).await;
+                return Err(error);
+            }
+            Err(AuthorizationHalt::ApprovalPersistenceFailed(error)) => {
+                let denial = PolicyDenial::approval_persistence_failed();
+                self.notify_denial(session_id, &denial).await;
+                return Err(error);
+            }
+        };
+        #[cfg(test)]
+        if decision == PermissionDecision::Allow
+            && let Some(server) = self
+                .revoke_after_authorization
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+            && !server.revoke_workspace_hot(&ticket.root).await?
+        {
+            return Err(CoreError::Runtime(
+                "test hook expected a trusted workspace to revoke".into(),
+            ));
+        }
+        Ok((decision, ticket))
+    }
+
     async fn resolve_authorization(
         &self,
-        session_id: &SessionId,
-        workspace_root: CanonicalWorkspaceRoot,
-        runtime_id: &RuntimeId,
-        operation: &OperationKind,
+        ticket: &mut PermissionTicket<'_>,
         runtime_decision: PermissionDecision,
         tool_call_id: Option<&str>,
     ) -> Result<PermissionDecision, AuthorizationHalt> {
+        let session_id = ticket.session;
+        let runtime_id = ticket.runtime;
+        let operation = ticket.operation;
+        let effective_root = &ticket.root;
         // 0. Deterministic Unicode confusable / Trojan Source guard runs before any prompt.
         let unicode_audit = audit_operation_for_confusables(operation);
         if unicode_audit.is_denied() {
             return Err(self
-                .deny_unicode_confusable(workspace_root, runtime_id, operation, &unicode_audit)
+                .deny_unicode_confusable(ticket, &unicode_audit)
                 .await
                 .into());
         }
         let unicode_warning = unicode_audit.format_banner();
 
-        // Resolve the exact owning root within this session's multi-root set
-        // without inheriting trust from `primary`.
-        let effective_root = self
-            .resolve_operation_root(session_id, workspace_root, operation)
-            .await;
-        let step_outputs = self.step_output_scope(session_id, runtime_id).await;
+        let step_outputs = ticket.step_outputs.as_ref();
         let step_reads = step_outputs
-            .as_ref()
             .map(|scope| scope.referenced_paths(operation))
             .unwrap_or_default();
         let mut external_alias = None;
         match operation {
             OperationKind::FilesystemWrite { path } => {
-                external_alias = self
-                    .check_write_preconditions(&effective_root, runtime_id, path)
-                    .await?;
+                external_alias = self.check_write_preconditions(ticket, path).await?;
                 if let Some(canonical) = external_alias.as_ref().and_then(|path| path.to_str())
                     && self
                         .session_roots
@@ -447,8 +477,9 @@ impl WorkspacePermissionManager {
                 {
                     return Err(self
                         .block_operation(
-                            &effective_root,
-                            runtime_id,
+                            &ticket.root,
+                            ticket.runtime,
+                            &ticket.id,
                             "symlink_write_blocked",
                             "the external alias points into a registered workspace",
                         )
@@ -457,24 +488,21 @@ impl WorkspacePermissionManager {
                 }
             }
             OperationKind::FilesystemRead { path } if step_reads.is_empty() => {
-                self.check_credential_access(&effective_root, runtime_id, path)
-                    .await?;
+                self.check_credential_access(ticket, path).await?;
             }
             _ => {
-                if let Some(scope) = &step_outputs
+                if let Some(scope) = step_outputs
                     && !resolve_inside(scope, &step_reads).await
                 {
-                    return Err(self
-                        .block_credential_access(&effective_root, runtime_id)
-                        .await
-                        .into());
+                    return Err(self.block_credential_access(ticket).await.into());
                 }
             }
         }
 
         let ctx = AuthContext {
+            ticket_id: &ticket.id,
             session_id,
-            effective_root: &effective_root,
+            effective_root,
             runtime_id,
             operation,
             tool_call_id,
@@ -483,7 +511,7 @@ impl WorkspacePermissionManager {
             } else {
                 runtime_decision
             },
-            step_outputs: step_outputs.as_ref(),
+            step_outputs,
         };
 
         let ancestors = self.collect_ancestor_chain(session_id).await;
@@ -511,7 +539,7 @@ impl WorkspacePermissionManager {
         // Subagents never prompt to expand workspace trust beyond their parent.
         if should_prompt_lazy_trust(is_subagent, trust, eval.decision) {
             let answer = self
-                .prompt_lazy_workspace_trust(session_id, &effective_root, runtime_id)
+                .prompt_lazy_workspace_trust(session_id, effective_root, runtime_id)
                 .await;
             if matches!(answer, Err(AuthorizationHalt::Blocked(_))) {
                 self.record_eval_audit(&ctx, &eval, PermissionDecision::Deny)
@@ -535,14 +563,14 @@ impl WorkspacePermissionManager {
                 &eval,
                 trust,
                 unicode_warning.as_deref(),
-                grant.as_ref().map(|(key, _)| key),
+                grant.as_ref(),
             )
             .await;
         let prompted = outcome
             .as_ref()
             .is_ok_and(|decision| decision.was_prompted());
         // The disk or the active native session may have changed while a dialog was open.
-        if let Some(scope) = &step_outputs
+        if let Some(scope) = step_outputs
             && !step_reads.is_empty()
             && outcome
                 .as_ref()
@@ -568,10 +596,7 @@ impl WorkspacePermissionManager {
             && let (Some(approved), OperationKind::FilesystemWrite { path }) =
                 (external_alias, operation)
         {
-            match self
-                .check_write_preconditions(&effective_root, runtime_id, path)
-                .await
-            {
+            match self.check_write_preconditions(ticket, path).await {
                 Ok(Some(current)) if current == approved => {}
                 Ok(_) => {
                     if let Ok(mut decision) = outcome {
@@ -618,18 +643,17 @@ impl WorkspacePermissionManager {
                 .after_dialog(prompted)
                 .into());
         }
-        Ok(self
-            .apply_operation_decision(session_id, &effective_root, decision, grant)
-            .await)
+        ticket.grant = grant;
+        Ok(self.apply_operation_decision(ticket, decision).await)
     }
 
     async fn deny_unicode_confusable(
         &self,
-        workspace_root: CanonicalWorkspaceRoot,
-        runtime_id: &RuntimeId,
-        operation: &OperationKind,
+        ticket: &PermissionTicket<'_>,
         unicode_audit: &UnicodeAuditReport,
     ) -> PolicyDenial {
+        let runtime_id = ticket.runtime;
+        let operation = ticket.operation;
         tracing::warn!(
             runtime = %runtime_id,
             op = %short_op_label(operation,&self.redactor),
@@ -641,7 +665,8 @@ impl WorkspacePermissionManager {
             runtime_id.as_str(),
             short_op_label(operation, &self.redactor)
         );
-        self.record_denied_audit(workspace_root, action).await;
+        self.record_denied_audit(&ticket.root, action, &ticket.id)
+            .await;
         PolicyDenial::new(
             "unicode_confusable_denied",
             "the operation contains hidden or bidirectional Unicode characters",
@@ -653,27 +678,13 @@ impl WorkspacePermissionManager {
         &self,
         root: &CanonicalWorkspaceRoot,
         runtime_id: &RuntimeId,
+        ticket_id: &str,
         category: &'static str,
         reason: &'static str,
     ) -> PolicyDenial {
         let action = format!("{}:{category}", runtime_id.as_str());
-        self.record_denied_audit(root.clone(), action).await;
+        self.record_denied_audit(root, action, ticket_id).await;
         PolicyDenial::new(category, reason)
-    }
-
-    async fn resolve_operation_root(
-        &self,
-        session_id: &SessionId,
-        workspace_root: CanonicalWorkspaceRoot,
-        operation: &OperationKind,
-    ) -> CanonicalWorkspaceRoot {
-        match operation {
-            OperationKind::FilesystemRead { path } | OperationKind::FilesystemWrite { path } => {
-                self.resolve_effective_root(session_id, &workspace_root, path)
-                    .await
-            }
-            _ => workspace_root,
-        }
     }
 
     async fn collect_ancestor_chain(&self, session_id: &SessionId) -> Vec<SessionId> {
@@ -745,6 +756,7 @@ impl WorkspacePermissionManager {
                 .block_operation(
                     ctx.effective_root,
                     ctx.runtime_id,
+                    ctx.ticket_id,
                     "subagent_root_escalation_denied",
                     "the subagent cannot leave the workspace roots of its parent",
                 )
@@ -758,6 +770,7 @@ impl WorkspacePermissionManager {
                 .block_operation(
                     ctx.effective_root,
                     ctx.runtime_id,
+                    ctx.ticket_id,
                     "subagent_parent_untrusted_denied",
                     "the parent session of the subagent does not trust this workspace",
                 )
@@ -814,7 +827,7 @@ impl WorkspacePermissionManager {
         parent_cap: Option<PermissionDecision>,
         has_unicode_warnings: bool,
         unicode_warning: Option<&str>,
-    ) -> (PolicyEvaluation, Option<(GrantKey, u64)>) {
+    ) -> (PolicyEvaluation, Option<GrantKey>) {
         let mut eval = self.evaluator.evaluate_with_step_outputs(
             ctx.effective_root,
             trust,
@@ -908,7 +921,7 @@ impl WorkspacePermissionManager {
                     PermissionDecision::Allow | PermissionDecision::Ask => {}
                 }
             }
-            Some((key, grants.generation()))
+            Some(key)
         } else {
             None
         };
@@ -941,6 +954,7 @@ impl WorkspacePermissionManager {
                     return Ok(OperationDecision::immediate(PermissionDecision::Deny));
                 }
                 self.prompt_operation_escalation(OperationEscalation {
+                    ticket_id: ctx.ticket_id,
                     session_id: ctx.session_id,
                     root: ctx.effective_root,
                     runtime_id: ctx.runtime_id,
@@ -956,10 +970,17 @@ impl WorkspacePermissionManager {
         }
     }
 
-    async fn record_denied_audit(&self, workspace_root: CanonicalWorkspaceRoot, action: String) {
+    async fn record_denied_audit(
+        &self,
+        root: &CanonicalWorkspaceRoot,
+        mut action: String,
+        ticket_id: &str,
+    ) {
+        action.push_str(":ticket=");
+        action.push_str(ticket_id);
         self.record_audit(PermissionAuditRecord {
             audit_id: None,
-            workspace_root,
+            workspace_root: root.clone(),
             action,
             scope: PermissionDecision::Deny.as_str().to_owned(),
             recorded_at_ms: now_epoch_ms(),
@@ -973,15 +994,10 @@ impl WorkspacePermissionManager {
         eval: &PolicyEvaluation,
         decision: PermissionDecision,
     ) -> bool {
-        let mut action = format_eval_audit_action(ctx.runtime_id, eval);
-        if matches!(ctx.operation, OperationKind::McpTool { .. }) {
-            action.push(':');
-            action.push_str(&short_op_label(ctx.operation, &self.redactor));
-        }
         self.record_audit(PermissionAuditRecord {
             audit_id: None,
             workspace_root: ctx.effective_root.clone(),
-            action,
+            action: self.format_eval_audit_action(ctx, eval),
             scope: decision.as_str().to_owned(),
             recorded_at_ms: now_epoch_ms(),
         })
@@ -990,10 +1006,10 @@ impl WorkspacePermissionManager {
 
     async fn check_credential_access(
         &self,
-        effective_root: &CanonicalWorkspaceRoot,
-        runtime_id: &RuntimeId,
+        ticket: &PermissionTicket<'_>,
         path: &str,
     ) -> Result<(), PolicyDenial> {
+        let effective_root = &ticket.root;
         let candidate = Path::new(effective_root.as_str()).join(path);
         let resolved = match crate::server::resolve_resource_path(&candidate).await {
             Ok(resolved) => resolved,
@@ -1010,7 +1026,7 @@ impl WorkspacePermissionManager {
                     _ => ("path_resolution_failed", "the path could not be resolved"),
                 };
                 return Err(self
-                    .block_operation(effective_root, runtime_id, category, reason)
+                    .block_operation(&ticket.root, ticket.runtime, &ticket.id, category, reason)
                     .await);
             }
         };
@@ -1018,21 +1034,16 @@ impl WorkspacePermissionManager {
             .to_str()
             .is_none_or(|path| self.credential_roots.protects_path(effective_root, path))
         {
-            return Err(self
-                .block_credential_access(effective_root, runtime_id)
-                .await);
+            return Err(self.block_credential_access(ticket).await);
         }
         Ok(())
     }
 
-    async fn block_credential_access(
-        &self,
-        root: &CanonicalWorkspaceRoot,
-        runtime_id: &RuntimeId,
-    ) -> PolicyDenial {
+    async fn block_credential_access(&self, ticket: &PermissionTicket<'_>) -> PolicyDenial {
         self.block_operation(
-            root,
-            runtime_id,
+            &ticket.root,
+            ticket.runtime,
+            &ticket.id,
             CREDENTIAL_ACCESS_CATEGORY,
             CREDENTIAL_ACCESS_REASON,
         )
@@ -1041,22 +1052,22 @@ impl WorkspacePermissionManager {
 
     async fn check_write_preconditions(
         &self,
-        effective_root: &CanonicalWorkspaceRoot,
-        runtime_id: &RuntimeId,
+        ticket: &PermissionTicket<'_>,
         path: &str,
     ) -> Result<Option<PathBuf>, PolicyDenial> {
+        let effective_root = &ticket.root;
         if targets_git_metadata(path) {
             return Err(self
                 .block_operation(
-                    effective_root,
-                    runtime_id,
+                    &ticket.root,
+                    ticket.runtime,
+                    &ticket.id,
                     "git_metadata_write_blocked",
                     "protected Git metadata cannot be modified",
                 )
                 .await);
         }
-        self.check_credential_access(effective_root, runtime_id, path)
-            .await?;
+        self.check_credential_access(ticket, path).await?;
         // Reject intra-workspace symlinks before rule evaluation so an alias
         // (`x -> .git/hooks/post-checkout` or `x -> Cargo.lock`) cannot bypass
         // `.git` write protection or declarative `fs_write` deny globs.
@@ -1077,8 +1088,9 @@ impl WorkspacePermissionManager {
         if path_contains_symlink(effective_root, checked_path).await {
             return Err(self
                 .block_operation(
-                    effective_root,
-                    runtime_id,
+                    &ticket.root,
+                    ticket.runtime,
+                    &ticket.id,
                     "symlink_write_blocked",
                     "writes through symbolic links or parent directory components are not allowed",
                 )
@@ -1107,8 +1119,9 @@ impl WorkspacePermissionManager {
             {
                 return Err(self
                     .block_operation(
-                        effective_root,
-                        runtime_id,
+                        &ticket.root,
+                        ticket.runtime,
+                        &ticket.id,
                         "external_alias_blocked",
                         "the canonical external path failed permission checks",
                     )
@@ -1119,40 +1132,31 @@ impl WorkspacePermissionManager {
         Ok(None)
     }
 
-    async fn try_client_fs_read(
-        &self,
-        session_id: SessionId,
-        effective_root: CanonicalWorkspaceRoot,
-        path: String,
-    ) -> Result<Option<String>, CoreError> {
-        if self.permissions_cfg.fs_backend != FsBackend::Client {
-            return Ok(None);
+    fn client_fs_delegate(&self) -> Option<&dyn super::ClientFsDelegate> {
+        match self.permissions_cfg.fs_backend {
+            FsBackend::Client => self.client_fs.as_deref(),
+            FsBackend::Sandbox => None,
         }
-        let Some(delegate) = &self.client_fs else {
-            return Ok(None);
-        };
-        delegate
-            .try_read_text_file(session_id, effective_root, path)
-            .await
     }
 
-    async fn try_client_fs_write(
-        &self,
-        session_id: SessionId,
-        effective_root: CanonicalWorkspaceRoot,
-        path: String,
-        content: String,
-    ) -> Result<bool, CoreError> {
-        if self.permissions_cfg.fs_backend != FsBackend::Client {
-            return Ok(false);
-        }
-        let Some(delegate) = &self.client_fs else {
-            return Ok(false);
+    fn format_eval_audit_action(&self, ctx: &AuthContext<'_>, eval: &PolicyEvaluation) -> String {
+        let runtime_id = ctx.runtime_id;
+        let mut action = match &eval.matched_rule {
+            Some(rule) => format!(
+                "{}:{}:rule={}",
+                runtime_id.as_str(),
+                eval.category.as_str(),
+                rule.rule_id
+            ),
+            None => format!("{}:{}", runtime_id.as_str(), eval.category.as_str()),
         };
-        Ok(delegate
-            .try_write_text_file(session_id, effective_root, path, content)
-            .await?
-            .is_some())
+        if matches!(ctx.operation, OperationKind::McpTool { .. }) {
+            action.push(':');
+            action.push_str(&short_op_label(ctx.operation, &self.redactor));
+        }
+        action.push_str(":ticket=");
+        action.push_str(ctx.ticket_id);
+        action
     }
 }
 
@@ -1179,18 +1183,6 @@ fn apply_unicode_warning(
     eval.decision = eval.decision.intersect(PermissionDecision::Ask);
     if let Some(banner) = unicode_warning {
         eval.reason = format!("{}; {banner}", eval.reason);
-    }
-}
-
-fn format_eval_audit_action(runtime_id: &RuntimeId, eval: &PolicyEvaluation) -> String {
-    match &eval.matched_rule {
-        Some(rule) => format!(
-            "{}:{}:rule={}",
-            runtime_id.as_str(),
-            eval.category.as_str(),
-            rule.rule_id
-        ),
-        None => format!("{}:{}", runtime_id.as_str(), eval.category.as_str()),
     }
 }
 

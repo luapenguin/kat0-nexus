@@ -4,6 +4,7 @@
 
 mod cards;
 mod mcp;
+mod tickets;
 
 use std::io::{self, Write};
 use std::sync::Mutex;
@@ -42,6 +43,16 @@ fn test_manager(
     credential_roots: ProtectedCredentialRoots,
     permissions_cfg: PermissionsConfig,
 ) -> (WorkspacePermissionManager, mpsc::Receiver<Value>) {
+    test_manager_with_client_fs(store, redactor, credential_roots, permissions_cfg, None)
+}
+
+fn test_manager_with_client_fs(
+    store: AsyncSqliteStore,
+    redactor: SharedRedactor,
+    credential_roots: ProtectedCredentialRoots,
+    permissions_cfg: PermissionsConfig,
+    client_fs: Option<Arc<dyn ClientFsDelegate>>,
+) -> (WorkspacePermissionManager, mpsc::Receiver<Value>) {
     let (out_tx, out_rx) = mpsc::channel(16);
     let rpc = Arc::new(OutboundClientRpc::new(out_tx.clone()));
     let client_capabilities = Arc::new(RwLock::new(NegotiatedClientCapabilities::default()));
@@ -62,7 +73,7 @@ fn test_manager(
         tracer: None,
         rpc,
         client_capabilities,
-        client_fs: None,
+        client_fs,
         elicitation_broker,
     });
     (manager, out_rx)
@@ -80,6 +91,7 @@ async fn audit_storage_failure_blocks_mutations_and_redacts_the_warning()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;
     let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    std::fs::write(temp.path().join("read.txt"), "readable")?;
     let db_path = temp.path().join("audit.sqlite");
     let store = AsyncSqliteStore::open(&db_path).await?;
     let redactor = SharedRedactor::default();
@@ -136,6 +148,17 @@ async fn audit_storage_failure_blocks_mutations_and_redacts_the_warning()
             .await;
         assert!(matches!(cmd, Err(CoreError::PermissionDenied(_))));
 
+        assert_eq!(
+            manager
+                .read_file(
+                    session_id.clone(),
+                    root.clone(),
+                    runtime_id.clone(),
+                    "read.txt".into()
+                )
+                .await?,
+            "readable"
+        );
         let read = manager
             .authorize_operation(
                 session_id,
@@ -162,7 +185,7 @@ async fn audit_storage_failure_blocks_mutations_and_redacts_the_warning()
         captured
             .matches("permission audit persistence failed")
             .count(),
-        3
+        4
     );
     assert!(captured.contains("[REDACTED]"), "{captured}");
     assert!(
@@ -2093,62 +2116,5 @@ async fn audit_unavailable_distinguishes_auto_allowed_writes_from_prompted_escal
         "{prompted_notice}"
     );
     assert!(out_rx.try_recv().is_err());
-    Ok(())
-}
-
-// E0(a): invert both effect assertions in E1 when the ticket is revalidated.
-// This characterizes the sandbox sinks with the manager-level hot revocation.
-// When E1 inverts it, also cover the revocation issued by the ACP server and
-// the write delegated to the client through `fs/write_text_file`.
-#[tokio::test]
-async fn e0_hot_revocation_after_allow_still_reaches_both_sandbox_operations()
--> Result<(), Box<dyn std::error::Error>> {
-    let temp = tempfile::tempdir()?;
-    let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
-    let sid = SessionId::new("revoked")?;
-    let runtime = RuntimeId::new("codex")?;
-    let (mut manager, _out) = test_manager(
-        AsyncSqliteStore::open_in_memory().await?,
-        SharedRedactor::default(),
-        ProtectedCredentialRoots::default(),
-        PermissionsConfig::default(),
-    );
-    manager.revoke_after_authorization = true;
-    manager
-        .record_session_trust_for_test(sid.clone(), root.clone(), TrustScope::Session)
-        .await;
-    manager
-        .write_file(
-            sid.clone(),
-            root.clone(),
-            runtime.clone(),
-            "marker".into(),
-            "written".into(),
-        )
-        .await?;
-    assert_eq!(manager.effective_trust(&sid, &root).await?, None);
-    assert_eq!(
-        std::fs::read_to_string(temp.path().join("marker"))?,
-        "written"
-    );
-
-    manager
-        .record_session_trust_for_test(sid.clone(), root.clone(), TrustScope::Session)
-        .await;
-    let result = manager
-        .run_command(
-            sid.clone(),
-            root.clone(),
-            runtime,
-            // `cargo check` is classified as an allowed build command, so it
-            // needs no dialog, and `cargo` is always on PATH under `cargo test`.
-            "cargo".into(),
-            vec!["check".into(), "--help".into()],
-            None,
-        )
-        .await?;
-    assert_eq!(manager.effective_trust(&sid, &root).await?, None);
-    assert_eq!(result.exit_code, Some(0), "{result:?}");
-    assert!(result.output.contains("cargo check"), "{result:?}");
     Ok(())
 }

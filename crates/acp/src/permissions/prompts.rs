@@ -23,6 +23,7 @@ use super::denial::PolicyDenial;
 use super::mediation::requires_permission_audit;
 use super::pending::{PendingPermission, SyntheticCard};
 use super::session_grants::GrantKey;
+use super::ticket::PermissionTicket;
 
 impl WorkspacePermissionManager {
     /// Prompts Zed for an explicit single-operation escalation (`git commit`,
@@ -79,33 +80,33 @@ impl WorkspacePermissionManager {
 
     pub(super) async fn apply_operation_decision(
         &self,
-        session: &SessionId,
-        root: &CanonicalWorkspaceRoot,
+        ticket: &PermissionTicket<'_>,
         mut outcome: OperationDecision<'_>,
-        grant: Option<(GrantKey, u64)>,
     ) -> PermissionDecision {
         let mut final_decision = outcome.decision;
-        if let Some((key, generation)) = grant {
-            // A concurrent denial or revocation during either audit wins.
-            if outcome.for_session {
-                let mut grants = self.session_grants.write().await;
-                if !grants.is_current(session, root, &key, generation)
-                    || !outcome.pending.as_ref().is_some_and(|pending| {
+        if outcome.for_session {
+            let mut grants = self.session_grants.write().await;
+            if !ticket.is_current(&grants)
+                || !ticket
+                    .grant
+                    .as_ref()
+                    .zip(outcome.pending.as_ref())
+                    .is_some_and(|(key, pending)| {
                         pending.apply_if_current(|| {
-                            grants.insert(session.clone(), root.clone(), key, outcome.decision);
+                            grants.insert(
+                                ticket.session.clone(),
+                                ticket.root.clone(),
+                                key.clone(),
+                                outcome.decision,
+                            );
                         })
                     })
-                {
-                    final_decision = PermissionDecision::Deny;
-                }
-            } else if final_decision == PermissionDecision::Allow
-                && matches!(key, GrantKey::McpTool { .. })
-                && !self
-                    .session_grants
-                    .read()
-                    .await
-                    .is_current(session, root, &key, generation)
             {
+                final_decision = PermissionDecision::Deny;
+            }
+        } else if final_decision == PermissionDecision::Allow && outcome.was_prompted() {
+            let grants = self.session_grants.read().await;
+            if !ticket.is_current(&grants) {
                 final_decision = PermissionDecision::Deny;
             }
         }
@@ -133,10 +134,11 @@ impl WorkspacePermissionManager {
                 audit_id: None,
                 workspace_root: req.root.clone(),
                 action: format!(
-                    "escalation{}:{}:{}",
+                    "escalation{}:{}:{}:ticket={}",
                     if for_session { "_session" } else { "" },
                     req.runtime_id.as_str(),
-                    short_op_label(req.operation, &self.redactor)
+                    short_op_label(req.operation, &self.redactor),
+                    req.ticket_id
                 ),
                 scope: decision.as_str().to_owned(),
                 recorded_at_ms: now_epoch_ms(),
@@ -432,6 +434,7 @@ impl OperationDecision<'_> {
 }
 
 pub(super) struct OperationEscalation<'a, 'b> {
+    pub(super) ticket_id: &'b str,
     pub(super) session_id: &'a SessionId,
     pub(super) root: &'b CanonicalWorkspaceRoot,
     pub(super) runtime_id: &'b RuntimeId,

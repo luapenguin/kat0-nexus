@@ -16,6 +16,7 @@ mod session_grants;
 mod step_outputs;
 #[cfg(test)]
 mod tests;
+mod ticket;
 mod trust;
 
 use std::collections::HashMap;
@@ -79,11 +80,9 @@ pub(crate) struct WorkspacePermissionManager {
     session_parents: RwLock<HashMap<SessionId, SessionId>>,
     /// Step output exception of each session whose active runtime is `agy`.
     step_outputs: RwLock<HashMap<SessionId, StepOutputScope>>,
-    /// Test-only hook that revokes the workspace trust after a sandbox write
-    /// or command has been authorized, to characterize the window before the
-    /// effect runs (plan E0, test (a)).
+    /// Lets a test complete a real server revocation between approval and dispatch.
     #[cfg(test)]
-    revoke_after_authorization: bool,
+    revoke_after_authorization: std::sync::OnceLock<std::sync::Weak<crate::AcpServer>>,
     prompt_seq: AtomicU64,
 }
 
@@ -180,7 +179,7 @@ impl WorkspacePermissionManager {
             session_parents: RwLock::new(HashMap::new()),
             step_outputs: RwLock::new(HashMap::new()),
             #[cfg(test)]
-            revoke_after_authorization: false,
+            revoke_after_authorization: Default::default(),
             prompt_seq: AtomicU64::new(1),
         }
     }
