@@ -8,6 +8,7 @@
 //! revocation, and isolated `permission_audit` logging that can never be
 //! mutated by agent responses, MCP tool outputs, or compressed prompt text.
 
+pub(crate) mod authority;
 pub(crate) mod denial;
 mod mediation;
 pub(crate) mod pending;
@@ -16,19 +17,19 @@ mod session_grants;
 mod step_outputs;
 #[cfg(test)]
 mod tests;
-mod ticket;
 mod trust;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use kat0_nexus_core::capabilities::NegotiatedClientCapabilities;
 use kat0_nexus_core::config::{PayloadLimits, PermissionsConfig, WorkspaceConfig};
+#[cfg(test)]
+use kat0_nexus_core::permissions::TrustScope;
 use kat0_nexus_core::permissions::{
-    CanonicalWorkspaceRoot, PermissionAuditRecord, ProtectedCredentialRoots, SessionPermissionMode,
-    StepOutputScope, TrustScope, WorkspacePolicyEvaluator, WorkspaceRootSet,
+    CanonicalWorkspaceRoot, PermissionAuditRecord, ProtectedCredentialRoots,
+    WorkspacePolicyEvaluator,
 };
 use kat0_nexus_core::redaction::{SharedRedactor, WireTracer};
 use kat0_nexus_core::session::SessionId;
@@ -36,6 +37,7 @@ use kat0_nexus_core::traits::ClientFsDelegate;
 use kat0_nexus_store::AsyncSqliteStore;
 use tokio::sync::RwLock;
 
+use self::authority::PermissionAuthority;
 use crate::elicitation::ElicitationBroker;
 use crate::outbound_rpc::OutboundClientRpc;
 
@@ -55,6 +57,10 @@ pub(crate) struct PermissionManagerInit {
     pub(crate) elicitation_broker: Arc<ElicitationBroker>,
 }
 
+/// Test-only callback run right before a session grant commits.
+#[cfg(test)]
+type GrantCommitHook = Box<dyn Fn(&WorkspacePermissionManager) + Send + Sync>;
+
 /// Centralized bidirectional Workspace Permission Manager mediating runtime
 /// approval callbacks, `cap-std` filesystem containment, and sandboxed commands.
 pub(crate) struct WorkspacePermissionManager {
@@ -73,16 +79,13 @@ pub(crate) struct WorkspacePermissionManager {
     client_fs: Option<Arc<dyn ClientFsDelegate>>,
     elicitation_broker: Arc<ElicitationBroker>,
     trust_writes: tokio::sync::Mutex<()>,
-    session_trusts: RwLock<HashMap<(SessionId, CanonicalWorkspaceRoot), TrustScope>>,
-    session_grants: RwLock<session_grants::SessionGrants>,
-    session_roots: RwLock<HashMap<SessionId, WorkspaceRootSet>>,
-    pub(crate) session_modes: RwLock<HashMap<SessionId, SessionPermissionMode>>,
-    session_parents: RwLock<HashMap<SessionId, SessionId>>,
-    /// Step output exception of each session whose active runtime is `agy`.
-    step_outputs: RwLock<HashMap<SessionId, StepOutputScope>>,
+    pub(crate) authority: Arc<PermissionAuthority>,
     /// Lets a test complete a real server revocation between approval and dispatch.
     #[cfg(test)]
     revoke_after_authorization: std::sync::OnceLock<std::sync::Weak<crate::AcpServer>>,
+    /// Lets a test revoke after the dialog and audit but before a session grant commits.
+    #[cfg(test)]
+    before_session_grant_commit: std::sync::OnceLock<GrantCommitHook>,
     prompt_seq: AtomicU64,
 }
 
@@ -127,10 +130,13 @@ impl WorkspacePermissionManager {
         root: CanonicalWorkspaceRoot,
         scope: TrustScope,
     ) {
-        self.session_trusts
-            .write()
-            .await
-            .insert((session, root), scope);
+        self.authority.insert_session_trust(session, root, scope);
+    }
+
+    /// Returns the shared synchronous [`PermissionAuthority`].
+    #[must_use]
+    pub(crate) fn authority(&self) -> Arc<PermissionAuthority> {
+        Arc::clone(&self.authority)
     }
 
     /// Cancels all pending permissions targeting `root` or any descendant root.
@@ -155,6 +161,11 @@ impl WorkspacePermissionManager {
             client_fs,
             elicitation_broker,
         } = init;
+        let authority = Arc::new(PermissionAuthority::new(
+            store.clone(),
+            redactor.clone(),
+            Arc::clone(&rpc),
+        ));
         Self {
             mcp_manager: std::sync::OnceLock::new(),
             evaluator: WorkspacePolicyEvaluator::new(permissions_cfg.clone())
@@ -172,14 +183,11 @@ impl WorkspacePermissionManager {
             client_fs,
             elicitation_broker,
             trust_writes: tokio::sync::Mutex::new(()),
-            session_trusts: RwLock::new(HashMap::new()),
-            session_grants: RwLock::default(),
-            session_roots: RwLock::new(HashMap::new()),
-            session_modes: RwLock::new(HashMap::new()),
-            session_parents: RwLock::new(HashMap::new()),
-            step_outputs: RwLock::new(HashMap::new()),
+            authority,
             #[cfg(test)]
             revoke_after_authorization: Default::default(),
+            #[cfg(test)]
+            before_session_grant_commit: Default::default(),
             prompt_seq: AtomicU64::new(1),
         }
     }

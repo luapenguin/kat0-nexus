@@ -241,10 +241,8 @@ async fn commit_config_candidate(
         && let Some(manager) = state.permission_manager()
     {
         manager
-            .session_modes
-            .write()
-            .await
-            .insert(session_id.clone(), candidate_selection.permission_mode);
+            .authority
+            .set_session_mode(session_id.clone(), candidate_selection.permission_mode);
     }
     session.selection = candidate_selection;
     Ok((

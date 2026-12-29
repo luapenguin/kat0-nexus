@@ -294,7 +294,7 @@ impl PendingPermissionRegistry {
         }
     }
 
-    #[cfg(test)]
+    /// Returns the number of currently pending permission dialogs for `session`.
     pub(crate) fn pending_count(&self, session: &SessionId) -> usize {
         self.lock()
             .get(session)

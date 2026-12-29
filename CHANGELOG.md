@@ -4,6 +4,10 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+### Changed
+
+- Report a mediated file access or terminal command blocked by a revocation after approval as `permission rejected as stale` instead of a generic `permission denied`. The JSON-RPC error code is unchanged. Client `fs/*` delegation now runs only after the operation is admitted, and the sandbox fallback after a client decline still rechecks revocations.
+
 ## [0.5.2] - 2026-12-29
 
 ### Security

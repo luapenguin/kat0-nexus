@@ -48,9 +48,27 @@ Runtimes, MCP y mcp-bridge obtienen permisos únicamente a través de
 `PolicyCore::open` y los métodos `admit_*`. `PermissionAuthority` en ACP coordina el almacén único
 de grants de sesión, incluido MCP por identidad. Solo retiene su
 `std::sync::Mutex` durante cambios síncronos, nunca a través de un `.await`,
-lo que vigila `clippy::await_holding_lock`. Entre secciones críticas revalida el ticket. Mantiene el
-registro de diálogos de `attempt.prompted()` que impide repetir efectos
-inciertos y la pausa del presupuesto durante esperas humanas.
+lo que vigila `clippy::await_holding_lock`. Entre secciones críticas revalida el ticket.
+También resuelve el turno activo de las llamadas MCP como `ToolEventRecorder`.
+
+`PendingPermissionRegistry` y `PermissionAttempt` siguen en `OutboundClientRpc`
+y la autoridad solo los consulta: el intento vigente al abrir el ticket, el
+número de pendientes de la sesión para el cupo y la cancelación como época de
+intento. No se absorben porque su ciclo de vida es el de las peticiones RPC
+salientes: `request_with_enqueue` registra el diálogo y la petición en un solo
+paso, `disconnect()` cancela todos los pendientes de la conexión y
+`AttemptPause` pausa el presupuesto del turno durante esperas humanas de hasta
+8 h. Moverlos obligaría a retener el `Mutex` de la autoridad a través de esas
+esperas o a partir su estado entre dos cerrojos. Por ello `attempt.prompted()`,
+que impide repetir efectos inciertos al reconstruir la sesión nativa, conserva
+un único llamador en producción.
+
+Un diálogo que termina sin respuesta se cierra en este orden: revocación local
+observada → Revocada, plazo de 8 h agotado → Expirada, en otro caso →
+Cancelada. Hasta E3 los tickets registran `global_revocation_seq = 0` y no
+detectan revocaciones remotas. Los rechazos de transición se registran con el
+id del ticket y nunca relajan la decisión. Una admisión obsoleta devuelve
+`CoreError::StaleRejected`.
 
 `PermissionGate` en core limita el contrato compartido por runtimes, MCP y
 mcp-bridge a autorización, admisión y emisión. Sustituye la decisión de
@@ -63,7 +81,12 @@ sin requerir acceso de escritura a grants.
 Solo al consumir el ticket se emite un `ExecutionPermit<K>` de construcción
 restringida, sin Clone ni Copy y con clases selladas FsWrite, Command y McpCall.
 Se consume por valor al ejecutar en kat0-nexus o al responder a la aprobación
-nativa. FilesystemRead y NetworkAccess conservan ticket auditable sin clase
+nativa. La admisión precede a todos los sumideros, incluido el delegado de
+sistema de archivos del cliente ACP: si el cliente declina, el permiso vuelve
+al llamador, que revalida las épocas antes de usar el sandbox. En ACP, el
+rasgo privado `AdmitClass` asocia cada clase a su admisión en `PolicyCore`.
+`private::Sealed` es público solo para sellar `PermitClass` y, por diseño, no
+tiene usos fuera de core. FilesystemRead y NetworkAccess conservan ticket auditable sin clase
 propia: la lectura no tiene efectos, y kat0-nexus nunca ejecuta el acceso de
 red, que solo realiza el runtime tras la aprobación nativa. Ningún
 permiso amplía las capacidades del runtime, SO o MCP.

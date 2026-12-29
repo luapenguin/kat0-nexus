@@ -19,11 +19,11 @@ use kat0_nexus_core::unicode::escape_for_prompt_title;
 use serde_json::Value;
 
 use super::WorkspacePermissionManager;
+use super::authority::AuthorityTicket;
 use super::denial::PolicyDenial;
 use super::mediation::requires_permission_audit;
 use super::pending::{PendingPermission, SyntheticCard};
 use super::session_grants::GrantKey;
-use super::ticket::PermissionTicket;
 
 impl WorkspacePermissionManager {
     /// Prompts Zed for an explicit single-operation escalation (`git commit`,
@@ -80,35 +80,27 @@ impl WorkspacePermissionManager {
 
     pub(super) async fn apply_operation_decision(
         &self,
-        ticket: &PermissionTicket<'_>,
+        ticket: &AuthorityTicket,
         mut outcome: OperationDecision<'_>,
     ) -> PermissionDecision {
         let mut final_decision = outcome.decision;
         if outcome.for_session {
-            let mut grants = self.session_grants.write().await;
-            if !ticket.is_current(&grants)
-                || !ticket
-                    .grant
-                    .as_ref()
-                    .zip(outcome.pending.as_ref())
-                    .is_some_and(|(key, pending)| {
-                        pending.apply_if_current(|| {
-                            grants.insert(
-                                ticket.session.clone(),
-                                ticket.root.clone(),
-                                key.clone(),
-                                outcome.decision,
-                            );
-                        })
-                    })
-            {
+            #[cfg(test)]
+            if let Some(hook) = self.before_session_grant_commit.get() {
+                hook(self);
+            }
+            if !self.authority.commit_session_grant(
+                ticket,
+                outcome.decision,
+                outcome.pending.as_ref(),
+            ) {
                 final_decision = PermissionDecision::Deny;
             }
-        } else if final_decision == PermissionDecision::Allow && outcome.was_prompted() {
-            let grants = self.session_grants.read().await;
-            if !ticket.is_current(&grants) {
-                final_decision = PermissionDecision::Deny;
-            }
+        } else if final_decision == PermissionDecision::Allow
+            && outcome.was_prompted()
+            && !self.authority.is_ticket_grants_current(ticket)
+        {
+            final_decision = PermissionDecision::Deny;
         }
         if outcome.is_cancelled() {
             final_decision = PermissionDecision::Deny;

@@ -12,7 +12,7 @@ use super::WorkspacePermissionManager;
 use crate::redaction::redact_async;
 
 /// The only runtime that stores truncated outputs under a protected root.
-const STEP_OUTPUT_RUNTIME: &str = "antigravity";
+pub(super) const STEP_OUTPUT_RUNTIME: &str = "antigravity";
 
 impl WorkspacePermissionManager {
     /// Binds the step output exception of `session_id` to its active native
@@ -28,16 +28,12 @@ impl WorkspacePermissionManager {
                     .step_output_scope(&native_session.native_session_id)
             })
             .flatten();
-        let mut scopes = self.step_outputs.write().await;
-        match scope {
-            Some(scope) => scopes.insert(session_id.clone(), scope),
-            None => scopes.remove(session_id),
-        };
+        self.authority.set_step_output(session_id.clone(), scope);
     }
 
     /// Revokes the step output exception of `session_id`.
     pub(crate) async fn revoke_step_outputs(&self, session_id: &SessionId) {
-        self.step_outputs.write().await.remove(session_id);
+        self.authority.set_step_output(session_id.clone(), None);
     }
 
     pub(crate) async fn step_output_scope(
@@ -48,7 +44,7 @@ impl WorkspacePermissionManager {
         if runtime_id.as_str() != STEP_OUTPUT_RUNTIME {
             return None;
         }
-        self.step_outputs.read().await.get(session_id).cloned()
+        self.authority.step_output_scope(session_id)
     }
 
     /// Reads a scoped file through a sandbox rooted at the authorized directory.

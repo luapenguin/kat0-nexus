@@ -41,7 +41,7 @@ impl WorkspacePermissionManager {
                 );
             }
         }
-        self.session_roots.write().await.insert(session_id, roots);
+        self.authority.register_session_roots(session_id, roots);
     }
 
     /// Registers `parent_session_id` as the policy parent of `child_session_id`
@@ -51,31 +51,8 @@ impl WorkspacePermissionManager {
         child_session_id: SessionId,
         parent_session_id: SessionId,
     ) {
-        self.session_parents
-            .write()
-            .await
-            .insert(child_session_id, parent_session_id);
-    }
-
-    /// Resolves which canonical root in `session_id`'s registered
-    /// [`WorkspaceRootSet`] owns `candidate_path` (falling back to `fallback_root`
-    /// for relative paths or paths outside all registered roots).
-    pub(crate) async fn resolve_effective_root(
-        &self,
-        session_id: &SessionId,
-        fallback_root: &CanonicalWorkspaceRoot,
-        candidate_path: &str,
-    ) -> CanonicalWorkspaceRoot {
-        if !candidate_path.starts_with('/') {
-            return fallback_root.clone();
-        }
-        let guard = self.session_roots.read().await;
-        if let Some(roots) = guard.get(session_id)
-            && let Some(owning) = roots.resolve_owning_root(candidate_path)
-        {
-            return owning.clone();
-        }
-        fallback_root.clone()
+        self.authority
+            .register_subagent_parent(child_session_id, parent_session_id);
     }
 
     /// Resolves effective trust strictly for the exact `(session_id, root)` pair
@@ -101,13 +78,7 @@ impl WorkspacePermissionManager {
         }
 
         // Check exact session-scoped trust (expires when the session closes).
-        if let Some(scope) = self
-            .session_trusts
-            .read()
-            .await
-            .get(&(session_id.clone(), root.clone()))
-            .copied()
-        {
+        if let Some(scope) = self.authority.session_trust(session_id, root) {
             return Ok(Some(scope));
         }
 
@@ -134,15 +105,7 @@ impl WorkspacePermissionManager {
     pub(crate) async fn clear_session_trust(&self, session_id: &SessionId) {
         self.rpc.permissions.cancel_session(session_id);
         let _writes = self.trust_writes.lock().await;
-        {
-            let mut guard = self.session_trusts.write().await;
-            guard.retain(|(sid, _), _| sid != session_id);
-        }
-        self.session_grants.write().await.revoke_session(session_id);
-        self.session_roots.write().await.remove(session_id);
-        self.session_modes.write().await.remove(session_id);
-        self.session_parents.write().await.remove(session_id);
-        self.revoke_step_outputs(session_id).await;
+        self.authority.clear_session(session_id);
     }
 
     /// Hot-revokes both in-memory session trust and persisted SQLite trust for `root`.
@@ -155,23 +118,14 @@ impl WorkspacePermissionManager {
         self.rpc.permissions.cancel_root(root);
         let _writes = self.trust_writes.lock().await;
         self.rpc.permissions.cancel_root(root);
-        let mut removed_any = false;
-        self.session_grants.write().await.revoke_workspace(root);
-        {
-            let mut guard = self.session_trusts.write().await;
-            let before = guard.len();
-            guard.retain(|(_, ws), _| ws != root);
-            if guard.len() < before {
-                removed_any = true;
-            }
-        }
+        let mut removed_any = self.authority.revoke_workspace_memory(root);
         let persisted_removed = self
             .store
             .revoke_workspace_trust(root.clone(), now_epoch_ms())
             .await;
         self.rpc.permissions.cancel_root(root);
         let persisted_removed = persisted_removed?;
-        self.session_grants.write().await.revoke_workspace(root);
+        self.authority.revoke_workspace_grants(root);
         if persisted_removed {
             removed_any = true;
         }
@@ -265,11 +219,12 @@ impl WorkspacePermissionManager {
                     card.finish(false).await;
                     return Err(PolicyDenial::audit_unavailable().after_dialog(true).into());
                 }
-                let mut trusts = self.session_trusts.write().await;
-                let applied = pending.apply_if_current(|| {
-                    trusts.insert((session_id.clone(), root.clone()), scope);
-                });
-                drop(trusts);
+                let applied = self.authority.commit_session_trust(
+                    session_id.clone(),
+                    root.clone(),
+                    scope,
+                    &pending,
+                );
                 if !applied {
                     card.finish(false).await;
                     return Err(PolicyDenial::cancelled().into());
