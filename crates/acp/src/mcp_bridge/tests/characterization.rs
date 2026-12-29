@@ -6,7 +6,9 @@ use super::*;
 use kat0_nexus_core::config::{McpPermissions, ToolDiscoveryMode};
 use kat0_nexus_core::mcp::{McpToolDescriptor, McpToolGrant};
 use kat0_nexus_core::permissions::PermissionDecision;
-use kat0_nexus_core::session::{EventId, PayloadBlob, SessionEvent};
+use kat0_nexus_core::redaction::SharedRedactor;
+use kat0_nexus_core::session::{ContentHash, EventId, PayloadBlob, SessionEvent};
+use kat0_nexus_core::time::now_epoch_ms;
 use kat0_nexus_core::traits::{McpGrantStore, SessionRecallStore};
 use kat0_nexus_mcp::{
     BrokerBindTarget, LocalHttpBroker, McpBrokerService, McpBrokerServiceConfig,
@@ -147,6 +149,10 @@ async fn start_broker(
     let registry = ToolRegistry::new(vec![upstream]);
     assert!(registry.refresh().await.is_empty());
     let state = server.state();
+    let recorder = state
+        .permission_manager()
+        .ok_or_else(|| CoreError::Runtime("missing permission manager".into()))?
+        .authority();
     let service = McpBrokerService::new(
         registry,
         McpBrokerServiceConfig {
@@ -160,11 +166,7 @@ async fn start_broker(
         Some(writer),
         None,
         Arc::new(prompter),
-        Arc::new(AcpMcpEventRecorder::new(
-            state.store.clone(),
-            state.redactor.clone(),
-            Arc::downgrade(state),
-        )),
+        recorder,
     );
     LocalHttpBroker::start_scoped(BrokerBindTarget::ephemeral_loopback(), true, service).await
 }
@@ -356,5 +358,72 @@ async fn e0_late_elicitation_after_cancel_or_close_still_waits_for_the_client() 
         );
         assert!(started.elapsed() >= Duration::from_secs(120));
     }
+    Ok(())
+}
+
+// E2(O-46). Approval completing after the originating turn changed must fail
+// with "MCP approval expired with its originating turn." and never invoke upstream.
+#[tokio::test]
+async fn approval_completing_after_turn_change_fails_as_expired() -> TestResult {
+    let PrompterHarness {
+        server,
+        rpc,
+        mut out_rx,
+        prompter,
+        session_id,
+        root,
+        _temp: temp,
+        ..
+    } = setup_prompter(None).await?;
+    let _attempt = rpc.permissions.begin_attempt(&session_id);
+    let path = temp.path().join("grants-turn-change.db");
+    let writer = Arc::new(PausedWriter {
+        store: AsyncSqliteStore::open(&path).await?,
+        before_write: Gate::default(),
+    });
+    let upstream = Arc::new(Upstream::default());
+    let mut broker = start_broker(&server, prompter, writer, upstream.clone()).await?;
+    let token = broker.issue_session_token(session_id.clone(), root)?;
+    let call = reqwest::Client::builder()
+        .no_proxy()
+        .build()?
+        .post(broker.endpoint_url())
+        .bearer_auth(token.expose_secret())
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inspect"}}));
+    let response = async {
+        let body = call.send().await?.error_for_status()?.text().await?;
+        Ok::<_, Box<dyn std::error::Error>>(body)
+    };
+    let control = async {
+        let request = out_rx.recv().await.ok_or("missing permission request")?;
+        assert_eq!(request["method"], "session/request_permission");
+        {
+            let mut sessions = server.state().sessions.lock().await;
+            let session = sessions
+                .get_mut(&session_id)
+                .ok_or("missing logical session")?;
+            session.lifecycle = TurnLifecycle::Running {
+                turn_id: TurnId::new("turn-2")?,
+            };
+        }
+        rpc.resolve_response(
+            request["id"].clone(),
+            Some(json!({"outcome":{"outcome":"selected","optionId":"allow_once"}})),
+            None,
+        );
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let result = timeout(Duration::from_secs(5), async {
+        tokio::try_join!(response, control)
+    })
+    .await;
+    broker.shutdown().await;
+    let (body, ()) = result??;
+    assert_eq!(upstream.calls.load(Ordering::Relaxed), 0);
+    assert!(
+        body.contains("MCP approval expired with its originating turn."),
+        "{body}"
+    );
     Ok(())
 }

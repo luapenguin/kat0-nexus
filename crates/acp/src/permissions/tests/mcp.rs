@@ -143,10 +143,8 @@ async fn wal_remains_writable_and_session_grants_are_qualified_and_ephemeral() -
         .await?;
     for sid in [&session, &fork] {
         manager
-            .session_modes
-            .write()
-            .await
-            .insert(sid.clone(), SessionPermissionMode::DontAsk);
+            .authority
+            .set_session_mode(sid.clone(), SessionPermissionMode::DontAsk);
     }
     for (sid, workspace, agent, server, expected) in [
         (&session, &root, &runtime, "srvA", Allow),
@@ -167,10 +165,8 @@ async fn wal_remains_writable_and_session_grants_are_qualified_and_ephemeral() -
     manager.clear_session_trust(&session).await;
     assert_eq!(
         manager
-            .session_grants
-            .read()
-            .await
-            .lookup(&session, &root, &key(&runtime, "srvA")),
+            .authority
+            .lookup_grant(&session, &root, &key(&runtime, "srvA")),
         None
     );
     Ok(())
@@ -230,11 +226,9 @@ async fn either_audit_failure_blocks_sensitive_calls_and_discards_session_choice
             assert!(notices.contains("audit_unavailable"), "{notices}");
             assert!(!notices.contains("secret-server"));
             assert_eq!(
-                manager.session_grants.read().await.lookup(
-                    &session,
-                    &root,
-                    &key(&runtime, "secret-server")
-                ),
+                manager
+                    .authority
+                    .lookup_grant(&session, &root, &key(&runtime, "secret-server")),
                 None
             );
         }
@@ -308,10 +302,8 @@ async fn mcp_session_options_respect_policy_and_reject_fabricated_choices() -> T
         assert_eq!(approval.await?, Deny);
         assert_eq!(
             manager
-                .session_grants
-                .read()
-                .await
-                .lookup(&session, &root, &key(&runtime, server)),
+                .authority
+                .lookup_grant(&session, &root, &key(&runtime, server)),
             None
         );
     }
@@ -369,9 +361,13 @@ async fn concurrent_denial_and_revocation_win_over_stale_allows() -> TestResult 
     manager.revoke_workspace_hot(&root).await?;
     answer(&manager, &request, "allow_session");
     assert_eq!(pending.await?, Deny);
-    let grants = manager.session_grants.read().await;
     for server in ["srv", "other"] {
-        assert_eq!(grants.lookup(&session, &root, &key(&runtime, server)), None);
+        assert_eq!(
+            manager
+                .authority
+                .lookup_grant(&session, &root, &key(&runtime, server)),
+            None
+        );
     }
     Ok(())
 }

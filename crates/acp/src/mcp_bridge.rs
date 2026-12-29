@@ -13,24 +13,15 @@ use agent_client_protocol::v1::schema::{
     ToolKind,
 };
 use kat0_nexus_core::error::CoreError;
-use kat0_nexus_core::mcp::format_untrusted_mcp_output;
-use kat0_nexus_core::permissions::{
-    CanonicalWorkspaceRoot, PermissionAuditRecord, SessionPermissionMode,
-};
-use kat0_nexus_core::redaction::{REDACT_BLOCKING_THRESHOLD_BYTES, SharedRedactor};
+use kat0_nexus_core::permissions::SessionPermissionMode;
 use kat0_nexus_core::runtime::BoxFuture;
-use kat0_nexus_core::session::{ContentHash, Criticality, EventKind};
-use kat0_nexus_core::time::now_epoch_ms;
-use kat0_nexus_core::traits::{McpSessionIdentity, McpTurnContext, NewSessionEvent};
 use kat0_nexus_mcp::{
-    MAX_MCP_INLINE_BYTES, MAX_MCP_PREVIEW_BYTES, McpApproval, McpApprovalCompletion,
-    McpApprovalOutcome, McpApprovalRequest, McpPermissionPrompter, ToolEventRecorder,
+    McpApproval, McpApprovalCompletion, McpApprovalOutcome, McpApprovalRequest,
+    McpPermissionPrompter,
 };
-use kat0_nexus_store::AsyncSqliteStore;
 use serde_json::Value;
 
 use crate::outbound_rpc::OutboundClientRpc;
-use crate::payload_spill::spill_output;
 use crate::permissions::denial::PolicyDenial;
 use crate::server::{ServerState, TurnLifecycle};
 
@@ -184,193 +175,6 @@ impl McpPermissionPrompter for AcpMcpPrompter {
     }
 }
 
-/// Records authorized MCP tool calls and redacted untrusted results into the
-/// shared SQLite `Event Store`, spilling oversized outputs to `payload_blobs`.
-pub(crate) struct AcpMcpEventRecorder {
-    store: AsyncSqliteStore,
-    redactor: SharedRedactor,
-    state: Weak<ServerState>,
-}
-
-impl AcpMcpEventRecorder {
-    pub(crate) fn new(
-        store: AsyncSqliteStore,
-        redactor: SharedRedactor,
-        state: Weak<ServerState>,
-    ) -> Self {
-        Self {
-            store,
-            redactor,
-            state,
-        }
-    }
-
-    async fn audit_denied_call(&self, workspace_root: CanonicalWorkspaceRoot, action: &str) {
-        if let Err(err) = self
-            .store
-            .record_permission_audit(PermissionAuditRecord {
-                audit_id: None,
-                workspace_root,
-                action: action.to_owned(),
-                scope: "deny".to_owned(),
-                recorded_at_ms: now_epoch_ms(),
-            })
-            .await
-        {
-            tracing::warn!(
-                "failed recording denied MCP call: {}",
-                self.redactor.redact(&err.to_string())
-            );
-        }
-    }
-}
-
-impl ToolEventRecorder for AcpMcpEventRecorder {
-    fn resolve_turn(
-        &self,
-        identity: Option<&McpSessionIdentity>,
-    ) -> BoxFuture<'_, Result<Option<McpTurnContext>, CoreError>> {
-        let identity = identity.cloned();
-        Box::pin(async move {
-            let Some(identity) = identity else {
-                tracing::warn!("denied MCP call without an authenticated session identity");
-                // The audit schema requires a root. Use the broker-wide scope
-                // and a distinct action for calls that carry no project identity.
-                self.audit_denied_call(
-                    CanonicalWorkspaceRoot::new("/")?,
-                    "mcp_call_without_session_identity",
-                )
-                .await;
-                return Err(CoreError::PermissionDenied(
-                    "MCP call has no authenticated session".to_owned(),
-                ));
-            };
-            if let Some(state) = self.state.upgrade() {
-                let active = {
-                    let sessions = state.sessions.lock().await;
-                    sessions.get(&identity.session_id).and_then(|session| {
-                        if session.cwd == identity.workspace_root
-                            && let TurnLifecycle::Running { turn_id } = &session.lifecycle
-                            && let Some(active) = &session.active_turn
-                        {
-                            return Some((
-                                turn_id.clone(),
-                                active.runtime_id.clone(),
-                                active.model_id.clone(),
-                            ));
-                        }
-                        None
-                    })
-                };
-                if let Some((turn_id, runtime_id, model_id)) = active {
-                    let workspace_trusted = if let Some(manager) = state.permission_manager() {
-                        manager
-                            .native_sandbox_policy(&identity.session_id, &identity.workspace_root)
-                            .await
-                            .workspace_trusted
-                    } else {
-                        false
-                    };
-                    return Ok(Some(McpTurnContext {
-                        session: identity,
-                        turn_id,
-                        runtime_id,
-                        model_id,
-                        workspace_trusted,
-                    }));
-                }
-            }
-            tracing::warn!(session_id = %identity.session_id, "denied MCP call without an active turn in the authenticated workspace");
-            self.audit_denied_call(identity.workspace_root, "mcp_call_without_active_turn")
-                .await;
-            Err(CoreError::PermissionDenied(
-                "MCP call has no active turn in the authenticated workspace".to_owned(),
-            ))
-        })
-    }
-
-    fn record_tool_exchange<'a>(
-        &'a self,
-        turn: Option<McpTurnContext>,
-        server_name: String,
-        tool_name: String,
-        redacted_args: String,
-        redacted_output: &'a str,
-        is_error: bool,
-    ) -> BoxFuture<'a, Option<ContentHash>> {
-        Box::pin(async move {
-            let attr = turn?;
-            let event = |kind, criticality, content| NewSessionEvent {
-                session_id: attr.session.session_id.clone(),
-                turn_id: attr.turn_id.clone(),
-                runtime_id: attr.runtime_id.clone(),
-                model_id: Some(attr.model_id.clone()),
-                kind,
-                criticality,
-                content,
-                created_at_ms: now_epoch_ms(),
-            };
-            let call = event(
-                EventKind::ToolCall,
-                Criticality::Compressible,
-                self.redactor.redact(&format!(
-                    "mcp_call server={server_name} tool={tool_name} args={redacted_args}"
-                )),
-            );
-
-            let (output, blob) = if !is_error && redacted_output.len() > MAX_MCP_INLINE_BYTES {
-                let text = redacted_output.to_owned();
-                let (preview, blob) = if text.len() > REDACT_BLOCKING_THRESHOLD_BYTES {
-                    match tokio::task::spawn_blocking(move || {
-                        spill_output(text, MAX_MCP_PREVIEW_BYTES)
-                    })
-                    .await
-                    {
-                        Ok(spilled) => spilled,
-                        Err(err) => {
-                            tracing::warn!(
-                                "failed to spill MCP payload: {}",
-                                self.redactor.redact(&err.to_string())
-                            );
-                            return None;
-                        }
-                    }
-                } else {
-                    spill_output(text, MAX_MCP_PREVIEW_BYTES)
-                };
-                (
-                    format_untrusted_mcp_output(&server_name, &tool_name, &preview),
-                    Some(blob),
-                )
-            } else {
-                (
-                    format_untrusted_mcp_output(&server_name, &tool_name, redacted_output),
-                    None,
-                )
-            };
-
-            let hash = blob.as_ref().map(|blob| blob.blob_hash.clone());
-            let result = event(
-                EventKind::ToolResult,
-                if is_error {
-                    Criticality::Critical
-                } else {
-                    Criticality::Compressible
-                },
-                output,
-            );
-            if let Err(err) = self.store.append_tool_exchange(call, result, blob).await {
-                tracing::warn!(
-                    "failed to record MCP exchange: {}",
-                    self.redactor.redact(&err.to_string())
-                );
-                return None;
-            }
-            hash
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     mod characterization;
@@ -379,11 +183,13 @@ mod tests {
 
     use kat0_nexus_core::config::NexusConfig;
     use kat0_nexus_core::jsonrpc::JsonRpcError;
-    use kat0_nexus_core::permissions::TrustScope;
+    use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, TrustScope};
     use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
     use kat0_nexus_core::runtime::NativeSessionHandle;
     use kat0_nexus_core::session::{RuntimeId, SessionId, TurnId};
+    use kat0_nexus_core::traits::{McpSessionIdentity, McpTurnContext};
     use kat0_nexus_runtimes::AgentRegistry;
+    use kat0_nexus_store::AsyncSqliteStore;
     use serde_json::json;
     use tokio::sync::{mpsc, watch};
     use tracing::instrument::WithSubscriber;

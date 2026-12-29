@@ -36,7 +36,7 @@ use tokio::task::JoinSet;
 
 use crate::elicitation::ElicitationBroker;
 use crate::fs_bridge::ClientFsBridge;
-use crate::mcp_bridge::{AcpMcpEventRecorder, AcpMcpPrompter};
+use crate::mcp_bridge::AcpMcpPrompter;
 use crate::outbound_rpc::OutboundClientRpc;
 use crate::permissions::{PermissionManagerInit, WorkspacePermissionManager};
 use crate::session_lifecycle::{
@@ -282,15 +282,15 @@ impl AcpServer {
             elicitation_broker: Arc::clone(&elicitation_broker),
         }));
 
+        permission_manager
+            .authority
+            .bind_server_state(Arc::downgrade(&self.state));
+
         let prompter = Arc::new(AcpMcpPrompter::new(
             Arc::clone(&outbound_rpc),
             Arc::downgrade(&self.state),
         ));
-        let recorder = Arc::new(AcpMcpEventRecorder::new(
-            self.state.store.clone(),
-            self.state.redactor.clone(),
-            Arc::downgrade(&self.state),
-        ));
+        let recorder = permission_manager.authority();
         let cred_resolver = BrokerCredentialResolver::default();
         let mcp_manager = match LocalMcpManager::start(LocalMcpStartOptions {
             config: &self.state.config,

@@ -38,6 +38,11 @@ impl SessionGrants {
         self.revocations.generation()
     }
 
+    /// Bounded revocation ring used to classify unanswered pending tickets.
+    pub(super) const fn revocations(&self) -> &RevocationHistory {
+        &self.revocations
+    }
+
     pub(super) fn lookup(
         &self,
         session: &SessionId,

@@ -5,9 +5,9 @@
 use super::*;
 use crate::AcpServer;
 use kat0_nexus_core::config::{FsBackend, NexusConfig};
+use kat0_nexus_core::permissions::GateRequest;
 use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
 use kat0_nexus_runtimes::AgentRegistry;
-use ticket::PermissionTicket;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -79,7 +79,7 @@ async fn server_revocation_after_allow_blocks_sandbox_and_client_dispatch() -> T
                 .await;
             let result = tokio::time::timeout(std::time::Duration::from_secs(3), effect).await?;
             assert!(
-                matches!(result, Err(CoreError::PermissionDenied(_))),
+                matches!(result, Err(CoreError::StaleRejected(_))),
                 "{result:?}"
             );
             assert_eq!(manager.effective_trust(&sid, &root).await?, None);
@@ -124,48 +124,52 @@ async fn ticket_checks_identity_attempt_and_bounded_revocation_history() -> Test
     let elsewhere = CanonicalWorkspaceRoot::new("/other")?;
     let op = command("cargo");
     let _attempt = manager.begin_permission_attempt(&sid);
-    let ticket = PermissionTicket::open(&manager, &sid, root.clone(), &runtime, &op).await?;
+    let ticket = manager.authority.open_ticket(
+        &sid,
+        root.clone(),
+        &runtime,
+        &op,
+        step_outputs::STEP_OUTPUT_RUNTIME,
+    )?;
     for (session, workspace, agent, operation) in [
         (&other, &root, &runtime, &op),
         (&sid, &elsewhere, &runtime, &op),
         (&sid, &root, &RuntimeId::new("agy")?, &op),
         (&sid, &root, &runtime, &command("git")),
     ] {
-        assert!(matches!(
-            ticket
-                .validate(&manager, session, workspace, agent, operation)
-                .await,
-            Err(CoreError::PermissionDenied(_))
-        ));
+        assert!(
+            !manager
+                .authority
+                .is_ticket_current(&ticket, session, workspace, agent, operation)
+        );
     }
     for _ in 0..64 {
-        manager
-            .session_grants
-            .write()
-            .await
-            .revoke_workspace(&elsewhere);
-        ticket
-            .validate(&manager, &sid, &root, &runtime, &op)
-            .await?;
+        manager.authority.revoke_workspace_grants(&elsewhere);
+        assert!(
+            manager
+                .authority
+                .is_ticket_current(&ticket, &sid, &root, &runtime, &op)
+        );
     }
-    manager
-        .session_grants
-        .write()
-        .await
-        .revoke_workspace(&elsewhere);
+    manager.authority.revoke_workspace_grants(&elsewhere);
     assert!(
-        ticket
-            .validate(&manager, &sid, &root, &runtime, &op)
-            .await
-            .is_err()
+        !manager
+            .authority
+            .is_ticket_current(&ticket, &sid, &root, &runtime, &op)
     );
-    let live = PermissionTicket::open(&manager, &sid, root.clone(), &runtime, &op).await?;
+    let live = manager.authority.open_ticket(
+        &sid,
+        root.clone(),
+        &runtime,
+        &op,
+        step_outputs::STEP_OUTPUT_RUNTIME,
+    )?;
     manager.cancel_session_permissions(&sid);
     let _next = manager.begin_permission_attempt(&sid);
     assert!(
-        live.validate(&manager, &sid, &root, &runtime, &op)
-            .await
-            .is_err()
+        !manager
+            .authority
+            .is_ticket_current(&live, &sid, &root, &runtime, &op)
     );
     Ok(())
 }
@@ -207,7 +211,7 @@ async fn allow_once_rechecks_revocation_even_without_a_session_grant() -> TestRe
             _ = &mut auth => return Err("expected an escalation".into()),
         };
         // Isolate the generation check from pending-dialog cancellation.
-        manager.session_grants.write().await.revoke_workspace(&root);
+        manager.authority.revoke_workspace_grants(&root);
         manager.rpc.resolve_response(
             req["id"].clone(),
             Some(json!({"outcome":{"outcome":"selected","optionId":"allow_once"}})),
@@ -250,11 +254,7 @@ async fn server_revocation_after_allow_blocks_step_output_reads() -> TestResult 
         .await;
     server.state().set_services(services.clone());
     let manager = &services.permission_manager;
-    manager
-        .step_outputs
-        .write()
-        .await
-        .insert(sid.clone(), scope);
+    manager.authority.set_step_output(sid.clone(), Some(scope));
     manager
         .record_session_trust_for_test(sid.clone(), root.clone(), TrustScope::Session)
         .await;
@@ -288,7 +288,7 @@ async fn server_revocation_after_allow_blocks_step_output_reads() -> TestResult 
         }
     };
     assert!(
-        matches!(result, Err(CoreError::PermissionDenied(_))),
+        matches!(result, Err(CoreError::StaleRejected(_))),
         "{result:?}"
     );
     assert_eq!(manager.effective_trust(&sid, &root).await?, None);
@@ -360,7 +360,7 @@ async fn revocation_while_the_client_declines_blocks_the_sandbox_fallback() -> T
     );
     let revoke_while_client_decides = async || {
         reached.notified().await;
-        manager.session_grants.write().await.revoke_workspace(&root);
+        manager.authority.revoke_workspace_grants(&root);
         release.notify_one();
     };
     for effect in [
@@ -386,7 +386,7 @@ async fn revocation_while_the_client_declines_blocks_the_sandbox_fallback() -> T
         })
         .await?;
         assert!(
-            matches!(result, Err(CoreError::PermissionDenied(_))),
+            matches!(result, Err(CoreError::StaleRejected(_))),
             "{result:?}"
         );
         assert!(!temp.path().join("marker").exists());
@@ -396,5 +396,253 @@ async fn revocation_while_the_client_declines_blocks_the_sandbox_fallback() -> T
             "{frame}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn permission_gate_issues_typed_permits_and_exposes_gate_via_mediator() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let sid = SessionId::new("gate-typed")?;
+    let runtime = RuntimeId::new("codex")?;
+    let (manager, mut rx) = test_manager(
+        AsyncSqliteStore::open_in_memory().await?,
+        SharedRedactor::default(),
+        ProtectedCredentialRoots::default(),
+        PermissionsConfig::default(),
+    );
+    manager
+        .record_session_trust_for_test(sid.clone(), root.clone(), TrustScope::Session)
+        .await;
+
+    let gate = manager
+        .permission_gate()
+        .ok_or("RuntimeHostMediator must expose PermissionGate")?;
+
+    let write_op = OperationKind::FilesystemWrite {
+        path: "ok.txt".into(),
+    };
+    let write_permit = gate
+        .authorize_fs_write(GateRequest {
+            session_id: &sid,
+            workspace_root: &root,
+            runtime_id: &runtime,
+            operation: &write_op,
+            runtime_decision: PermissionDecision::Allow,
+            tool_call_id: None,
+        })
+        .await?
+        .ok_or("expected FsWrite permit")?;
+    assert_eq!(write_permit.consume().operation(), &write_op);
+
+    let cmd_op = OperationKind::TerminalCommand {
+        command: "cargo".into(),
+        args: vec!["check".into()],
+    };
+    let cmd_permit = gate
+        .authorize_command(GateRequest {
+            session_id: &sid,
+            workspace_root: &root,
+            runtime_id: &runtime,
+            operation: &cmd_op,
+            runtime_decision: PermissionDecision::Allow,
+            tool_call_id: None,
+        })
+        .await?
+        .ok_or("expected Command permit")?;
+    assert_eq!(cmd_permit.consume().operation(), &cmd_op);
+
+    let mcp_op = OperationKind::McpTool {
+        server_name: "srv".into(),
+        tool_name: "read_only".into(),
+        sensitive: false,
+        external_resource: false,
+    };
+    let mcp_auth = gate.authorize_mcp_call(GateRequest {
+        session_id: &sid,
+        workspace_root: &root,
+        runtime_id: &runtime,
+        operation: &mcp_op,
+        runtime_decision: PermissionDecision::Allow,
+        tool_call_id: None,
+    });
+    tokio::pin!(mcp_auth);
+    let mcp_req = tokio::select! {
+        frame = rx.recv() => frame.ok_or("missing MCP permission request")?,
+        res = &mut mcp_auth => return Err(format!("expected MCP escalation, got {res:?}").into()),
+    };
+    manager.rpc.resolve_response(
+        mcp_req["id"].clone(),
+        Some(json!({"outcome":{"outcome":"selected","optionId":"allow_once"}})),
+        None,
+    );
+    let mcp_permit = mcp_auth.await?.ok_or("expected McpCall permit")?;
+    assert_eq!(mcp_permit.consume().operation(), &mcp_op);
+
+    // Denied operation yields Ok(None) with no permit.
+    let denied = gate
+        .authorize_fs_write(GateRequest {
+            session_id: &sid,
+            workspace_root: &root,
+            runtime_id: &runtime,
+            operation: &write_op,
+            runtime_decision: PermissionDecision::Deny,
+            tool_call_id: None,
+        })
+        .await?;
+    assert!(denied.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn authority_tool_event_recorder_denies_and_audits_missing_identity_or_active_turn()
+-> TestResult {
+    use kat0_nexus_core::traits::McpSessionIdentity;
+    use kat0_nexus_mcp::ToolEventRecorder;
+
+    let temp = tempfile::tempdir()?;
+    let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let (manager, _rx) = test_manager(
+        store.clone(),
+        SharedRedactor::default(),
+        ProtectedCredentialRoots::default(),
+        PermissionsConfig::default(),
+    );
+    let authority = manager.authority();
+
+    let missing_id = authority.resolve_turn(None).await;
+    assert!(matches!(missing_id, Err(CoreError::PermissionDenied(_))));
+    let root_rows = store
+        .list_permission_audit(Some(CanonicalWorkspaceRoot::new("/")?), 10)
+        .await?;
+    assert!(
+        root_rows
+            .iter()
+            .any(|row| row.action == "mcp_call_without_session_identity"),
+        "expected mcp_call_without_session_identity audit row: {root_rows:?}"
+    );
+
+    let identity = McpSessionIdentity {
+        session_id: SessionId::new("no-active-turn")?,
+        workspace_root: root.clone(),
+    };
+    let missing_turn = authority.resolve_turn(Some(&identity)).await;
+    assert!(matches!(missing_turn, Err(CoreError::PermissionDenied(_))));
+    let ws_rows = store.list_permission_audit(Some(root), 10).await?;
+    assert!(
+        ws_rows
+            .iter()
+            .any(|row| row.action == "mcp_call_without_active_turn"),
+        "expected mcp_call_without_active_turn audit row: {ws_rows:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn attempt_prompted_is_set_after_pending_dialog_to_exclude_replay() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let sid = SessionId::new("replay-guard")?;
+    let runtime = RuntimeId::new("codex")?;
+    let (manager, mut rx) = test_manager(
+        AsyncSqliteStore::open_in_memory().await?,
+        SharedRedactor::default(),
+        ProtectedCredentialRoots::default(),
+        PermissionsConfig::default(),
+    );
+    manager
+        .record_session_trust_for_test(sid.clone(), root.clone(), TrustScope::Session)
+        .await;
+
+    let attempt = manager.begin_permission_attempt(&sid);
+    assert!(!attempt.prompted());
+
+    // Policy-allowed operation does not open Pending, so replay stays eligible.
+    let allowed = manager
+        .authorize_operation(
+            sid.clone(),
+            root.clone(),
+            runtime.clone(),
+            OperationKind::FilesystemWrite {
+                path: "auto.txt".into(),
+            },
+            PermissionDecision::Allow,
+        )
+        .await?;
+    assert_eq!(allowed, PermissionDecision::Allow);
+    assert!(!attempt.prompted());
+
+    // Escalated dialog enters Pending and marks attempt.prompted() == true (Rule 15).
+    let auth = manager.authorize_operation(
+        sid.clone(),
+        root,
+        runtime,
+        OperationKind::TerminalCommand {
+            command: "cargo".into(),
+            args: vec!["test".into()],
+        },
+        PermissionDecision::Ask,
+    );
+    tokio::pin!(auth);
+    let req = tokio::select! {
+        frame = rx.recv() => frame.ok_or("missing permission request")?,
+        res = &mut auth => return Err(format!("expected escalation, got {res:?}").into()),
+    };
+    manager.rpc.resolve_response(
+        req["id"].clone(),
+        Some(json!({"outcome":{"outcome":"selected","optionId":"allow_once"}})),
+        None,
+    );
+    assert_eq!(auth.await?, PermissionDecision::Allow);
+    assert!(attempt.prompted());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn unanswered_pending_tickets_close_as_revoked_expired_or_cancelled() -> TestResult {
+    use kat0_nexus_core::permissions::TicketState;
+    use kat0_nexus_core::timeouts::MAX_INTERACTIVE_APPROVAL_WAIT;
+
+    let (manager, _rx) = test_manager(
+        AsyncSqliteStore::open_in_memory().await?,
+        SharedRedactor::default(),
+        ProtectedCredentialRoots::default(),
+        PermissionsConfig::default(),
+    );
+    let sid = SessionId::new("unanswered")?;
+    let runtime = RuntimeId::new("codex")?;
+    let root = CanonicalWorkspaceRoot::new("/workspace")?;
+    let op = command("cargo");
+    let open_pending = || -> Result<authority::AuthorityTicket, CoreError> {
+        let mut ticket = manager.authority.open_ticket(
+            &sid,
+            root.clone(),
+            &runtime,
+            &op,
+            step_outputs::STEP_OUTPUT_RUNTIME,
+        )?;
+        manager
+            .authority
+            .apply_policy(&mut ticket, PermissionDecision::Ask);
+        Ok(ticket)
+    };
+
+    let mut cancelled = open_pending()?;
+    assert_eq!(cancelled.core.state(), TicketState::Pending);
+    manager.authority.close_unanswered(&mut cancelled);
+    assert_eq!(cancelled.core.state(), TicketState::Cancelled);
+
+    // A revocation observed while the dialog was open prevails over cancellation.
+    let mut revoked = open_pending()?;
+    manager.authority.revoke_workspace_grants(&root);
+    manager.authority.close_unanswered(&mut revoked);
+    assert_eq!(revoked.core.state(), TicketState::Revoked);
+
+    // A dialog that reached the 8 h interactive cap expires instead.
+    let mut expired = open_pending()?;
+    tokio::time::advance(MAX_INTERACTIVE_APPROVAL_WAIT).await;
+    manager.authority.close_unanswered(&mut expired);
+    assert_eq!(expired.core.state(), TicketState::Expired);
     Ok(())
 }

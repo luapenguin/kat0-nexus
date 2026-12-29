@@ -669,8 +669,20 @@ async fn run_turn_delivering_updates(
         .finish(status);
     let delivered = delivery.finish().await;
     let cancelled = *cancelled.borrow();
-    let may_replay = !observed_activity && !prompted && !cancelled && delivered.is_ok();
+    let may_replay = may_replay(observed_activity, prompted, cancelled, delivered.is_ok());
     (result, delivered, may_replay, cancelled)
+}
+
+/// Rule 15 / O-50: an attempt may be replayed on a fresh native session only
+/// if it left no visible trace: no observed activity, no permission dialog
+/// (`prompted`), no cancellation, and a successful delivery.
+const fn may_replay(
+    observed_activity: bool,
+    prompted: bool,
+    cancelled: bool,
+    delivered: bool,
+) -> bool {
+    !observed_activity && !prompted && !cancelled && delivered
 }
 
 /// Runs the turn once, and on `CoreError::NativeSessionLost` performs a single
@@ -877,4 +889,19 @@ async fn reconstruct_and_retry_turn(
         activity: retry_activity,
         delivery,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::may_replay;
+
+    #[test]
+    fn only_a_traceless_attempt_may_be_replayed() {
+        assert!(may_replay(false, false, false, true));
+        // A permission dialog was shown: replaying could ask the user twice.
+        assert!(!may_replay(false, true, false, true));
+        assert!(!may_replay(true, false, false, true));
+        assert!(!may_replay(false, false, true, true));
+        assert!(!may_replay(false, false, false, false));
+    }
 }

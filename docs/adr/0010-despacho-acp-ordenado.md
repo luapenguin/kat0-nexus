@@ -86,10 +86,12 @@ turno. Solo `execute_target_tool` añade esa rama a `race_with_cancellation`,
 conservando binding, request_ct y http_cancel_ct. La elicitación tardía
 deberá descartarse tras cancelar o cerrar.
 
-Ya hoy `AcpMcpEventRecorder::resolve_turn` deniega y audita
-`mcp_call_without_session_identity` y `mcp_call_without_active_turn`.
-`revalidate_and_commit_approval` vuelve a resolver tras la aprobación humana
-y usará el token vigente. Se conserva esta regla en la autoridad ACP.
+Desde E2, `PermissionAuthority::resolve_turn` (su implementación de
+`ToolEventRecorder`, que sustituye a `AcpMcpEventRecorder`) deniega y audita
+`mcp_call_without_session_identity` y `mcp_call_without_active_turn` con el
+mismo orden de comprobaciones: identidad, `cwd` igual a la raíz, turno en
+`Running` y turno activo. `revalidate_and_commit_approval` vuelve a resolver
+tras la aprobación humana y usará el token vigente.
 En mcp-bridge STDIO, NoopToolEventRecorder devuelve None y DenyOnAskPermissionGate
 opera sin rama de turno. También se excluyen PROGRESSIVE_SEARCH_TOOL
 (nexus_search_tools), PROGRESSIVE_DESCRIBE_TOOL (nexus_describe_tool),

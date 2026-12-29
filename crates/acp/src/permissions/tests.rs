@@ -12,7 +12,9 @@ use tokio::sync::mpsc;
 
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::jsonrpc::JsonRpcError;
-use kat0_nexus_core::permissions::{OperationKind, PermissionDecision};
+use kat0_nexus_core::permissions::{
+    OperationKind, PermissionDecision, SessionPermissionMode, WorkspaceRootSet,
+};
 use kat0_nexus_core::rules::PermissionRule;
 use kat0_nexus_core::runtime::{NativeSessionHandle, RuntimeHostMediator};
 use kat0_nexus_core::session::RuntimeId;
@@ -111,10 +113,8 @@ async fn audit_storage_failure_blocks_mutations_and_redacts_the_warning()
     let session_id = SessionId::new("audit-test")?;
     let runtime_id = RuntimeId::new("audit-test")?;
     manager
-        .session_trusts
-        .write()
-        .await
-        .insert((session_id.clone(), root.clone()), TrustScope::Session);
+        .authority
+        .insert_session_trust(session_id.clone(), root.clone(), TrustScope::Session);
     let logs = CapturedLogs::default();
     let writer = logs.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -220,10 +220,8 @@ async fn workspace_inside_configuration_root_allows_files_and_blocks_credentials
     let session_id = SessionId::new("nested-test")?;
     let runtime_id = RuntimeId::new("nested-test")?;
     manager
-        .session_trusts
-        .write()
-        .await
-        .insert((session_id.clone(), root.clone()), TrustScope::Session);
+        .authority
+        .insert_session_trust(session_id.clone(), root.clone(), TrustScope::Session);
     let read = |path: String| {
         manager.read_file(session_id.clone(), root.clone(), runtime_id.clone(), path)
     };
@@ -297,10 +295,8 @@ async fn denials_without_a_dialog_send_one_redacted_bounded_notice()
     let session_id = SessionId::new("notice-test")?;
     let runtime_id = RuntimeId::new("any-runtime")?;
     manager
-        .session_trusts
-        .write()
-        .await
-        .insert((session_id.clone(), root.clone()), TrustScope::Session);
+        .authority
+        .insert_session_trust(session_id.clone(), root.clone(), TrustScope::Session);
     let authorize = |operation| {
         manager.authorize_operation(
             session_id.clone(),
@@ -380,13 +376,13 @@ async fn trailing_slash_command_asks_and_only_unanswered_requests_send_a_notice(
     let session_id = SessionId::new("dialog-test")?;
     for trusted in [true, false] {
         if trusted {
-            manager
-                .session_trusts
-                .write()
-                .await
-                .insert((session_id.clone(), root.clone()), TrustScope::Session);
+            manager.authority.insert_session_trust(
+                session_id.clone(),
+                root.clone(),
+                TrustScope::Session,
+            );
         } else {
-            manager.session_trusts.write().await.clear();
+            manager.authority.clear_session_trusts_for_test();
         }
         for rejected_by_user in [true, false] {
             let answer = async {
@@ -545,11 +541,11 @@ impl StepOutputFixture {
     }
 
     async fn trust(&self, session_id: &SessionId) {
-        self.manager
-            .session_trusts
-            .write()
-            .await
-            .insert((session_id.clone(), self.root.clone()), TrustScope::Session);
+        self.manager.authority.insert_session_trust(
+            session_id.clone(),
+            self.root.clone(),
+            TrustScope::Session,
+        );
     }
 
     async fn bind(
@@ -823,10 +819,8 @@ async fn run_command_caps_output_byte_limit_to_host_limit() -> Result<(), Box<dy
     let session_id = SessionId::new("limit-test")?;
     let runtime_id = RuntimeId::new("antigravity")?;
     manager
-        .session_trusts
-        .write()
-        .await
-        .insert((session_id.clone(), root.clone()), TrustScope::Session);
+        .authority
+        .insert_session_trust(session_id.clone(), root.clone(), TrustScope::Session);
 
     let payload = format!("start-{}é界", "a".repeat(host_limit * 2));
     // Requested limit above host_limit is capped to host_limit (suffix preserved).
@@ -917,10 +911,8 @@ async fn mediated_command_normalizes_model_output_and_preserves_live_chunks()
         .terminal_output_meta = true;
     let session = SessionId::new("terminal-normalization")?;
     manager
-        .session_trusts
-        .write()
-        .await
-        .insert((session.clone(), root.clone()), TrustScope::Session);
+        .authority
+        .insert_session_trust(session.clone(), root.clone(), TrustScope::Session);
     let (_cancel, cancelled) = tokio::sync::watch::channel(false);
     let live = Arc::new(Mutex::new(String::new()));
     let captured = Arc::clone(&live);
@@ -1119,10 +1111,8 @@ async fn mediated_command_uses_the_derived_timeout() -> Result<(), Box<dyn std::
         kat0_nexus_core::timeouts::derive_timeouts(Duration::from_secs(1), Duration::from_secs(5))
             .command_timeout;
     manager
-        .session_trusts
-        .write()
-        .await
-        .insert((session.clone(), root.clone()), TrustScope::Session);
+        .authority
+        .insert_session_trust(session.clone(), root.clone(), TrustScope::Session);
 
     tokio::time::pause();
     let result = manager
@@ -1156,10 +1146,8 @@ async fn workspace_session_grant_is_reused_and_revoked() -> Result<(), Box<dyn s
         config,
     );
     manager
-        .session_trusts
-        .write()
-        .await
-        .insert((session.clone(), root.clone()), TrustScope::Session);
+        .authority
+        .insert_session_trust(session.clone(), root.clone(), TrustScope::Session);
     let authorize = |path: &str| {
         manager.authorize_operation(
             session.clone(),
@@ -1200,7 +1188,7 @@ async fn workspace_session_grant_is_reused_and_revoked() -> Result<(), Box<dyn s
     let _notice = out_rx.try_recv()?;
     manager.clear_session_trust(&session).await;
     assert_eq!(
-        manager.session_grants.read().await.lookup(
+        manager.authority.lookup_grant(
             &session,
             &root,
             &session_grants::GrantKey::WorkspaceWriteDir(Default::default()),
@@ -1233,15 +1221,11 @@ async fn session_deny_overrides_accept_edits_and_auto_while_allow_survives_dont_
         )
         .await;
     manager
-        .session_trusts
-        .write()
-        .await
-        .insert((session.clone(), root.clone()), TrustScope::Session);
+        .authority
+        .insert_session_trust(session.clone(), root.clone(), TrustScope::Session);
     manager
-        .session_modes
-        .write()
-        .await
-        .insert(session.clone(), SessionPermissionMode::Ask);
+        .authority
+        .set_session_mode(session.clone(), SessionPermissionMode::Ask);
 
     // 1. Deny writes in `.` for this session while in Ask mode.
     let mut denied_write = manager.authorize_operation(
@@ -1270,11 +1254,7 @@ async fn session_deny_overrides_accept_edits_and_auto_while_allow_survives_dont_
         SessionPermissionMode::AcceptEdits,
         SessionPermissionMode::Auto,
     ] {
-        manager
-            .session_modes
-            .write()
-            .await
-            .insert(session.clone(), mode);
+        manager.authority.set_session_mode(session.clone(), mode);
         assert_eq!(
             manager
                 .authorize_operation(
@@ -1295,10 +1275,8 @@ async fn session_deny_overrides_accept_edits_and_auto_while_allow_survives_dont_
 
     // 2. Allow `cargo test ...` for this session, then switch to DontAsk.
     manager
-        .session_modes
-        .write()
-        .await
-        .insert(session.clone(), SessionPermissionMode::Ask);
+        .authority
+        .set_session_mode(session.clone(), SessionPermissionMode::Ask);
     let mut allowed_cmd = manager.authorize_operation(
         session.clone(),
         root.clone(),
@@ -1321,10 +1299,8 @@ async fn session_deny_overrides_accept_edits_and_auto_while_allow_survives_dont_
     assert_eq!(allowed_cmd.await?, PermissionDecision::Allow);
 
     manager
-        .session_modes
-        .write()
-        .await
-        .insert(session.clone(), SessionPermissionMode::DontAsk);
+        .authority
+        .set_session_mode(session.clone(), SessionPermissionMode::DontAsk);
     // Already-allowed CommandPrefix continues working in DontAsk without prompting.
     assert_eq!(
         tokio::time::timeout(
@@ -1396,15 +1372,11 @@ async fn session_grants_exclude_high_risk_support_relative_exact_paths_and_enfor
         )
         .await;
     manager
-        .session_trusts
-        .write()
-        .await
-        .insert((session.clone(), root.clone()), TrustScope::Session);
+        .authority
+        .insert_session_trust(session.clone(), root.clone(), TrustScope::Session);
     manager
-        .session_trusts
-        .write()
-        .await
-        .insert((child.clone(), root.clone()), TrustScope::Session);
+        .authority
+        .insert_session_trust(child.clone(), root.clone(), TrustScope::Session);
     manager
         .register_subagent_parent(child.clone(), session.clone())
         .await;
@@ -1523,10 +1495,8 @@ async fn session_grants_exclude_high_risk_support_relative_exact_paths_and_enfor
         deny_cfg,
     );
     deny_mgr
-        .session_trusts
-        .write()
-        .await
-        .insert((session.clone(), root.clone()), TrustScope::Session);
+        .authority
+        .insert_session_trust(session.clone(), root.clone(), TrustScope::Session);
     assert_eq!(
         deny_mgr
             .authorize_operation(
@@ -1572,10 +1542,8 @@ async fn session_grants_exclude_high_risk_support_relative_exact_paths_and_enfor
 
     // 5. Parent DontAsk caps subagent even if child requests a write.
     manager
-        .session_modes
-        .write()
-        .await
-        .insert(session.clone(), SessionPermissionMode::DontAsk);
+        .authority
+        .set_session_mode(session.clone(), SessionPermissionMode::DontAsk);
     assert_eq!(
         manager
             .authorize_operation(
@@ -1619,10 +1587,8 @@ async fn external_system_alias_blocks_workspace_and_credential_targets_and_allow
         )
         .await;
     manager
-        .session_trusts
-        .write()
-        .await
-        .insert((session.clone(), root.clone()), TrustScope::Session);
+        .authority
+        .insert_session_trust(session.clone(), root.clone(), TrustScope::Session);
 
     // An arbitrary external symlink is still blocked.
     let ext_dir = tempfile::tempdir()?;
@@ -1701,10 +1667,8 @@ async fn post_choice_audit_failure_closes_card_as_failed_and_hides_sentinel_secr
     let session = SessionId::new("post-choice-audit")?;
     let runtime = RuntimeId::new("test-runtime")?;
     manager
-        .session_trusts
-        .write()
-        .await
-        .insert((session.clone(), root.clone()), TrustScope::Session);
+        .authority
+        .insert_session_trust(session.clone(), root.clone(), TrustScope::Session);
 
     let logs = CapturedLogs::default();
     let writer = logs.clone();
@@ -1850,10 +1814,8 @@ async fn concurrent_revocation_during_escalation_denies_and_closes_card_as_faile
     let session = SessionId::new("escalation-revoke")?;
     let runtime = RuntimeId::new("test-runtime")?;
     manager
-        .session_trusts
-        .write()
-        .await
-        .insert((session.clone(), root.clone()), TrustScope::Session);
+        .authority
+        .insert_session_trust(session.clone(), root.clone(), TrustScope::Session);
 
     let auth = manager.authorize_operation(
         session.clone(),
@@ -1870,20 +1832,33 @@ async fn concurrent_revocation_during_escalation_denies_and_closes_card_as_faile
         frame = out_rx.recv() => frame.ok_or("missing escalation request")?,
         res = &mut auth => return Err(format!("unexpected completion: {res:?}").into()),
     };
-    // Hold the write lock on `session_grants` so `apply_operation_decision` pauses
-    // after `record_escalation_audit` and `record_eval_audit`, then revoke the workspace.
-    let grants_lock = manager.session_grants.write().await;
+    // Revoke after the user answered and both audits were recorded, right before
+    // `apply_operation_decision` commits the session grant: the commit must see
+    // the stale ticket, deny, and close the synthetic card as failed.
+    let revoked_root = root.clone();
+    let hooked = manager
+        .before_session_grant_commit
+        .set(Box::new(move |manager| {
+            manager.authority.revoke_workspace_grants(&revoked_root);
+            manager.cancel_root_permissions(&revoked_root);
+        }));
+    assert!(hooked.is_ok());
     manager.rpc.resolve_response(
         req["id"].clone(),
         Some(json!({"outcome":{"outcome":"selected","optionId":"allow_session"}})),
         None,
     );
-    // Let the escalation advance past dialog + audit until it blocks on `session_grants.write()`.
-    tokio::task::yield_now().await;
-    manager.cancel_root_permissions(&root);
-    drop(grants_lock);
 
     assert_eq!(auth.await?, PermissionDecision::Deny);
+    assert_eq!(
+        manager.authority.lookup_grant(
+            &session,
+            &root,
+            &session_grants::GrantKey::CommandPrefix("cargo".to_owned(), "test".to_owned()),
+        ),
+        None,
+        "a revoked escalation must not install its session grant"
+    );
     let card = out_rx.try_recv()?;
     assert_eq!(card["method"], "session/update");
     assert_eq!(card["params"]["update"]["status"], "failed");
@@ -1906,10 +1881,8 @@ async fn dialog_level_65th_permission_denies_with_approval_failed_and_no_prompt(
     let session = SessionId::new("capacity-65")?;
     let runtime = RuntimeId::new("test-runtime")?;
     manager
-        .session_trusts
-        .write()
-        .await
-        .insert((session.clone(), root.clone()), TrustScope::Session);
+        .authority
+        .insert_session_trust(session.clone(), root.clone(), TrustScope::Session);
 
     let mut held = Vec::new();
     for _ in 0..64 {
@@ -1966,10 +1939,8 @@ async fn client_rpc_error_sentinel_secret_never_leaks_to_notices_logs_or_sqlite(
     let session = SessionId::new("sentinel-rpc")?;
     let runtime = RuntimeId::new("test-runtime")?;
     manager
-        .session_trusts
-        .write()
-        .await
-        .insert((session.clone(), root.clone()), TrustScope::Session);
+        .authority
+        .insert_session_trust(session.clone(), root.clone(), TrustScope::Session);
 
     let logs = CapturedLogs::default();
     let writer = logs.clone();
@@ -2052,10 +2023,8 @@ async fn audit_unavailable_distinguishes_auto_allowed_writes_from_prompted_escal
     let session = SessionId::new("audit-origin")?;
     let runtime = RuntimeId::new("test-runtime")?;
     manager
-        .session_trusts
-        .write()
-        .await
-        .insert((session.clone(), root.clone()), TrustScope::Session);
+        .authority
+        .insert_session_trust(session.clone(), root.clone(), TrustScope::Session);
 
     // 1. Auto-permitted workspace write (no dialog opened): must report "without asking".
     let write = manager
