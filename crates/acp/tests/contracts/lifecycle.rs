@@ -665,6 +665,17 @@ async fn acp_sequence_s2_send_now_cancel_followed_immediately_by_prompt() -> Tes
             .await?;
         tokio::time::timeout(DEFAULT_IO_TIMEOUT, turn_started.notified()).await?;
 
+        // E0(e): this prompt precedes cancel on the wire and must never reach the runtime.
+        let queued_id = client
+            .send_request_raw(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "obsolete queued prompt"}]
+                }),
+            )
+            .await?;
+
         // "Send now": cancel Turn 1 and immediately dispatch Turn 2 before Turn 1 drains.
         client
             .send_notification("session/cancel", json!({ "sessionId": session_id }))
@@ -679,12 +690,14 @@ async fn acp_sequence_s2_send_now_cancel_followed_immediately_by_prompt() -> Tes
             )
             .await?;
 
-        // Allow Turn 2 to run without blocking once Turn 1 releases its slot.
+        // Keep Turn 1 draining until the reader has processed cancellation.
+        let (queued, _) = client
+            .read_until_response(queued_id, DEFAULT_IO_TIMEOUT)
+            .await?;
+        assert_eq!(queued["result"]["stopReason"], "cancelled", "{queued}");
         codex.set_block_until_released(false);
-        tokio::time::sleep(Duration::from_millis(40)).await;
         codex.release_cancelled_turn();
 
-        // Collect both Turn 1 (cancelled) and Turn 2 (end_turn) responses cleanly.
         let mut resp1 = None;
         let mut resp2 = None;
         while resp1.is_none() || resp2.is_none() {

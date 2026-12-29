@@ -2095,3 +2095,60 @@ async fn audit_unavailable_distinguishes_auto_allowed_writes_from_prompted_escal
     assert!(out_rx.try_recv().is_err());
     Ok(())
 }
+
+// E0(a): invert both effect assertions in E1 when the ticket is revalidated.
+// This characterizes the sandbox sinks with the manager-level hot revocation.
+// When E1 inverts it, also cover the revocation issued by the ACP server and
+// the write delegated to the client through `fs/write_text_file`.
+#[tokio::test]
+async fn e0_hot_revocation_after_allow_still_reaches_both_sandbox_operations()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let sid = SessionId::new("revoked")?;
+    let runtime = RuntimeId::new("codex")?;
+    let (mut manager, _out) = test_manager(
+        AsyncSqliteStore::open_in_memory().await?,
+        SharedRedactor::default(),
+        ProtectedCredentialRoots::default(),
+        PermissionsConfig::default(),
+    );
+    manager.revoke_after_authorization = true;
+    manager
+        .record_session_trust_for_test(sid.clone(), root.clone(), TrustScope::Session)
+        .await;
+    manager
+        .write_file(
+            sid.clone(),
+            root.clone(),
+            runtime.clone(),
+            "marker".into(),
+            "written".into(),
+        )
+        .await?;
+    assert_eq!(manager.effective_trust(&sid, &root).await?, None);
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("marker"))?,
+        "written"
+    );
+
+    manager
+        .record_session_trust_for_test(sid.clone(), root.clone(), TrustScope::Session)
+        .await;
+    let result = manager
+        .run_command(
+            sid.clone(),
+            root.clone(),
+            runtime,
+            // `cargo check` is classified as an allowed build command, so it
+            // needs no dialog, and `cargo` is always on PATH under `cargo test`.
+            "cargo".into(),
+            vec!["check".into(), "--help".into()],
+            None,
+        )
+        .await?;
+    assert_eq!(manager.effective_trust(&sid, &root).await?, None);
+    assert_eq!(result.exit_code, Some(0), "{result:?}");
+    assert!(result.output.contains("cargo check"), "{result:?}");
+    Ok(())
+}

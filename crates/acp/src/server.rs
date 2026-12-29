@@ -235,6 +235,12 @@ impl AcpServer {
         Ok(())
     }
 
+    /// Runs the same cancellation handler as the ACP reader for a single test session.
+    #[cfg(test)]
+    pub(crate) async fn cancel_session_for_test(&self, id: &kat0_nexus_core::session::SessionId) {
+        config_and_cancel::cancel_session(&self.state, std::slice::from_ref(id)).await;
+    }
+
     #[cfg(test)]
     pub(crate) fn state(&self) -> &Arc<ServerState> {
         &self.state

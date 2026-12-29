@@ -24,3 +24,77 @@ Una operación lenta retrasa las solicitudes ordinarias que llegaron después y 
 - **Correlación y cancelación saliente:** cada RPC saliente pasa por una única correlación en `OutboundClientRpc`. El plazo cubre también la espera por espacio en la cola de salida. Si se abandona una solicitud encolada y pendiente, se emite `$/cancel_request` por esa misma cola y se descartan las respuestas tardías. El descarte del futuro usa un envío síncrono sin espera (`try_send`) cuando la conexión aún admite salida. El texto de error JSON-RPC devuelto por el cliente se descarta en el ingreso (solo se conserva el código numérico) para no propagar cadenas no confiables a avisos ni logs.
 - **Ciclo de vida de permisos y reconstrucción:** los permisos interactivos se acotan a 64 por sesión. La cancelación (`session/cancel`, revocación en caliente y cierre de sesión) invalida sus decisiones antes de esperar al runtime o al almacenamiento. Las tarjetas sintéticas (`ws-escalate-*`, `ws-trust-*`, `mcp-call-*`) representan exclusivamente el acto de aprobación —no la ejecución posterior de la herramienta— y reciben un cierre terminal independiente (`status: completed` con título `"Permission granted"` al autorizar, o `status: failed` al rechazar/cancelar/fallar). Un intento que presentó un diálogo de permiso queda excluido de la reconstrucción automática (Regla 15).
 - **Orden de revocación y auditoría:** en la revocación en caliente, el servidor invalida las esperas y las sesiones nativas activas bajo el lock de sesiones; la revocación en SQLite y el cierre de los adaptadores se ejecutan después de liberar ese lock. Las escrituras de confianza se serializan con la revocación de confianza, y los grants del broker se protegen mediante generación y el lock compartido entre gestor y broker. Una decisión de confianza persistente ya admitida por el worker de SQLite pertenece al workspace: cerrar la sesión cancela el turno y conserva esa decisión, mientras que revocar el workspace invalida la confianza persistente. En `permission_audit`, `escalation` y `escalation_session` registran la opción elegida por el usuario antes de aplicar los controles finales; una cancelación o validación posterior todavía puede denegar la operación.
+
+## Actualización (2026-12-29 · E0, despacho por sesión previsto en E4 para v0.7.0)
+
+La [arquitectura objetivo](../diagrams/01-arquitectura-objetivo.md) conserva
+el lector libre y la cola de salida `OUTBOUND_QUEUE_CAPACITY = 128`. Esta tabla normativa clasifica primero
+por tipo de trama y cubre los 13 métodos de petición.
+
+| Trama | Métodos | Destino |
+|---|---|---|
+| Petición global | `initialize`, `auth/status`, `session/list`, `session/new`, `session/load`, `session/resume`, `session/fork`, `_nexus/subagent/spawn` y desconocidos (ERR_METHOD_NOT_FOUND) | GQ, incluso con sessionId |
+| Petición de sesión | `session/prompt`, `session/set_title`, `session/set_config_option`, `session/set_mode`, `session/close` | SessionRegistry → FIFO de sesión (SQ) |
+| Notificación de control | `session/cancel`, `_nexus/workspace/revoke`, alias obsoleto `nexus/workspace/revoke` | Directa, sin cola ni respuesta -32000 |
+| Respuesta | Todas | OutboundClientRpc |
+
+GQ conserva las 32 posiciones del despacho vigente. Cada SQ tiene 8 para
+absorber ráfagas de cambios y prompts limitando la suma a 4096 posiciones.
+Son constantes internas. El lector usa `try_send` y responde -32000 por
+saturación de la cola afectada. Se preserva `MAX_PROMPT_TASKS = 128` por
+conexión para acotar el trabajo conjunto. Cada consumidor pasa la barrera
+del lock `revocation` antes de cada petición y espera el registro del prompt
+antes de avanzar. El control conserva ese lock. El registro entrega el estado
+de sesión sin retener su mutex durante esperas. El cierre respeta la FIFO,
+recoge descendientes y es idempotente si el id ya salió. En EOF se detiene
+la admisión y se recogen todos los consumidores dentro del plazo de drenaje.
+
+### P-8 · B aceptada
+
+Hoy `SessionSlots` limita a 512 sesiones nativas por adaptador. En ACP se
+fija `MAX_LOGICAL_SESSIONS = 512` en SessionRegistry, para acotar colas y
+consumidores incluso sin runtime. Un único método cubre new y load en
+session_handlers, resume y fork en session_lifecycle y spawn en subagents.
+Los subagentes cuentan. Load y resume de ids registrados no gastan cupo.
+La comprobación de vacante y la reserva comparten sección crítica. Una guarda
+RAII libera reservas fallidas y el cierre en cascada devuelve los cupos.
+Es una constante interna, sin clave en el TOML de configuración ni cambio de
+su versión. Se rechaza con `-32000 too many open sessions` antes de crear SQ
+o consumidor, escribir en SQLite o abrir sesión nativa. Se anunciará en
+CHANGELOG de v0.7.0.
+
+Se descartan A (crecimiento ilimitado), C (versionar TOML para una cota interna),
+D (SessionSlots solo cubre sesiones nativas) y E (expulsar inactivas pierde estado).
+
+### Cancelación y P-7 · C aceptada
+
+El árbol parte de la conexión, sigue por sesión y sesiones de subagentes,
+turno y operación. Cancel y revocación en caliente cancelan los turnos activos
+y encolados en ese instante en la sesión y descendientes. «Send now» recibe
+un turno nuevo. Solo close, baja y EOF cancelan la sesión. El token de turno
+sustituye al watch en el contexto de terminal, en el veto a `may_replay`
+junto a actividad, entrega y `attempt.prompted()`, y como token ya cancelado
+cuando falta turno activo.
+
+Hoy `BrokerSessionBinding::revoked` es raíz. ACP entregará el token de sesión
+para crear su hijo. El binding se cancela al cerrar, en EOF o por revocación
+explícita de raíz mediante `revoke_workspace_hot`. Cancelar un turno conserva
+el bearer HTTP. En E2 PermissionAuthority implementará `ToolEventRecorder`
+sin cambiar aún el contrato. En E4 `resolve_turn` entregará en un tipo de MCP
+el contexto `McpTurnContext` intacto (PartialEq, Eq) y el `child_token()` del
+turno. Solo `execute_target_tool` añade esa rama a `race_with_cancellation`,
+conservando binding, request_ct y http_cancel_ct. La elicitación tardía
+deberá descartarse tras cancelar o cerrar.
+
+Ya hoy `AcpMcpEventRecorder::resolve_turn` deniega y audita
+`mcp_call_without_session_identity` y `mcp_call_without_active_turn`.
+`revalidate_and_commit_approval` vuelve a resolver tras la aprobación humana
+y usará el token vigente. Se conserva esta regla en la autoridad ACP.
+En mcp-bridge STDIO, NoopToolEventRecorder devuelve None y DenyOnAskPermissionGate
+opera sin rama de turno. También se excluyen PROGRESSIVE_SEARCH_TOOL
+(nexus_search_tools), PROGRESSIVE_DESCRIBE_TOOL (nexus_describe_tool),
+SESSION_RECALL_TOOL (session_recall) y RESOLVE_PAYLOAD_REF_TOOL (resolve_payload_ref).
+
+Se descartan A (PermissionGate exigiría tokio-util en core), B (trait propio
+duplica cancelación) y D (injections_for_session sobrevive al turno).
+Se preservan core/Cargo.toml y la independencia de mcp respecto de acp.
