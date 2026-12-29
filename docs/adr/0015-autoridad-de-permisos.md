@@ -20,8 +20,9 @@ v0.5.2 en E1. En E0 se conserva el comportamiento observado.
 Cada operación mediada abre un ticket con id único, clase, huella (sesión,
 runtime, raíz efectiva canónica y `OperationKind` canónico), épocas de raíz,
 sesión e intento y, desde E3, la secuencia de [ADR-0016](0016-revocacion-entre-procesos.md).
-Cambiar la huella invalida la autorización. La generación de `SessionGrants`
-y su anillo de 64 revocaciones representan las dos primeras épocas. Se revisan
+Cambiar la huella invalida la autorización. La generación y el anillo de 64
+revocaciones de `RevocationHistory` (core), que `SessionGrants` usa desde E2,
+representan las dos primeras épocas. Se revisan
 los cambios desde la decisión. Si se pierde historial se deniega, incluso si
 las últimas 64 entradas son ajenas. La cancelación de `PermissionAttempt`
 representa la época de intento.
@@ -36,10 +37,15 @@ representa la época de intento.
 Los demás estados son terminales. Se rechaza cualquier transición ajena a
 la tabla. Se reutilizan `MAX_PENDING_PERMISSIONS_PER_SESSION` (64, limita
 memoria y diálogos por sesión) y `MAX_INTERACTIVE_APPROVAL_WAIT` (8 h, permite
-espera humana finita). Al agotar cupo se deniega sin encolar.
+espera humana finita), definidas una sola vez en core e importadas por ACP.
+Al agotar cupo se deniega sin encolar.
 
 `PolicyCore` en core es puro, recibe tiempo y hechos explícitos y decide
-transiciones sin E/S. `PermissionAuthority` en ACP coordina el almacén único
+transiciones sin E/S. Sus transiciones son públicas, pero no verifica quién
+las invoca: solo `PermissionAuthority` puede abrir tickets y admitirlos.
+Runtimes, MCP y mcp-bridge obtienen permisos únicamente a través de
+`PermissionGate`. Cada PR estructural lo comprueba con `who_calls` sobre
+`PolicyCore::open` y los métodos `admit_*`. `PermissionAuthority` en ACP coordina el almacén único
 de grants de sesión, incluido MCP por identidad. Solo retiene su
 `std::sync::Mutex` durante cambios síncronos, nunca a través de un `.await`,
 lo que vigila `clippy::await_holding_lock`. Entre secciones críticas revalida el ticket. Mantiene el
@@ -57,7 +63,9 @@ sin requerir acceso de escritura a grants.
 Solo al consumir el ticket se emite un `ExecutionPermit<K>` de construcción
 restringida, sin Clone ni Copy y con clases selladas FsWrite, Command y McpCall.
 Se consume por valor al ejecutar en kat0-nexus o al responder a la aprobación
-nativa. FilesystemRead conserva ticket auditable sin clase propia. Ningún
+nativa. FilesystemRead y NetworkAccess conservan ticket auditable sin clase
+propia: la lectura no tiene efectos, y kat0-nexus nunca ejecuta el acceso de
+red, que solo realiza el runtime tras la aprobación nativa. Ningún
 permiso amplía las capacidades del runtime, SO o MCP.
 
 ## Consecuencias

@@ -22,7 +22,11 @@ pub(crate) fn core_to_rpc(err: &CoreError, redactor: &SharedRedactor) -> JsonRpc
         | CoreError::InvalidConfig(_)
         | CoreError::InvalidPath(_)
         | CoreError::BudgetExceeded { .. } => JsonRpcError::new(ERR_INVALID_PARAMS, safe_message),
-        CoreError::PermissionDenied(_) => JsonRpcError::new(ERR_PERMISSION_DENIED, safe_message),
+        CoreError::PermissionDenied(_)
+        | CoreError::StaleRejected(_)
+        | CoreError::CancelledAfterCommit(_)
+        | CoreError::RevokedRemote(_)
+        | CoreError::AuditUnavailable(_) => JsonRpcError::new(ERR_PERMISSION_DENIED, safe_message),
         CoreError::Storage(_)
         | CoreError::StorageCause { .. }
         | CoreError::Compression(_)
@@ -103,6 +107,17 @@ mod tests {
         );
         assert_eq!(denied.code, ERR_PERMISSION_DENIED);
         assert!(!denied.message.contains("SECRET_TOKEN_987654321"));
+
+        for permission_err in [
+            CoreError::StaleRejected("stale SECRET_TOKEN_987654321".to_owned()),
+            CoreError::CancelledAfterCommit("cancelled SECRET_TOKEN_987654321".to_owned()),
+            CoreError::RevokedRemote("remote SECRET_TOKEN_987654321".to_owned()),
+            CoreError::AuditUnavailable("audit SECRET_TOKEN_987654321".to_owned()),
+        ] {
+            let mapped = core_to_rpc(&permission_err, &redactor);
+            assert_eq!(mapped.code, ERR_PERMISSION_DENIED);
+            assert!(!mapped.message.contains("SECRET_TOKEN_987654321"));
+        }
 
         let storage = core_to_rpc(
             &CoreError::storage(

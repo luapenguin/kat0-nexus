@@ -28,6 +28,23 @@ pub enum CoreError {
     #[error("permission denied: {0}")]
     PermissionDenied(String),
 
+    /// Conditional admission rejected the operation because a revocation or
+    /// `Deny` policy was recorded after the ticket opened.
+    #[error("permission rejected as stale: {0}")]
+    StaleRejected(String),
+
+    /// Cancellation was observed after the admission transaction committed.
+    #[error("permission cancelled after commit: {0}")]
+    CancelledAfterCommit(String),
+
+    /// A pending ticket was invalidated by a revocation from another process.
+    #[error("permission revoked remotely: {0}")]
+    RevokedRemote(String),
+
+    /// Mandatory permission audit persistence failed (fail-closed).
+    #[error("permission audit unavailable: {0}")]
+    AuditUnavailable(String),
+
     /// Context or message size exceeded configured limits.
     #[error("budget exceeded: requested {requested} > limit {limit}")]
     BudgetExceeded {

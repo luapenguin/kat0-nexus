@@ -12,7 +12,7 @@ use agent_client_protocol::v1::schema::{
     ToolCallUpdate, ToolCallUpdateFields,
 };
 use kat0_nexus_core::jsonrpc::build_notification;
-use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, MAX_PENDING_PERMISSIONS_PER_SESSION};
 use kat0_nexus_core::runtime::{BoxFuture, HumanWaitObserver};
 use kat0_nexus_core::session::SessionId;
 use kat0_nexus_core::timeouts::{HumanWaitTracker, MAX_INTERACTIVE_APPROVAL_WAIT};
@@ -22,7 +22,6 @@ use tokio::time::Instant;
 
 use crate::outbound_rpc::{OutboundClientRpc, OutboundRpcError};
 
-const MAX_PENDING_PERMISSIONS_PER_SESSION: usize = 64;
 /// Upper bound on waiting for room in the outbound queue before failing fast.
 const PERMISSION_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(30);
 
