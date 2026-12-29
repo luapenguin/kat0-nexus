@@ -85,11 +85,12 @@ nativa. La admisión precede a todos los sumideros, incluido el delegado de
 sistema de archivos del cliente ACP: si el cliente declina, el permiso vuelve
 al llamador, que revalida las épocas antes de usar el sandbox. En ACP, el
 rasgo privado `AdmitClass` asocia cada clase a su admisión en `PolicyCore`.
-`private::Sealed` es público solo para sellar `PermitClass` y, por diseño, no
-tiene usos fuera de core. FilesystemRead y NetworkAccess conservan ticket auditable sin clase
-propia: la lectura no tiene efectos, y kat0-nexus nunca ejecuta el acceso de
-red, que solo realiza el runtime tras la aprobación nativa. Ningún
-permiso amplía las capacidades del runtime, SO o MCP.
+`private::Sealed` es `pub(crate)`: sella `PermitClass` sin exportarse, y el
+lint `private_bounds` se acepta con `#[expect]` y su motivo, de modo que no
+añade hallazgos a `dead_pub_report`. FilesystemRead y NetworkAccess conservan
+ticket auditable sin clase propia: la lectura no tiene efectos, y kat0-nexus
+nunca ejecuta el acceso de red, que solo realiza el runtime tras la aprobación
+nativa. Ningún permiso amplía las capacidades del runtime, SO o MCP.
 
 ## Consecuencias
 
