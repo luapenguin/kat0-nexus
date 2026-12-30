@@ -141,7 +141,7 @@ impl WorkspacePermissionManager {
         root: &CanonicalWorkspaceRoot,
         runtime_id: &RuntimeId,
     ) -> Result<Option<TrustScope>, AuthorizationHalt> {
-        let opened_seq = self.store.revocation_sequence().await?;
+        let opened_seq = self.authority.ticket_revocation_sequence().await?;
         if let Some(existing) = self.effective_trust(session_id, root).await? {
             return Ok(Some(existing));
         }
