@@ -11,7 +11,7 @@ use kat0_nexus_core::config::NexusConfig;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::jsonrpc::ERR_INVALID_PARAMS;
 use kat0_nexus_core::mcp::McpServerInjection;
-use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, GateRequest, NativeSandboxPolicy};
 use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
 use kat0_nexus_core::runtime::{
     BoxFuture, ModelDescriptor, NativeSessionHandle, PromptInput, ReasoningOption, RuntimeAdapter,
@@ -941,28 +941,33 @@ async fn native_mode_selector_syncs_switches_across_runtimes_supports_set_mode_a
                 if let Some((sid, ws, Some(mediator))) = decisions {
                     // Even under permissive native `auto` mode, kat0-nexus's permission
                     // intersection MUST still deny `sudo` / personal credentials.
-                    let sudo_decision = mediator
-                        .authorize_operation(
-                            sid.clone(),
-                            ws.clone(),
-                            rt.clone(),
-                            OperationKind::TerminalCommand {
+                    let gate = mediator
+                        .permission_gate()
+                        .ok_or_else(|| CoreError::Runtime("missing permission gate".to_owned()))?;
+                    let sudo_decision = gate
+                        .authorize_decision(GateRequest {
+                            session_id: &sid,
+                            workspace_root: &ws,
+                            runtime_id: &rt,
+                            operation: &OperationKind::TerminalCommand {
                                 command: "sudo".to_owned(),
                                 args: vec!["id".to_owned()],
                             },
-                            PermissionDecision::Allow,
-                        )
+                            runtime_decision: PermissionDecision::Allow,
+                            tool_call_id: None,
+                        })
                         .await?;
-                    let cred_decision = mediator
-                        .authorize_operation(
-                            sid,
-                            ws,
-                            rt,
-                            OperationKind::FilesystemRead {
+                    let cred_decision = gate
+                        .authorize_decision(GateRequest {
+                            session_id: &sid,
+                            workspace_root: &ws,
+                            runtime_id: &rt,
+                            operation: &OperationKind::FilesystemRead {
                                 path: "/home/user/.ssh/id_rsa".to_owned(),
                             },
-                            PermissionDecision::Allow,
-                        )
+                            runtime_decision: PermissionDecision::Allow,
+                            tool_call_id: None,
+                        })
                         .await?;
                     if let Ok(mut guard) = self.observed_policy_decisions.lock() {
                         guard.push(sudo_decision);

@@ -75,9 +75,9 @@ id del ticket y nunca relajan la decisión. Una admisión obsoleta devuelve
 `PermissionGate` en core limita el contrato compartido por runtimes, MCP y
 mcp-bridge a autorización, admisión y emisión. `RuntimeHostMediator` delega
 esa parte y conserva read_file, write_file, run_command y broker_message fuera
-de la interfaz MCP. En el broker, `McpCallGate` sustituye a
-`McpPermissionPrompter` como adaptador transitorio de E2 a E3 alrededor de un
-`PermissionGate`: en ACP lo implementa `AcpMcpGate` y el puente STDIO usa
+de la interfaz MCP. En el broker, `McpCallGate` expone el `PermissionGate`
+y los callbacks de diálogo y confirmación de grants que siguen vigentes
+hasta E3. En ACP lo implementa `AcpMcpGate` y el puente STDIO usa
 `DenyOnAskPermissionGate`. `SessionRecallStore` se inyecta como un rol
 independiente para consultar contexto sin requerir acceso de escritura a grants.
 
@@ -122,9 +122,8 @@ El constructor de la respuesta afirmativa recibe la aprobación por valor y es
 el que la consume; Claude solo responde sin permiso a llamadas del broker de
 sesión, que admite cada llamada por sí mismo. Si una aprobación agrupa varias
 operaciones, una denegación descarta sin usar los permisos ya admitidos, que
-quedan auditados. `RuntimeHostMediator::authorize_operation` devuelve solo una
-decisión y queda como API de transición para tests: los adaptadores no lo
-usan, y el PR de limpieza lo retira.
+quedan auditados. Las pruebas consultan directamente el gate, con el mismo
+contrato de autorización que usa el código de producción.
 
 ## Consecuencias
 

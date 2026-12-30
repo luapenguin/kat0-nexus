@@ -2,6 +2,7 @@
 
 use kat0_nexus_core::config::NexusConfig;
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, TrustScope};
+use kat0_nexus_core::permissions::{GateRequest, PermissionGate};
 use kat0_nexus_core::redaction::{SecretRedactor, WireTracer};
 use kat0_nexus_core::runtime::NativeSessionHandle;
 use kat0_nexus_core::session::{RuntimeId, TurnId};
@@ -182,7 +183,14 @@ async fn workspace_revocation_invalidates_policy_before_queued_requests_run() ->
         }
     })
     .await?;
-    assert!(server.state.store.get_workspace_trust(cwd).await?.is_none());
+    assert!(
+        server
+            .state
+            .store
+            .get_workspace_trust(cwd.clone())
+            .await?
+            .is_none()
+    );
     drop(catalog);
     assert_eq!(receive(&mut lines).await?["id"], 1);
     loop {
@@ -282,7 +290,6 @@ async fn client_replies_bypass_blocked_dispatch_and_eof_releases_waiters() -> Te
 async fn server_cancel_session_wakes_parent_and_subagent_permissions_with_cleanup() -> TestResult<()>
 {
     use kat0_nexus_core::permissions::{OperationKind, PermissionDecision, WorkspaceRootSet};
-    use kat0_nexus_core::runtime::RuntimeHostMediator;
 
     let server = make_server().await?;
     let temp = tempfile::tempdir()?;
@@ -342,26 +349,26 @@ async fn server_cancel_session_wakes_parent_and_subagent_permissions_with_cleanu
             .await;
     });
 
-    let parent_auth = services.permission_manager.authorize_operation(
-        parent_id.clone(),
-        cwd.clone(),
-        runtime_id.clone(),
-        OperationKind::TerminalCommand {
-            command: "git".to_owned(),
-            args: vec!["push".to_owned()],
-        },
-        PermissionDecision::Allow,
-    );
-    let child_auth = services.permission_manager.authorize_operation(
-        child_id.clone(),
-        cwd.clone(),
-        runtime_id,
-        OperationKind::TerminalCommand {
-            command: "git".to_owned(),
-            args: vec!["push".to_owned()],
-        },
-        PermissionDecision::Allow,
-    );
+    let operation = OperationKind::TerminalCommand {
+        command: "git".to_owned(),
+        args: vec!["push".to_owned()],
+    };
+    let parent_auth = services.permission_manager.authorize_decision(GateRequest {
+        session_id: &parent_id,
+        workspace_root: &cwd,
+        runtime_id: &runtime_id,
+        operation: &operation,
+        runtime_decision: PermissionDecision::Allow,
+        tool_call_id: None,
+    });
+    let child_auth = services.permission_manager.authorize_decision(GateRequest {
+        session_id: &child_id,
+        workspace_root: &cwd,
+        runtime_id: &runtime_id,
+        operation: &operation,
+        runtime_decision: PermissionDecision::Allow,
+        tool_call_id: None,
+    });
     tokio::pin!(parent_auth);
     tokio::pin!(child_auth);
 
@@ -419,7 +426,6 @@ async fn server_cancel_session_wakes_parent_and_subagent_permissions_with_cleanu
 #[tokio::test]
 async fn server_revoke_workspace_hot_wakes_pending_permission_with_cleanup() -> TestResult<()> {
     use kat0_nexus_core::permissions::{OperationKind, PermissionDecision, WorkspaceRootSet};
-    use kat0_nexus_core::runtime::RuntimeHostMediator;
 
     let server = make_server().await?;
     let temp = tempfile::tempdir()?;
@@ -468,16 +474,18 @@ async fn server_revoke_workspace_hot_wakes_pending_permission_with_cleanup() -> 
             .await;
     });
 
-    let auth = services.permission_manager.authorize_operation(
-        session_id.clone(),
-        cwd.clone(),
-        runtime_id,
-        OperationKind::TerminalCommand {
-            command: "git".to_owned(),
-            args: vec!["push".to_owned()],
-        },
-        PermissionDecision::Allow,
-    );
+    let operation = OperationKind::TerminalCommand {
+        command: "git".to_owned(),
+        args: vec!["push".to_owned()],
+    };
+    let auth = services.permission_manager.authorize_decision(GateRequest {
+        session_id: &session_id,
+        workspace_root: &cwd,
+        runtime_id: &runtime_id,
+        operation: &operation,
+        runtime_decision: PermissionDecision::Allow,
+        tool_call_id: None,
+    });
     tokio::pin!(auth);
     let req = tokio::select! {
         frame = out_rx.recv() => frame.ok_or("missing permission request")?,
@@ -513,7 +521,14 @@ async fn server_revoke_workspace_hot_wakes_pending_permission_with_cleanup() -> 
     assert!(saw_failed_card, "expected failed synthetic card update");
     assert_eq!(rpc.pending_len(), 0);
     assert_eq!(rpc.permissions.total_pending_count(), 0);
-    assert!(server.state.store.get_workspace_trust(cwd).await?.is_none());
+    assert!(
+        server
+            .state
+            .store
+            .get_workspace_trust(cwd.clone())
+            .await?
+            .is_none()
+    );
 
     client.shutdown().await?;
     tokio::time::timeout(Duration::from_secs(2), dispatch).await??;
