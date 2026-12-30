@@ -16,6 +16,9 @@ mod registry;
 mod sandbox;
 mod supervisor;
 mod tasks;
+#[cfg(test)]
+#[path = "../tests/support/permission_gate.rs"]
+mod test_permission_gate;
 mod workspace;
 
 pub use adapters::claude::settings_audit::{ClaudeSettingsAudit, audit_claude_settings};

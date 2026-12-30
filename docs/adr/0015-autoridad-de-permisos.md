@@ -112,6 +112,20 @@ ticket auditable sin clase propia: la lectura no tiene efectos, y kat0-nexus
 nunca ejecuta el acceso de red, que solo realiza el runtime tras la aprobación
 nativa. Ningún permiso amplía las capacidades del runtime, SO o MCP.
 
+En E2, los adaptadores de Codex, Agy y Claude responden a la aprobación nativa
+con `NativeApproval`, que pide el permiso a `permission_gate()`. Sin gate, con
+error, con Deny o si la huella del permiso no coincide con la petición en
+sesión, runtime u operación, la aprobación se deniega. Solo las escrituras
+omiten la raíz, porque pueden resolverse a una raíz adicional autorizada.
+FilesystemRead y NetworkAccess usan `authorize_decision` y no generan permiso.
+El constructor de la respuesta afirmativa recibe la aprobación por valor y es
+el que la consume; Claude solo responde sin permiso a llamadas del broker de
+sesión, que admite cada llamada por sí mismo. Si una aprobación agrupa varias
+operaciones, una denegación descarta sin usar los permisos ya admitidos, que
+quedan auditados. `RuntimeHostMediator::authorize_operation` devuelve solo una
+decisión y queda como API de transición para tests: los adaptadores no lo
+usan, y el PR de limpieza lo retira.
+
 ## Consecuencias
 
 La acción de `format_eval_audit_action` termina en `:ticket=<id>` sin argumentos

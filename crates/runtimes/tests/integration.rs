@@ -2,6 +2,9 @@
 
 //! Integration test harness for `kat0-nexus-runtimes`.
 
+#[path = "support/permission_gate.rs"]
+mod test_permission_gate;
+
 mod integration {
     pub(crate) mod adapters;
     #[cfg(unix)]

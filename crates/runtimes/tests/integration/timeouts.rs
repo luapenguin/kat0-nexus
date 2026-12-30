@@ -324,7 +324,7 @@ async fn three_runtimes_pause_turn_clocks_during_native_approval_and_timeout_whe
 
     use kat0_nexus_core::config::PermissionsConfig;
     use kat0_nexus_core::permissions::{
-        CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationKind, PermissionDecision,
+        CanonicalWorkspaceRoot, NativeSandboxPolicy, PermissionDecision,
     };
     use kat0_nexus_core::runtime::{
         BoxFuture, HumanWaitObserver, MediatedCommandOutput, PromptInput, RuntimeHostMediator,
@@ -391,14 +391,10 @@ async fn three_runtimes_pause_turn_clocks_during_native_approval_and_timeout_whe
         calls: AtomicUsize,
     }
 
-    impl RuntimeHostMediator for PausingMediator {
-        fn authorize_operation(
+    impl PausingMediator {
+        fn test_decision(
             &self,
-            _session_id: SessionId,
-            _workspace_root: CanonicalWorkspaceRoot,
-            _runtime_id: RuntimeId,
-            _operation: OperationKind,
-            _runtime_decision: PermissionDecision,
+            _request: kat0_nexus_core::permissions::GateRequest<'_>,
         ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>> {
             let observer = Arc::clone(&self.observer);
             let delay = self.delay;
@@ -410,7 +406,13 @@ async fn three_runtimes_pause_turn_clocks_during_native_approval_and_timeout_whe
                 Ok(PermissionDecision::Allow)
             })
         }
+    }
+    crate::test_permission_gate::test_permission_gate!(PausingMediator);
 
+    impl RuntimeHostMediator for PausingMediator {
+        fn permission_gate(&self) -> Option<&dyn kat0_nexus_core::permissions::PermissionGate> {
+            Some(self)
+        }
         fn read_file(
             &self,
             _session_id: SessionId,
