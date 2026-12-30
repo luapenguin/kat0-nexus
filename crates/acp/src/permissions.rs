@@ -78,7 +78,6 @@ pub(crate) struct WorkspacePermissionManager {
     client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
     client_fs: Option<Arc<dyn ClientFsDelegate>>,
     elicitation_broker: Arc<ElicitationBroker>,
-    trust_writes: tokio::sync::Mutex<()>,
     pub(crate) authority: Arc<PermissionAuthority>,
     /// Lets a test complete a real server revocation between approval and dispatch.
     #[cfg(test)]
@@ -182,7 +181,6 @@ impl WorkspacePermissionManager {
             client_capabilities,
             client_fs,
             elicitation_broker,
-            trust_writes: tokio::sync::Mutex::new(()),
             authority,
             #[cfg(test)]
             revoke_after_authorization: Default::default(),

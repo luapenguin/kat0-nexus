@@ -21,8 +21,8 @@ use kat0_nexus_core::runtime::BoxFuture;
 use kat0_nexus_core::session::SessionId;
 use kat0_nexus_core::traits::McpSessionIdentity;
 use kat0_nexus_mcp::{
-    McpApproval, McpApprovalCompletion, McpApprovalOutcome, McpApprovalRequest, McpCallGate,
-    qualified_tool_key,
+    McpApproval, McpApprovalCompletion, McpApprovalOutcome, McpApprovalRequest, McpCallAdmission,
+    McpCallGate, qualified_tool_key,
 };
 use serde_json::Value;
 
@@ -138,6 +138,13 @@ impl PermissionGate for AcpMcpGate {
 impl McpCallGate for AcpMcpGate {
     fn permission_gate(&self) -> &dyn PermissionGate {
         self
+    }
+
+    fn admit_tool<'a>(
+        &'a self,
+        admission: McpCallAdmission<'a>,
+    ) -> BoxFuture<'a, Result<Option<ExecutionPermit<McpCall>>, CoreError>> {
+        Box::pin(self.authority.admit_broker_tool(admission))
     }
 
     fn grant_generation(&self) -> u64 {

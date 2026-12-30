@@ -23,7 +23,6 @@ use rusqlite::Connection;
 
 use crate::migrations::apply_migrations;
 
-pub use self::admission::{AdmissionRequest, AdmissionResult, AdmissionTarget};
 use self::events_fts::{event_id_from_sql, event_id_to_sql, map_event_row};
 pub(crate) use self::sessions::WorkspaceScope;
 

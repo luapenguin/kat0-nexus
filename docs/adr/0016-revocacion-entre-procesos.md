@@ -60,7 +60,22 @@ y se comunica el error de persistencia.
    el grant persistente y se añade `cancelled_after_commit` aparte si es posible.
    Cancelada impide ejecutar e instalar grants de sesión. Solo con vigencia
    se instala AllowSession y se consume el ticket. No se espera al cliente
-   ni se realiza E/S externa dentro de la transacción.
+   ni se realiza E/S externa dentro de la transacción. El worker vuelve a
+   observar la cancelación tras confirmar, incluso si el transporte deja de
+   esperar la respuesta. ACP también comprueba la vigencia antes de entregar
+   el permiso o instalar un grant de sesión. La revocación local usa la
+   auditoría de `store` y las épocas en memoria sin un mutex asíncrono de
+   confianza. La propagación periódica entre ventanas corresponde a RC.
+5. En el broker MCP, un error de SQLite al leer N o al admitir deniega la
+   llamada, tanto en ACP como en el gate por defecto de `kat0-nexus mcp`, y
+   el cliente recibe un mensaje genérico sin detalles de almacenamiento. Los
+   métodos por defecto de `McpGrantStore` (`revocation_sequence` y
+   `admit_mcp_permission`) también fallan cerrados, de modo que un backend que
+   no los implemente nunca admite. Ambos gates auditan la llamada admitida
+   como `permission_evaluated:{runtime}:mcp:{server}/{tool}:ticket={id}`,
+   redactada antes de persistirse. Revocar grants MCP solo avanza la
+   secuencia y no rechaza una aprobación en curso. La rechaza un Deny vigente
+   o una revocación de la raíz o de sus ancestros.
 
 En core, `CanonicalWorkspaceRoot::ancestors_bounded(&self, max_depth: usize) -> Result<Vec<&str>, CoreError>`
 usa `Path::ancestors()`, incluyendo la propia ruta y contando `/` una sola

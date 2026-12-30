@@ -2,6 +2,7 @@
 
 use super::*;
 use kat0_nexus_core::mcp::McpToolGrant;
+use kat0_nexus_core::permissions::PermissionAuditRecord;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 

@@ -56,20 +56,18 @@ impl WorkspacePermissionManager {
             "deny_session" => (PermissionDecision::Deny, true),
             _ => (PermissionDecision::Deny, false),
         };
-        let audited = self
-            .record_escalation_audit(&req, decision, for_session)
-            .await;
+        if decision == PermissionDecision::Deny
+            && let Err(denial) = self
+                .record_escalation_audit(&req, decision, for_session)
+                .await
+        {
+            card.finish(false).await;
+            return Err(denial);
+        }
         if pending.is_cancelled() {
             card.finish(false).await;
             return Err(PolicyDenial::cancelled());
         }
-        let decision = match audited {
-            Ok(decision) => decision,
-            Err(denial) => {
-                card.finish(false).await;
-                return Err(denial);
-            }
-        };
         Ok(OperationDecision {
             decision,
             pending: Some(pending),
@@ -397,7 +395,7 @@ fn attach_unicode_warning(
 
 pub(super) struct OperationDecision<'a> {
     pub(super) decision: PermissionDecision,
-    pending: Option<PendingPermission<'a>>,
+    pub(super) pending: Option<PendingPermission<'a>>,
     card: Option<SyntheticCard<'a>>,
     pub(super) for_session: bool,
 }

@@ -124,13 +124,16 @@ async fn ticket_checks_identity_attempt_and_bounded_revocation_history() -> Test
     let elsewhere = CanonicalWorkspaceRoot::new("/other")?;
     let op = command("cargo");
     let _attempt = manager.begin_permission_attempt(&sid);
-    let ticket = manager.authority.open_ticket(
-        &sid,
-        root.clone(),
-        &runtime,
-        &op,
-        step_outputs::STEP_OUTPUT_RUNTIME,
-    )?;
+    let ticket = manager
+        .authority
+        .open_ticket(
+            &sid,
+            root.clone(),
+            &runtime,
+            &op,
+            step_outputs::STEP_OUTPUT_RUNTIME,
+        )
+        .await?;
     for (session, workspace, agent, operation) in [
         (&other, &root, &runtime, &op),
         (&sid, &elsewhere, &runtime, &op),
@@ -157,13 +160,16 @@ async fn ticket_checks_identity_attempt_and_bounded_revocation_history() -> Test
             .authority
             .is_ticket_current(&ticket, &sid, &root, &runtime, &op)
     );
-    let live = manager.authority.open_ticket(
-        &sid,
-        root.clone(),
-        &runtime,
-        &op,
-        step_outputs::STEP_OUTPUT_RUNTIME,
-    )?;
+    let live = manager
+        .authority
+        .open_ticket(
+            &sid,
+            root.clone(),
+            &runtime,
+            &op,
+            step_outputs::STEP_OUTPUT_RUNTIME,
+        )
+        .await?;
     manager.cancel_session_permissions(&sid);
     let _next = manager.begin_permission_attempt(&sid);
     assert!(
@@ -221,6 +227,11 @@ async fn allow_once_rechecks_revocation_even_without_a_session_grant() -> TestRe
         let decision = auth.await?;
         assert_eq!(decision, PermissionDecision::Deny);
         assert_eq!(rx.try_recv()?["params"]["update"]["status"], "failed");
+        assert!(
+            rx.try_recv()?
+                .to_string()
+                .contains("stale_permission_ticket")
+        );
     }
     Ok(())
 }
@@ -618,35 +629,89 @@ async fn unanswered_pending_tickets_close_as_revoked_expired_or_cancelled() -> T
     let runtime = RuntimeId::new("codex")?;
     let root = CanonicalWorkspaceRoot::new("/workspace")?;
     let op = command("cargo");
-    let open_pending = || -> Result<authority::AuthorityTicket, CoreError> {
-        let mut ticket = manager.authority.open_ticket(
-            &sid,
-            root.clone(),
-            &runtime,
-            &op,
-            step_outputs::STEP_OUTPUT_RUNTIME,
-        )?;
+    let open_pending = async || -> Result<authority::AuthorityTicket, CoreError> {
+        let mut ticket = manager
+            .authority
+            .open_ticket(
+                &sid,
+                root.clone(),
+                &runtime,
+                &op,
+                step_outputs::STEP_OUTPUT_RUNTIME,
+            )
+            .await?;
         manager
             .authority
             .apply_policy(&mut ticket, PermissionDecision::Ask);
         Ok(ticket)
     };
 
-    let mut cancelled = open_pending()?;
+    let mut cancelled = open_pending().await?;
     assert_eq!(cancelled.core.state(), TicketState::Pending);
     manager.authority.close_unanswered(&mut cancelled);
     assert_eq!(cancelled.core.state(), TicketState::Cancelled);
 
     // A revocation observed while the dialog was open prevails over cancellation.
-    let mut revoked = open_pending()?;
+    let mut revoked = open_pending().await?;
     manager.authority.revoke_workspace_grants(&root);
     manager.authority.close_unanswered(&mut revoked);
     assert_eq!(revoked.core.state(), TicketState::Revoked);
 
     // A dialog that reached the 8 h interactive cap expires instead.
-    let mut expired = open_pending()?;
+    let mut expired = open_pending().await?;
     tokio::time::advance(MAX_INTERACTIVE_APPROVAL_WAIT).await;
     manager.authority.close_unanswered(&mut expired);
     assert_eq!(expired.core.state(), TicketState::Expired);
+    Ok(())
+}
+
+// E3 criterion 12: an approved AllowSession ticket whose admission is
+// cancelled, rejected or not audited never reaches `Consumed`.
+#[tokio::test]
+async fn failed_admissions_close_approved_session_tickets_per_diagram_03() -> TestResult {
+    use kat0_nexus_core::permissions::{AdmissionResult, ApprovalScope, TicketState};
+
+    let (manager, _rx) = test_manager(
+        AsyncSqliteStore::open_in_memory().await?,
+        SharedRedactor::default(),
+        ProtectedCredentialRoots::default(),
+        PermissionsConfig::default(),
+    );
+    let sid = SessionId::new("failed-admission")?;
+    let runtime = RuntimeId::new("codex")?;
+    let root = CanonicalWorkspaceRoot::new("/workspace")?;
+    let op = command("cargo");
+    for (result, expected) in [
+        (
+            Some(AdmissionResult::CancelledAfterCommit),
+            TicketState::Cancelled,
+        ),
+        (
+            Some(AdmissionResult::CancelledBeforeCommit),
+            TicketState::Cancelled,
+        ),
+        (Some(AdmissionResult::StaleRejected), TicketState::Rejected),
+        (None, TicketState::AuditFailed),
+    ] {
+        let mut ticket = manager
+            .authority
+            .open_ticket(
+                &sid,
+                root.clone(),
+                &runtime,
+                &op,
+                step_outputs::STEP_OUTPUT_RUNTIME,
+            )
+            .await?;
+        manager
+            .authority
+            .apply_policy(&mut ticket, PermissionDecision::Ask);
+        manager
+            .authority
+            .approve_pending(&mut ticket, ApprovalScope::Session);
+        assert_eq!(ticket.core.state(), TicketState::Approved);
+        ticket.finish_failed_admission(result);
+        assert_eq!(ticket.core.state(), expected, "{result:?}");
+    }
     Ok(())
 }

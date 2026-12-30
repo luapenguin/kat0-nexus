@@ -455,32 +455,20 @@ async fn concurrent_revocation_discards_a_trust_choice_waiting_to_be_persisted()
         ProtectedCredentialRoots::default(),
         PermissionsConfig::default(),
     );
-    let blocked_write = manager.trust_writes.lock().await;
     let trust = manager.prompt_lazy_workspace_trust(&session, &root, &runtime);
     tokio::pin!(trust);
     let request = tokio::select! {
         frame = out_rx.recv() => frame.ok_or("missing trust request")?,
         result = &mut trust => return Err(format!("unexpected trust decision: {result:?}").into()),
     };
+    // A second writer revokes the workspace while the trust dialog is open.
+    let revoked = manager.store.revoke_workspace_trust(root.clone(), 10).await;
     manager.rpc.resolve_response(
         request["id"].clone(),
         Some(json!({"outcome":{"outcome":"selected","optionId":"trust_persistent"}})),
         None,
     );
-    tokio::select! {
-        biased;
-        result = &mut trust => return Err(format!("trust bypassed the write lock: {result:?}").into()),
-        () = std::future::ready(()) => {}
-    }
-    let revoke = manager.revoke_workspace_hot(&root);
-    tokio::pin!(revoke);
-    tokio::select! {
-        biased;
-        result = &mut revoke => return Err(format!("revocation bypassed the write lock: {result:?}").into()),
-        () = std::future::ready(()) => {}
-    }
-    drop(blocked_write);
-    let (trust, revoked) = tokio::join!(trust, revoke);
+    let trust = trust.await;
     assert!(trust.is_err());
     assert!(!revoked?);
     assert_eq!(manager.effective_trust(&session, &root).await?, None);
@@ -1913,6 +1901,78 @@ async fn concurrent_revocation_during_escalation_denies_and_closes_card_as_faile
     Ok(())
 }
 
+// E3 criterion 9: a revocation written only to SQLite, as another process
+// would, rejects prompted AllowOnce and AllowSession operations at admission.
+#[tokio::test]
+async fn sqlite_only_revocation_rejects_prompted_once_and_session_operations()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let mut cfg = PermissionsConfig::default();
+    cfg.terminal.test = PermissionDecision::Ask;
+    let (manager, mut out_rx) = test_manager(
+        AsyncSqliteStore::open_in_memory().await?,
+        SharedRedactor::default(),
+        ProtectedCredentialRoots::default(),
+        cfg,
+    );
+    let session = SessionId::new("cross-process-revoke")?;
+    let runtime = RuntimeId::new("test-runtime")?;
+    let operation = OperationKind::TerminalCommand {
+        command: "cargo".to_owned(),
+        args: vec!["test".to_owned()],
+    };
+    for choice in ["allow_once", "allow_session"] {
+        manager
+            .authority
+            .insert_session_trust(session.clone(), root.clone(), TrustScope::Session);
+        let auth = manager.authorize_decision(GateRequest {
+            session_id: &session,
+            workspace_root: &root,
+            runtime_id: &runtime,
+            operation: &operation,
+            runtime_decision: PermissionDecision::Allow,
+            tool_call_id: None,
+        });
+        tokio::pin!(auth);
+        let req = tokio::select! {
+            frame = out_rx.recv() => frame.ok_or("missing escalation request")?,
+            res = &mut auth => return Err(format!("unexpected completion: {res:?}").into()),
+        };
+        // Bypasses `revoke_workspace_hot`, so in-memory epochs stay current.
+        manager
+            .store
+            .revoke_workspace_trust(root.clone(), kat0_nexus_core::time::now_epoch_ms())
+            .await?;
+        manager.rpc.resolve_response(
+            req["id"].clone(),
+            Some(json!({"outcome":{"outcome":"selected","optionId":choice}})),
+            None,
+        );
+        assert_eq!(auth.await?, PermissionDecision::Deny, "{choice}");
+        assert_eq!(
+            manager.authority.lookup_grant(
+                &session,
+                &root,
+                &session_grants::GrantKey::CommandPrefix("cargo".to_owned(), "test".to_owned()),
+            ),
+            None,
+            "{choice} must not install a session grant"
+        );
+        while out_rx.try_recv().is_ok() {}
+    }
+    let stale = manager
+        .store
+        .list_permission_audit(Some(root.clone()), 32)
+        .await?
+        .into_iter()
+        .filter(|entry| entry.action.starts_with("stale_rejected:escalation"))
+        .count();
+    assert_eq!(stale, 2, "each rejected admission is audited once");
+    assert_eq!(manager.rpc.permissions.total_pending_count(), 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn dialog_level_65th_permission_denies_with_approval_failed_and_no_prompt()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -2136,5 +2196,47 @@ async fn audit_unavailable_distinguishes_auto_allowed_writes_from_prompted_escal
         "{prompted_notice}"
     );
     assert!(out_rx.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn lazy_workspace_denial_is_kept_locally_when_its_audit_fails()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("permissions.db");
+    let store = AsyncSqliteStore::open(&path).await?;
+    rusqlite::Connection::open(&path)?.execute_batch(
+        "CREATE TRIGGER reject_workspace_audit BEFORE INSERT ON permission_audit
+         BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END;",
+    )?;
+    let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let (manager, mut out_rx) = test_manager(
+        store,
+        SharedRedactor::default(),
+        ProtectedCredentialRoots::default(),
+        PermissionsConfig::default(),
+    );
+    let session = SessionId::new("deny-failed-audit")?;
+    let runtime = RuntimeId::new("codex")?;
+    let response = async {
+        let request = out_rx.recv().await.ok_or("missing trust request")?;
+        assert_eq!(request["method"], "session/request_permission");
+        manager.rpc.resolve_response(
+            request["id"].clone(),
+            Some(json!({"outcome":{"outcome":"selected","optionId":"deny_workspace"}})),
+            None,
+        );
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (trust, answered) = tokio::join!(
+        manager.prompt_lazy_workspace_trust(&session, &root, &runtime),
+        response
+    );
+    answered?;
+    assert!(matches!(trust, Ok(Some(TrustScope::Denied))));
+    assert_eq!(
+        manager.effective_trust(&session, &root).await?,
+        Some(TrustScope::Denied)
+    );
     Ok(())
 }

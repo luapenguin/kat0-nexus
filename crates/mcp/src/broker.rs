@@ -17,7 +17,7 @@ mod transport_tests;
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use kat0_nexus_core::config::{McpPermissions, PayloadLimits, ToolDiscoveryMode};
 use kat0_nexus_core::error::CoreError;
@@ -70,7 +70,7 @@ pub enum McpApprovalOutcome {
 
 /// Deferred liveness probe and terminal card closure for an MCP approval.
 pub struct McpApprovalCompletion<'a> {
-    is_live: Box<dyn Fn() -> bool + Send + Sync + 'a>,
+    is_live: Arc<dyn Fn() -> bool + Send + Sync>,
     finish: Box<dyn FnOnce(bool) -> BoxFuture<'a, bool> + Send + 'a>,
 }
 
@@ -79,11 +79,11 @@ impl<'a> McpApprovalCompletion<'a> {
     /// a terminal card closure callback.
     #[must_use]
     pub fn new(
-        is_live: impl Fn() -> bool + Send + Sync + 'a,
+        is_live: impl Fn() -> bool + Send + Sync + 'static,
         finish: impl FnOnce(bool) -> BoxFuture<'a, bool> + Send + 'a,
     ) -> Self {
         Self {
-            is_live: Box::new(is_live),
+            is_live: Arc::new(is_live),
             finish: Box::new(finish),
         }
     }
@@ -111,16 +111,120 @@ pub fn qualified_tool_key(server_name: &str, tool_name: &str) -> String {
     format!("{server_name}/{tool_name}")
 }
 
-/// Transitional MCP transport adapter around a [`PermissionGate`] (ADR-0015, E2).
-///
-/// The wrapped gate decides session grants (`authorize_decision`) and admits
-/// calls (`authorize_mcp_call`). Until E3 moves persisted grants and approval
-/// commits into the authority, this adapter also carries the interactive
-/// approval and the session-grant commit hooks used by the broker.
+/// Data bound to the broker call when it reaches conditional admission.
+pub struct McpCallAdmission<'a> {
+    /// Approved operation and its authorized identity.
+    pub request: kat0_nexus_core::permissions::GateRequest<'a>,
+    /// Persistence backend for a workspace-bound call.
+    pub store: Option<&'a dyn McpGrantStore>,
+    /// Revocation sequence captured before evaluation and any prompt.
+    pub opened_seq: u64,
+    /// Scope selected by the user, or one-time for an automatic allow.
+    pub scope: kat0_nexus_core::permissions::ApprovalScope,
+    /// Whether authorization followed a human approval dialog.
+    pub prompted: bool,
+    /// Exposed tool name used for legacy persisted denials.
+    pub legacy_tool: &'a str,
+    /// Liveness of the request, broker binding and any permission dialog.
+    pub cancelled: kat0_nexus_core::permissions::AdmissionCancellation,
+    /// Redactor applied to audit actions before they are persisted.
+    pub redactor: &'a SharedRedactor,
+}
+
+impl McpCallAdmission<'_> {
+    /// Builds the transactional request for the canonical upstream tool,
+    /// auditing it as `permission_evaluated:{runtime}:mcp:{server}/{tool}:ticket={id}`.
+    pub fn persistence_request(
+        &self,
+        ticket_id: &str,
+    ) -> Result<kat0_nexus_core::permissions::AdmissionRequest, CoreError> {
+        use kat0_nexus_core::permissions::{
+            AdmissionRequest, AdmissionTarget, OperationKind, PermissionAuditRecord,
+        };
+        let OperationKind::McpTool {
+            server_name,
+            tool_name,
+            ..
+        } = self.request.operation
+        else {
+            return Err(CoreError::PermissionDenied(
+                "expected an MCP tool operation".into(),
+            ));
+        };
+        let qualified_tool = qualified_tool_key(server_name, tool_name);
+        let action = format!(
+            "permission_evaluated:{}:mcp:{qualified_tool}:ticket={ticket_id}",
+            self.request.runtime_id
+        );
+        Ok(AdmissionRequest {
+            opened_seq: self.opened_seq,
+            scope: self.scope,
+            target: AdmissionTarget::Mcp {
+                qualified_tool,
+                legacy_tool: (!self.legacy_tool.is_empty()).then(|| self.legacy_tool.to_owned()),
+            },
+            audit: PermissionAuditRecord {
+                audit_id: None,
+                workspace_root: self.request.workspace_root.clone(),
+                action: self.redactor.redact(&action),
+                scope: PermissionDecision::Allow.as_str().to_owned(),
+                recorded_at_ms: kat0_nexus_core::time::now_epoch_ms(),
+            },
+        })
+    }
+}
+
+/// MCP transport adapter for permission dialogs, conditional admission and session grants.
 pub trait McpCallGate: Send + Sync {
     /// Gate that decides and admits the resolved operation and issues the
     /// execution permit.
     fn permission_gate(&self) -> &dyn PermissionGate;
+
+    /// Admits a call, atomically auditing and installing a durable grant when
+    /// a workspace backend is configured. ACP overrides this to track its ticket.
+    fn admit_tool<'a>(
+        &'a self,
+        admission: McpCallAdmission<'a>,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            Option<
+                kat0_nexus_core::permissions::ExecutionPermit<
+                    kat0_nexus_core::permissions::McpCall,
+                >,
+            >,
+            CoreError,
+        >,
+    > {
+        Box::pin(async move {
+            use kat0_nexus_core::permissions::AdmissionResult;
+            let permit = self
+                .permission_gate()
+                .authorize_mcp_call(admission.request.clone())
+                .await?;
+            if let (Some(permit), Some(store)) = (&permit, admission.store) {
+                let request = admission.persistence_request(permit.ticket_id())?;
+                match store
+                    .admit_mcp_permission(request, admission.cancelled)
+                    .await?
+                {
+                    AdmissionResult::Committed => {}
+                    AdmissionResult::StaleRejected => {
+                        return Err(CoreError::StaleRejected(
+                            "MCP policy denied or revoked the approval".into(),
+                        ));
+                    }
+                    AdmissionResult::CancelledBeforeCommit
+                    | AdmissionResult::CancelledAfterCommit => {
+                        return Err(CoreError::PermissionDenied(
+                            "MCP approval expired with its originating turn.".into(),
+                        ));
+                    }
+                }
+            }
+            Ok(permit)
+        })
+    }
 
     /// Snapshot the authority's session-grant epoch before evaluating a call.
     fn grant_generation(&self) -> u64 {
@@ -248,7 +352,6 @@ pub struct McpBrokerService {
     gate: Arc<dyn McpCallGate>,
     recorder: Arc<dyn ToolEventRecorder>,
     revoked: Arc<AtomicBool>,
-    workspace_generation: Arc<AtomicU64>,
     inflight_calls: Arc<tokio::sync::Semaphore>,
 }
 
@@ -284,16 +387,10 @@ impl McpBrokerService {
             gate,
             recorder,
             revoked: Arc::new(AtomicBool::new(false)),
-            workspace_generation: Arc::default(),
             inflight_calls: Arc::new(tokio::sync::Semaphore::new(
                 http_auth::MAX_BROKER_INFLIGHT_REQUESTS,
             )),
         }
-    }
-
-    pub(crate) fn with_workspace_generation(mut self, generation: Arc<AtomicU64>) -> Self {
-        self.workspace_generation = generation;
-        self
     }
 
     /// Immediately revokes this broker service instance so all subsequent tool

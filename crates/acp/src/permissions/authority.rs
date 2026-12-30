@@ -15,22 +15,25 @@ use std::time::Duration;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::mcp::format_untrusted_mcp_output;
 use kat0_nexus_core::permissions::{
-    AdmissionOutcome, ApprovalScope, CanonicalWorkspaceRoot, Command, ExecutionPermit, FsWrite,
-    GateRequest, McpCall, OperationCategory, OperationFingerprint, OperationKind,
-    PermissionAuditRecord, PermissionDecision, PermitClass, PolicyCore, SessionPermissionMode,
-    StepOutputScope, TicketState, TransitionError, TrustScope, WorkspaceRootSet,
+    AdmissionCancellation, AdmissionOutcome, AdmissionResult, ApprovalScope,
+    CanonicalWorkspaceRoot, Command, ExecutionPermit, FsWrite, GateRequest, McpCall,
+    OperationFingerprint, OperationKind, PermissionAuditRecord, PermissionDecision, PermitClass,
+    PolicyCore, SessionPermissionMode, StepOutputScope, TicketState, TransitionError, TrustScope,
+    WorkspaceRootSet,
 };
 use kat0_nexus_core::redaction::{REDACT_BLOCKING_THRESHOLD_BYTES, SharedRedactor};
 use kat0_nexus_core::runtime::BoxFuture;
 use kat0_nexus_core::session::{ContentHash, Criticality, EventKind, RuntimeId, SessionId};
 use kat0_nexus_core::time::now_epoch_ms;
 use kat0_nexus_core::traits::{McpSessionIdentity, McpTurnContext, NewSessionEvent};
-use kat0_nexus_mcp::{MAX_MCP_INLINE_BYTES, MAX_MCP_PREVIEW_BYTES, ToolEventRecorder};
+use kat0_nexus_mcp::{
+    MAX_MCP_INLINE_BYTES, MAX_MCP_PREVIEW_BYTES, McpCallAdmission, ToolEventRecorder,
+};
 use kat0_nexus_store::AsyncSqliteStore;
 use tokio::time::Instant;
 
 use super::denial::{AUDIT_UNAVAILABLE_CATEGORY, AUDIT_UNAVAILABLE_REASON, STALE_TICKET_CATEGORY};
-use super::mediation::{STALE_TICKET_REASON, requires_permission_audit};
+use super::mediation::STALE_TICKET_REASON;
 use super::pending::{Attempt, PendingPermission};
 use super::session_grants::{GrantKey, SessionGrants};
 use crate::outbound_rpc::OutboundClientRpc;
@@ -84,11 +87,6 @@ impl AdmitClass for McpCall {
         core.admit_mcp_call(outcome)
     }
 }
-
-/// `global_revocation_seq` recorded in acp tickets until E3 snapshots the
-/// SQLite cross-process sequence; meanwhile only the in-memory revocation ring
-/// of [`SessionGrants`] invalidates tickets.
-const UNTRACKED_GLOBAL_REVOCATION_SEQ: u64 = 0;
 
 /// Revocation epochs of a ticket, kept after admission consumes it so a sink
 /// that awaits a client (the ACP filesystem delegate) can revalidate them
@@ -155,6 +153,39 @@ impl AuthorityTicket {
 
     pub(super) fn operation(&self) -> &OperationKind {
         self.core.fingerprint().operation()
+    }
+
+    pub(super) fn cancellation_probe(
+        &self,
+        pending: Option<&PendingPermission<'_>>,
+        outer: Option<AdmissionCancellation>,
+    ) -> AdmissionCancellation {
+        let attempt = self.attempt.clone();
+        let pending = pending.map(PendingPermission::cancellation_signal);
+        Arc::new(move || {
+            attempt.as_deref().is_some_and(Attempt::is_cancelled)
+                || pending.as_ref().is_some_and(|signal| *signal.borrow())
+                || outer.as_ref().is_some_and(|probe| probe())
+        })
+    }
+
+    pub(super) fn finish_failed_admission(&mut self, result: Option<AdmissionResult>) {
+        let outcome = AdmissionOutcome {
+            mandatory_audit_failed: result.is_none(),
+            stale_or_denied: result == Some(AdmissionResult::StaleRejected),
+            cancelled_after_commit: matches!(
+                result,
+                Some(
+                    AdmissionResult::CancelledBeforeCommit | AdmissionResult::CancelledAfterCommit
+                )
+            ),
+            ..AdmissionOutcome::admitted()
+        };
+        let transition = self
+            .core
+            .begin_admission()
+            .and_then(|_| self.core.finish_admission(outcome));
+        log_transition(self, "finish_failed_admission", transition);
     }
 
     /// Snapshots the revocation epochs this ticket was opened and approved under.
@@ -260,13 +291,33 @@ impl PermissionAuthority {
     /// Opens a new [`AuthorityTicket`] backed by [`PolicyCore::open`],
     /// snapshotting the effective root, step outputs, revocation generation,
     /// and active runtime attempt in a single synchronous critical section.
-    pub(super) fn open_ticket(
+    pub(super) async fn open_ticket(
         &self,
         session_id: &SessionId,
         workspace_root: CanonicalWorkspaceRoot,
         runtime_id: &RuntimeId,
         operation: &OperationKind,
         step_output_runtime: &str,
+    ) -> Result<AuthorityTicket, CoreError> {
+        let opened_seq = self.store.revocation_sequence().await?;
+        self.open_ticket_at_sequence(
+            session_id,
+            workspace_root,
+            runtime_id,
+            operation,
+            step_output_runtime,
+            opened_seq,
+        )
+    }
+
+    fn open_ticket_at_sequence(
+        &self,
+        session_id: &SessionId,
+        workspace_root: CanonicalWorkspaceRoot,
+        runtime_id: &RuntimeId,
+        operation: &OperationKind,
+        step_output_runtime: &str,
+        opened_seq: u64,
     ) -> Result<AuthorityTicket, CoreError> {
         let attempt = self.rpc.permissions.current_attempt(session_id);
         let (effective_root, step_outputs, generation) = {
@@ -294,13 +345,7 @@ impl PermissionAuthority {
             effective_root,
             operation.clone(),
         );
-        let core = PolicyCore::open(
-            id,
-            fingerprint,
-            generation,
-            UNTRACKED_GLOBAL_REVOCATION_SEQ,
-            self.now_offset(),
-        );
+        let core = PolicyCore::open(id, fingerprint, generation, opened_seq, self.now_offset());
         Ok(AuthorityTicket {
             core,
             step_outputs,
@@ -647,14 +692,29 @@ impl PermissionAuthority {
         self.lock().session_grants.revoke_broker_session(session);
     }
 
-    /// Opens, audits and admits a broker MCP call the broker already decided
-    /// to allow. The evaluation audit precedes admission, as in mediation; a
-    /// missing mandatory audit or a stale ticket rejects the admission, which
-    /// is audited as a denial with the ticket id.
     pub(crate) async fn admit_broker_call(
         &self,
         request: GateRequest<'_>,
     ) -> Result<Option<ExecutionPermit<McpCall>>, CoreError> {
+        let opened_seq = self.store.revocation_sequence().await?;
+        self.admit_broker_tool(McpCallAdmission {
+            request,
+            store: Some(&self.store),
+            opened_seq,
+            scope: ApprovalScope::Once,
+            prompted: false,
+            legacy_tool: "",
+            cancelled: Arc::new(|| false),
+            redactor: &self.redactor,
+        })
+        .await
+    }
+
+    pub(crate) async fn admit_broker_tool(
+        &self,
+        admission: McpCallAdmission<'_>,
+    ) -> Result<Option<ExecutionPermit<McpCall>>, CoreError> {
+        let request = &admission.request;
         let OperationKind::McpTool {
             server_name,
             tool_name,
@@ -666,79 +726,104 @@ impl PermissionAuthority {
         if request.runtime_decision != PermissionDecision::Allow {
             return Ok(None);
         }
-        let mut ticket = self.open_ticket(
+        let mut ticket = self.open_ticket_at_sequence(
             request.session_id,
             request.workspace_root.clone(),
             request.runtime_id,
             request.operation,
             super::step_outputs::STEP_OUTPUT_RUNTIME,
+            admission.opened_seq,
         )?;
-        self.apply_policy(&mut ticket, PermissionDecision::Allow);
-        let ticket_id = ticket.id().to_owned();
-        let label = format!("{}:mcp:{server_name}/{tool_name}", request.runtime_id);
-        let audited = match self
-            .store
-            .record_permission_audit(PermissionAuditRecord {
-                audit_id: None,
-                workspace_root: request.workspace_root.clone(),
-                action: self
-                    .redactor
-                    .redact(&format!("permission_evaluated:{label}:ticket={ticket_id}")),
-                scope: PermissionDecision::Allow.as_str().to_owned(),
-                recorded_at_ms: now_epoch_ms(),
-            })
-            .await
-        {
-            Ok(_) => true,
-            Err(error) => {
-                tracing::warn!(
-                    "failed recording admitted MCP call: {}",
-                    self.redactor.redact(&error.to_string())
-                );
-                false
-            }
-        };
-        let audit_failed = !audited
-            && requires_permission_audit(request.operation, OperationCategory::McpToolCall);
-        let admitted = self
+        if admission.prompted {
+            // The registry already enforced the pending limit while the dialog was open.
+            ticket
+                .core
+                .apply_policy(PermissionDecision::Ask, 0)
+                .and_then(|_| ticket.core.approve(admission.scope))
+                .map_err(|err| CoreError::Runtime(err.to_string()))?;
+        } else {
+            self.apply_policy(&mut ticket, PermissionDecision::Allow);
+        }
+        ticket.grant = Some(GrantKey::BrokerMcpTool(kat0_nexus_mcp::qualified_tool_key(
+            server_name,
+            tool_name,
+        )));
+        let cancelled = ticket.cancellation_probe(None, Some(Arc::clone(&admission.cancelled)));
+        if cancelled() {
+            return Err(CoreError::PermissionDenied(
+                "MCP approval expired with its originating turn.".into(),
+            ));
+        }
+        let mut outcome = self
             .begin_admission(
                 &mut ticket,
                 request.session_id,
                 request.runtime_id,
                 request.operation,
             )
-            .and_then(|mut outcome| {
-                outcome.mandatory_audit_failed = audit_failed;
-                McpCall::admit(ticket.core, outcome)
-            });
-        let error = match admitted {
-            Ok(permit) => return Ok(Some(permit)),
-            Err(error) => error,
+            .map_err(|err| CoreError::Runtime(err.to_string()))?;
+        let denial_action = |category: &str| {
+            self.redactor.redact(&format!(
+                "{}:mcp:{server_name}/{tool_name}:{category}:ticket={}",
+                request.runtime_id,
+                ticket.id(),
+            ))
         };
-        tracing::warn!(
-            ticket = ticket_id,
-            %error,
-            "rejected MCP broker admission"
-        );
-        let (category, denial) = if audit_failed {
-            (
-                AUDIT_UNAVAILABLE_CATEGORY,
-                CoreError::PermissionDenied(AUDIT_UNAVAILABLE_REASON.to_owned()),
+        if !outcome.epochs_current {
+            self.audit_denied_mcp_call(
+                request.workspace_root.clone(),
+                &denial_action(STALE_TICKET_CATEGORY),
             )
-        } else {
-            (
-                STALE_TICKET_CATEGORY,
-                CoreError::StaleRejected(STALE_TICKET_REASON.to_owned()),
-            )
-        };
-        self.audit_denied_mcp_call(
-            request.workspace_root.clone(),
-            &self
-                .redactor
-                .redact(&format!("{label}:{category}:ticket={ticket_id}")),
-        )
-        .await;
-        Err(denial)
+            .await;
+            return Err(CoreError::StaleRejected(STALE_TICKET_REASON.into()));
+        }
+        let db_request = admission.persistence_request(ticket.id())?;
+        let evaluated_action = db_request.audit.action.clone();
+        let result = admission
+            .store
+            .unwrap_or(&self.store)
+            .admit_mcp_permission(db_request, Arc::clone(&cancelled))
+            .await;
+        match result {
+            Ok(AdmissionResult::Committed) => {
+                outcome.cancelled_after_commit = cancelled();
+                if outcome.cancelled_after_commit {
+                    self.audit_denied_mcp_call(
+                        request.workspace_root.clone(),
+                        &format!("cancelled_after_commit:{evaluated_action}"),
+                    )
+                    .await;
+                } else {
+                    outcome.epochs_current = self.is_ticket_grants_current(&ticket);
+                }
+            }
+            Ok(AdmissionResult::StaleRejected) => outcome.stale_or_denied = true,
+            Ok(AdmissionResult::CancelledBeforeCommit | AdmissionResult::CancelledAfterCommit) => {
+                outcome.cancelled_after_commit = true
+            }
+            Err(error) => {
+                // Without SQLite neither revocations nor the audit can be confirmed: deny.
+                tracing::warn!(error = %self.redactor.redact(&error.to_string()), "MCP permission admission failed");
+                outcome.mandatory_audit_failed = true;
+                self.audit_denied_mcp_call(
+                    request.workspace_root.clone(),
+                    &denial_action(AUDIT_UNAVAILABLE_CATEGORY),
+                )
+                .await;
+            }
+        }
+        match McpCall::admit(ticket.core, outcome) {
+            Ok(permit) => Ok(Some(permit)),
+            Err(_) if outcome.mandatory_audit_failed => Err(CoreError::PermissionDenied(
+                AUDIT_UNAVAILABLE_REASON.to_owned(),
+            )),
+            Err(_) if outcome.cancelled_after_commit => Err(CoreError::PermissionDenied(
+                "MCP approval expired with its originating turn.".into(),
+            )),
+            Err(_) => Err(CoreError::StaleRejected(
+                "MCP policy denied or revoked the approval".into(),
+            )),
+        }
     }
 
     pub(super) fn is_ticket_grants_current(&self, ticket: &AuthorityTicket) -> bool {

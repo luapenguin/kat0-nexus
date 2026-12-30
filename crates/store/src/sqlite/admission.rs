@@ -4,7 +4,8 @@
 
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::permissions::{
-    ApprovalScope, CanonicalWorkspaceRoot, PermissionAuditRecord, PermissionDecision, TrustScope,
+    AdmissionRequest, AdmissionResult, AdmissionTarget, ApprovalScope, CanonicalWorkspaceRoot,
+    PermissionAuditRecord, PermissionDecision, TrustScope,
 };
 use rusqlite::{Connection, ToSql, TransactionBehavior, params, params_from_iter};
 
@@ -30,46 +31,6 @@ const ANCESTOR_REVOCATION_SQL: &str =
          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
      ))";
 
-/// Operation whose persisted restrictions must be checked before admission.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AdmissionTarget {
-    /// A workspace-scoped operation or trust approval.
-    Workspace {
-        /// Canonical file path if the operation targets a file.
-        operation_path: Option<CanonicalWorkspaceRoot>,
-    },
-    /// An MCP tool invocation.
-    Mcp {
-        /// Qualified `server/upstream` key used for reads and persistent grants.
-        qualified_tool: String,
-        /// Previously used exposed name, checked for a persisted denial when distinct.
-        legacy_tool: Option<String>,
-    },
-}
-
-/// Evidence supplied by the permission authority for an approved operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AdmissionRequest {
-    /// SQLite revocation sequence observed when the ticket was opened.
-    pub opened_seq: u64,
-    /// Approved scope. Only `Persistent` writes a durable grant.
-    pub scope: ApprovalScope,
-    /// Operation under review. A persistent workspace approval grants trust to the root.
-    pub target: AdmissionTarget,
-    /// Redacted audit record. Its root is the effective workspace, and its timestamp
-    /// is also used for any durable grant. The store assigns the audit ID.
-    pub audit: PermissionAuditRecord,
-}
-
-/// Result of a committed admission transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AdmissionResult {
-    /// The admission audit and any durable grant were committed.
-    Committed,
-    /// The stale rejection was audited and committed without a durable grant.
-    StaleRejected,
-}
-
 impl SqliteStore {
     pub(crate) fn revocation_sequence(&self) -> Result<u64, CoreError> {
         let conn = self.lock_conn()?;
@@ -79,6 +40,14 @@ impl SqliteStore {
     pub(crate) fn admit_permission(
         &self,
         request: &AdmissionRequest,
+    ) -> Result<AdmissionResult, CoreError> {
+        self.admit_permission_with_audit(request, None)
+    }
+
+    pub(crate) fn admit_permission_with_audit(
+        &self,
+        request: &AdmissionRequest,
+        evaluation: Option<&PermissionAuditRecord>,
     ) -> Result<AdmissionResult, CoreError> {
         let root = &request.audit.workspace_root;
         let root_ancestors = root.ancestors_bounded(MAX_ANCESTORS)?;
@@ -121,7 +90,16 @@ impl SqliteStore {
 
         tx.prepare_cached(INSERT_PERMISSION_AUDIT_SQL)
             .and_then(|mut stmt| {
-                stmt.execute(params![root.as_str(), action, scope, audit.recorded_at_ms])
+                stmt.execute(params![root.as_str(), action, scope, audit.recorded_at_ms])?;
+                if !rejected && let Some(evaluation) = evaluation {
+                    stmt.execute(params![
+                        root.as_str(),
+                        evaluation.action,
+                        evaluation.scope,
+                        evaluation.recorded_at_ms,
+                    ])?;
+                }
+                Ok(())
             })
             .map_err(|err| CoreError::storage("failed to audit permission admission", err))?;
 

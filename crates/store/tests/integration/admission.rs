@@ -83,3 +83,44 @@ async fn worker_rejects_stale_mcp_ticket_and_commits_a_fresh_persistent_grant()
     assert_eq!(audit[3].scope, "deny");
     Ok(())
 }
+
+#[tokio::test]
+async fn cancellation_observed_after_commit_is_audited_without_undoing_the_grant()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let root = CanonicalWorkspaceRoot::new("/workspace")?;
+    let probes = AtomicUsize::new(0);
+    let result = store
+        .admit_permission_observing(
+            AdmissionRequest {
+                opened_seq: store.revocation_sequence().await?,
+                scope: ApprovalScope::Persistent,
+                target: AdmissionTarget::Workspace {
+                    operation_path: None,
+                },
+                audit: PermissionAuditRecord {
+                    audit_id: None,
+                    workspace_root: root.clone(),
+                    action: "workspace_trust:ticket=cancelled".to_owned(),
+                    scope: "persistent".to_owned(),
+                    recorded_at_ms: 1,
+                },
+            },
+            None,
+            Arc::new(move || probes.fetch_add(1, Ordering::Relaxed) > 0),
+        )
+        .await?;
+    assert_eq!(result, AdmissionResult::CancelledAfterCommit);
+    assert!(store.get_workspace_trust(root.clone()).await?.is_some());
+    let audit = store.list_permission_audit(Some(root), 10).await?;
+    assert_eq!(audit.len(), 2);
+    assert_eq!(
+        audit[0].action,
+        "cancelled_after_commit:workspace_trust:ticket=cancelled"
+    );
+    assert_eq!(audit[1].action, "workspace_trust:ticket=cancelled");
+    Ok(())
+}

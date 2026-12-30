@@ -33,10 +33,17 @@ impl Gate {
     }
 }
 
-// The broker has completed both Deny reads when it calls set_mcp_tool_grant.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PauseAt {
+    BeforeCommit,
+    AfterCommit,
+}
+
+// Schedules a second writer or cancellation at the transaction boundary.
 struct PausedWriter {
     store: AsyncSqliteStore,
-    before_write: Gate,
+    boundary: Gate,
+    pause: Option<PauseAt>,
 }
 
 impl McpGrantStore for PausedWriter {
@@ -48,10 +55,27 @@ impl McpGrantStore for PausedWriter {
         McpGrantStore::get_mcp_tool_grant(&self.store, root, name)
     }
 
-    fn set_mcp_tool_grant(&self, grant: McpToolGrant) -> BoxFuture<'_, Result<(), CoreError>> {
+    fn revocation_sequence(&self) -> BoxFuture<'_, Result<u64, CoreError>> {
+        Box::pin(self.store.revocation_sequence())
+    }
+
+    fn admit_mcp_permission(
+        &self,
+        request: kat0_nexus_core::permissions::AdmissionRequest,
+        cancelled: kat0_nexus_core::permissions::AdmissionCancellation,
+    ) -> BoxFuture<'_, Result<kat0_nexus_core::permissions::AdmissionResult, CoreError>> {
         Box::pin(async move {
-            self.before_write.pause().await;
-            self.store.set_mcp_tool_grant(grant).await
+            if self.pause == Some(PauseAt::BeforeCommit) {
+                self.boundary.pause().await;
+            }
+            let result = self
+                .store
+                .admit_permission_observing(request, None, cancelled)
+                .await?;
+            if self.pause == Some(PauseAt::AfterCommit) {
+                self.boundary.pause().await;
+            }
+            Ok(result)
         })
     }
 
@@ -134,10 +158,34 @@ impl McpUpstreamClient for Upstream {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Interleaving {
     DenyBeforeWrite,
-    CancelBeforeWrite,
+    DenyBeforeOnce,
+    RevokeBeforeSession,
+    CancelAfterCommit,
+    CancelSessionAfterCommit,
     CancelInFlight,
+}
+
+impl Interleaving {
+    const fn choice(self) -> &'static str {
+        match self {
+            Self::DenyBeforeWrite | Self::CancelAfterCommit => "allow_always",
+            Self::RevokeBeforeSession | Self::CancelSessionAfterCommit => "allow_session",
+            Self::DenyBeforeOnce | Self::CancelInFlight => "allow_once",
+        }
+    }
+
+    const fn pause(self) -> Option<PauseAt> {
+        match self {
+            Self::DenyBeforeWrite | Self::DenyBeforeOnce | Self::RevokeBeforeSession => {
+                Some(PauseAt::BeforeCommit)
+            }
+            Self::CancelAfterCommit | Self::CancelSessionAfterCommit => Some(PauseAt::AfterCommit),
+            Self::CancelInFlight => None,
+        }
+    }
 }
 
 async fn start_broker(
@@ -172,6 +220,9 @@ async fn start_broker(
 }
 
 async fn run_call(case: Interleaving) -> TestResult {
+    let db_dir = tempfile::tempdir()?;
+    let path = db_dir.path().join("grants.db");
+    let store = AsyncSqliteStore::open(&path).await?;
     let GateHarness {
         server,
         rpc,
@@ -179,14 +230,13 @@ async fn run_call(case: Interleaving) -> TestResult {
         gate,
         session_id,
         root,
-        _temp: temp,
         ..
-    } = setup_gate(None).await?;
+    } = setup_gate_with_store(None, store.clone()).await?;
     let _attempt = rpc.permissions.begin_attempt(&session_id);
-    let path = temp.path().join("grants.db");
     let writer = Arc::new(PausedWriter {
-        store: AsyncSqliteStore::open(&path).await?,
-        before_write: Gate::default(),
+        store,
+        boundary: Gate::default(),
+        pause: case.pause(),
     });
     let other = AsyncSqliteStore::open(&path).await?;
     let upstream = Arc::new(Upstream::default());
@@ -206,19 +256,14 @@ async fn run_call(case: Interleaving) -> TestResult {
     let control = async {
         let request = out_rx.recv().await.ok_or("missing permission request")?;
         assert_eq!(request["method"], "session/request_permission");
-        let choice = if matches!(case, Interleaving::CancelInFlight) {
-            "allow_once"
-        } else {
-            "allow_always"
-        };
         rpc.resolve_response(
             request["id"].clone(),
-            Some(json!({"outcome":{"outcome":"selected","optionId":choice}})),
+            Some(json!({"outcome":{"outcome":"selected","optionId":case.choice()}})),
             None,
         );
         match case {
-            Interleaving::DenyBeforeWrite => {
-                writer.before_write.entered.notified().await;
+            Interleaving::DenyBeforeWrite | Interleaving::DenyBeforeOnce => {
+                writer.boundary.entered.notified().await;
                 other
                     .set_mcp_tool_grant(McpToolGrant {
                         workspace_root: root.clone(),
@@ -232,12 +277,21 @@ async fn run_call(case: Interleaving) -> TestResult {
                     .get_mcp_tool_grant(root.clone(), "local/inspect".into())
                     .await?;
                 assert_eq!(observed.map(|g| g.decision), Some(PermissionDecision::Deny));
-                writer.before_write.resume.notify_one();
+                writer.boundary.resume.notify_one();
             }
-            Interleaving::CancelBeforeWrite => {
-                writer.before_write.entered.notified().await;
+            Interleaving::RevokeBeforeSession => {
+                writer.boundary.entered.notified().await;
+                // Another process revokes the root's trust: only SQLite records it.
+                // Dropping MCP grants only advances the sequence and lets it continue.
+                other
+                    .revoke_workspace_trust(root.clone(), now_epoch_ms())
+                    .await?;
+                writer.boundary.resume.notify_one();
+            }
+            Interleaving::CancelAfterCommit | Interleaving::CancelSessionAfterCommit => {
+                writer.boundary.entered.notified().await;
                 server.cancel_session_for_test(&session_id).await;
-                writer.before_write.resume.notify_one();
+                writer.boundary.resume.notify_one();
             }
             Interleaving::CancelInFlight => {
                 upstream.in_flight.entered.notified().await;
@@ -260,38 +314,91 @@ async fn run_call(case: Interleaving) -> TestResult {
     broker.shutdown().await;
     let (body, ()) = result??;
     let grant = other
-        .get_mcp_tool_grant(root, "local/inspect".into())
+        .get_mcp_tool_grant(root.clone(), "local/inspect".into())
         .await?
         .map(|g| g.decision);
     let calls = upstream.calls.load(Ordering::Relaxed);
+    let session_grant = server
+        .state()
+        .permission_manager()
+        .ok_or("missing permission manager")?
+        .authority()
+        .broker_session_grant(
+            &session_id,
+            &root,
+            &kat0_nexus_mcp::qualified_tool_key("local", "inspect"),
+        );
+    let audited = |prefix: &'static str| {
+        let other = &other;
+        let root = root.clone();
+        async move {
+            Ok::<_, CoreError>(
+                other
+                    .list_permission_audit(Some(root), 32)
+                    .await?
+                    .iter()
+                    .any(|entry| entry.action.starts_with(prefix)),
+            )
+        }
+    };
     match case {
-        Interleaving::CancelBeforeWrite => {
+        Interleaving::CancelAfterCommit | Interleaving::CancelSessionAfterCommit => {
             assert_eq!(calls, 0);
             assert!(body.contains("approval expired"), "{body}");
-            assert_eq!(grant, Some(PermissionDecision::Allow));
+            let persisted = matches!(case, Interleaving::CancelAfterCommit)
+                .then_some(PermissionDecision::Allow);
+            assert_eq!(grant, persisted);
+            assert_eq!(session_grant, None);
+            assert!(audited("cancelled_after_commit:permission_evaluated:").await?);
         }
-        Interleaving::DenyBeforeWrite | Interleaving::CancelInFlight => {
+        Interleaving::DenyBeforeWrite
+        | Interleaving::DenyBeforeOnce
+        | Interleaving::RevokeBeforeSession => {
+            assert_eq!(calls, 0);
+            assert!(body.contains("policy denied"), "{body}");
+            let persisted = (!matches!(case, Interleaving::RevokeBeforeSession))
+                .then_some(PermissionDecision::Deny);
+            assert_eq!(grant, persisted);
+            assert_eq!(session_grant, None);
+            assert!(audited("stale_rejected:permission_evaluated:").await?);
+        }
+        Interleaving::CancelInFlight => {
             assert_eq!(calls, 1);
             assert!(body.contains("inspection-finished"), "{body}");
-            assert_eq!(
-                grant,
-                matches!(case, Interleaving::DenyBeforeWrite).then_some(PermissionDecision::Allow)
-            );
+            assert_eq!(grant, None);
         }
     }
     Ok(())
 }
 
-// E0(b). E3 must preserve Deny and prevent invocation.
+// E3 inverts the E0(b) characterization.
 #[tokio::test]
-async fn e0_persistent_approval_overwrites_a_deny_after_the_last_read() -> TestResult {
+async fn persistent_approval_preserves_a_deny_written_before_admission() -> TestResult {
     run_call(Interleaving::DenyBeforeWrite).await
 }
 
-// E0(d). E3 must also audit cancellation observed after commit.
+// E3 criterion 9: a persisted deny rejects a one-time MCP approval.
 #[tokio::test]
-async fn e0_cancellation_between_is_live_and_finish_keeps_grant_but_blocks_call() -> TestResult {
-    run_call(Interleaving::CancelBeforeWrite).await
+async fn one_time_approval_is_rejected_by_a_deny_written_before_admission() -> TestResult {
+    run_call(Interleaving::DenyBeforeOnce).await
+}
+
+// E3 criterion 9: a root revocation recorded only in SQLite rejects AllowSession.
+#[tokio::test]
+async fn session_approval_is_rejected_by_a_cross_process_revocation() -> TestResult {
+    run_call(Interleaving::RevokeBeforeSession).await
+}
+
+// E3 adds the E0(d) cancellation audit.
+#[tokio::test]
+async fn cancellation_after_commit_keeps_grant_and_blocks_call() -> TestResult {
+    run_call(Interleaving::CancelAfterCommit).await
+}
+
+// E3 criterion 12: AllowSession cancelled after COMMIT installs no session grant.
+#[tokio::test]
+async fn session_approval_cancelled_after_commit_installs_no_session_grant() -> TestResult {
+    run_call(Interleaving::CancelSessionAfterCommit).await
 }
 
 // E0(f). Invert in E4 when the call gets a child of the turn token.
@@ -379,7 +486,8 @@ async fn approval_completing_after_turn_change_fails_as_expired() -> TestResult 
     let path = temp.path().join("grants-turn-change.db");
     let writer = Arc::new(PausedWriter {
         store: AsyncSqliteStore::open(&path).await?,
-        before_write: Gate::default(),
+        boundary: Gate::default(),
+        pause: None,
     });
     let upstream = Arc::new(Upstream::default());
     let mut broker = start_broker(&server, gate, writer, upstream.clone()).await?;
