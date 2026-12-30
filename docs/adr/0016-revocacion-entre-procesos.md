@@ -41,10 +41,14 @@ y se comunica el error de persistencia.
    (P-1 aprobada), separada de las escrituras sueltas de `policies.rs`.
 2. Dentro de BEGIN IMMEDIATE se lee la secuencia. Si cambió, se buscan
    revocaciones posteriores a N sobre la ruta canónica de la operación y sus
-   ancestros (en MCP sin ruta, raíz canónica del ticket), y Deny aplicables.
-   Un cambio ajeno permite continuar. Para MCP se comprueban ambas claves con
-   `WHERE workspace_root = ?1 AND tool_name IN (?2, ?3)`, usando server/upstream
-   y descriptor.name, con NULL en ?3 si coinciden.
+   ancestros (en MCP sin ruta, raíz canónica del ticket). Si la ruta está
+   fuera de la raíz efectiva, también se revalida esa raíz y sus ancestros
+   con la misma sentencia. Un cambio ajeno permite continuar. Una secuencia
+   menor que N (base más antigua o restaurada) se rechaza. La admisión
+   comprueba los Deny vigentes aunque la secuencia coincida. La confianza
+   persistente se consulta por la raíz efectiva exacta. Para MCP se comprueban
+   ambas claves con `WHERE workspace_root = ?1 AND tool_name IN (?2, ?3)`,
+   usando server/upstream y descriptor.name, con NULL en ?3 si coinciden.
 3. Si quedó obsoleta, insertar `stale_rejected` y confirmar sin grant.
    Rechazada prevalece sobre una cancelación concurrente. Si sigue vigente,
    insertar auditoría y, si procede, confianza o grant persistente y confirmar.

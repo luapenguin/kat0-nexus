@@ -23,10 +23,11 @@ sequenceDiagram
   Z-->>PA: AllowPersistent
   PA->>PA: ¿siguen vigentes los epochs en memoria? sí
   PA->>DB: BEGIN IMMEDIATE · leer global_revocation_seq
-  opt seq ≠ N
-    DB->>DB: buscar en workspace_revocations la ruta y sus ancestros<br/>con last_revocation_seq mayor que N · buscar Deny de esta operación
+  opt seq > N
+    DB->>DB: buscar en workspace_revocations la ruta y sus ancestros<br/>con last_revocation_seq mayor que N
   end
-  alt una raíz que contiene la ruta se revocó después de N, o hay un Deny
+  DB->>DB: comprobar Deny persistentes de esta operación
+  alt seq < N, una raíz aplicable se revocó después de N, o hay un Deny
     DB->>DB: INSERT permission_audit (stale_rejected) · COMMIT sin grant
     DB-->>PA: rechazada
     PA->>PA: ticket → Rechazada

@@ -15,7 +15,7 @@ mod migrations;
 mod sqlite;
 
 pub use async_store::{AsyncSqliteStore, EventPages};
-pub use sqlite::StoreHealth;
+pub use sqlite::{AdmissionRequest, AdmissionResult, AdmissionTarget, StoreHealth};
 
 /// Runs a synchronous callback against a fresh in-memory SQLite store
 /// (for offline retrieval benchmarks executed inside `spawn_blocking`).

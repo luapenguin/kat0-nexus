@@ -25,7 +25,7 @@ use kat0_nexus_core::traits::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::sqlite::{SqliteStore, StoreHealth, WorkspaceScope};
+use crate::sqlite::{AdmissionRequest, AdmissionResult, SqliteStore, StoreHealth, WorkspaceScope};
 
 /// Upper bound on queued SQLite operations to provide explicit backpressure.
 const WORKER_QUEUE_CAPACITY: usize = 256;
@@ -407,6 +407,24 @@ impl AsyncSqliteStore {
         runtime_id: RuntimeId,
     ) -> Result<bool, CoreError> {
         self.run(move |s| s.reset_checkpoint(&session_id, &runtime_id))
+            .await
+    }
+
+    /// Reads the current persisted revocation sequence on the SQLite worker.
+    pub async fn revocation_sequence(&self) -> Result<u64, CoreError> {
+        self.run(SqliteStore::revocation_sequence).await
+    }
+
+    /// Revalidates an approved permission and commits its audit and any durable
+    /// grant in one worker transaction. An error means admission failed.
+    ///
+    /// Once queued, the transaction can finish even if the caller drops the
+    /// future. The authority must recheck cancellation before execution.
+    pub async fn admit_permission(
+        &self,
+        request: AdmissionRequest,
+    ) -> Result<AdmissionResult, CoreError> {
+        self.run(move |store| store.admit_permission(&request))
             .await
     }
 

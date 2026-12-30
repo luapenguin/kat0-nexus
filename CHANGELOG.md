@@ -6,6 +6,7 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ### Added
 
+- Add conditional permission admission to the SQLite worker so it can commit permission audits and durable grants in the same transaction after rechecking revocations and persisted denials.
 - Add `CanonicalWorkspaceRoot::ancestors_bounded` for revocation checks, with a limit of 256 entries and rejection of ambiguous paths.
 
 ### Changed
