@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Schema migration integration tests (`v1..=v9`, future rejection, backfill, pagination).
+//! Schema migration integration tests for historical upgrades and future-version rejection.
 
+use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, TrustScope};
 use kat0_nexus_core::session::{
     ContentHash, Criticality, EventKind, MAX_LIST_PAGE_SIZE, RuntimeId, SessionId, SessionTitle,
@@ -13,7 +14,7 @@ use rusqlite::{Connection, params};
 use tempfile::TempDir;
 
 /// Expected latest SQLite schema version supported by this release.
-pub(crate) const EXPECTED_LATEST_SCHEMA_VERSION: u32 = 13;
+pub(crate) const EXPECTED_LATEST_SCHEMA_VERSION: u32 = 14;
 
 /// Frozen historical `schema_migrations` ledger DDL for legacy migration tests.
 pub(crate) const LEGACY_SCHEMA_MIGRATIONS_DDL: &str = r#"
@@ -149,11 +150,22 @@ async fn rejects_unsupported_future_schema_version() -> Result<(), Box<dyn std::
             "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);",
         )?;
         conn.execute(
-            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (99, 0)",
-            [],
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 0)",
+            params![EXPECTED_LATEST_SCHEMA_VERSION + 1],
         )?;
     }
-    assert!(AsyncSqliteStore::open(&db_path).await.is_err());
+    let expected = format!(
+        "database schema v{} is newer than supported v{EXPECTED_LATEST_SCHEMA_VERSION}",
+        EXPECTED_LATEST_SCHEMA_VERSION + 1
+    );
+    assert!(
+        matches!(AsyncSqliteStore::open(&db_path).await, Err(CoreError::Storage(message)) if message == expected)
+    );
+    let conn = Connection::open(&db_path)?;
+    let version: u32 = conn.query_row("SELECT version FROM schema_migrations", [], |row| {
+        row.get(0)
+    })?;
+    assert_eq!(version, EXPECTED_LATEST_SCHEMA_VERSION + 1);
     Ok(())
 }
 

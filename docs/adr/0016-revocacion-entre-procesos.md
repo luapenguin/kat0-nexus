@@ -16,6 +16,9 @@ revocaciones históricas.
 - `revocation_counter(id INTEGER PRIMARY KEY CHECK(id=1), seq INTEGER NOT NULL CHECK(seq>=0)) STRICT` arranca con (1,0).
 - `workspace_revocations(workspace_root TEXT PRIMARY KEY, last_revocation_seq INTEGER NOT NULL) STRICT, WITHOUT ROWID` conserva solo la última revocación de cada raíz y nunca se purga.
 
+El registro de v14 en `schema_migrations`, las dos tablas y la fila inicial se
+confirman en la misma transacción de migración.
+
 Las cinco escrituras de políticas toman `BEGIN IMMEDIATE` explícito por
 transacción, incluso al conceder, para evitar promover una instantánea obsoleta
 a escritura. Se conserva el comportamiento por defecto del resto de la conexión.

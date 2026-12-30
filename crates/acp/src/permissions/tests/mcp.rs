@@ -59,7 +59,7 @@ async fn wal_remains_writable_and_session_grants_are_qualified_and_ephemeral() -
     let store = AsyncSqliteStore::open(&path).await?;
     let b = AsyncSqliteStore::open(&path).await?;
     let health = b.health_check().await?;
-    assert_eq!(health.schema_version, 13);
+    assert_eq!(health.schema_version, 14);
     assert_eq!(health.journal_mode, "wal");
     let session = SessionId::new("root")?;
     let fork = SessionId::new("fork")?;
