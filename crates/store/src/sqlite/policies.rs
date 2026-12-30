@@ -25,6 +25,47 @@ const GLOBAL_PERMISSION_AUDIT_SQL: &str =
      ORDER BY audit_id DESC
      LIMIT ?1";
 
+pub(super) const INSERT_PERMISSION_AUDIT_SQL: &str =
+    "INSERT INTO permission_audit (workspace_root, action, scope, recorded_at_ms)
+     VALUES (?1, ?2, ?3, ?4)";
+
+pub(super) fn upsert_workspace_trust(
+    tx: &Transaction<'_>,
+    root: &CanonicalWorkspaceRoot,
+    scope: TrustScope,
+    updated_at_ms: i64,
+) -> Result<(), CoreError> {
+    tx.execute(
+        "INSERT INTO workspace_policies (workspace_root, scope, updated_at_ms)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(workspace_root) DO UPDATE SET
+             scope = excluded.scope,
+             updated_at_ms = excluded.updated_at_ms",
+        params![root.as_str(), scope.as_str(), updated_at_ms],
+    )
+    .map_err(|err| CoreError::storage("failed to upsert workspace trust", err))?;
+    Ok(())
+}
+
+pub(super) fn upsert_mcp_tool_grant(
+    tx: &Transaction<'_>,
+    root: &CanonicalWorkspaceRoot,
+    tool_name: &str,
+    decision: PermissionDecision,
+    updated_at_ms: i64,
+) -> Result<(), CoreError> {
+    tx.execute(
+        "INSERT INTO mcp_tool_grants (workspace_root, tool_name, decision, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(workspace_root, tool_name) DO UPDATE SET
+             decision = excluded.decision,
+             updated_at_ms = excluded.updated_at_ms",
+        params![root.as_str(), tool_name, decision.as_str(), updated_at_ms],
+    )
+    .map_err(|err| CoreError::storage("failed to upsert mcp_tool_grant", err))?;
+    Ok(())
+}
+
 fn advance_revocation_sequence(tx: &Transaction<'_>) -> Result<i64, CoreError> {
     tx.query_row(
         "UPDATE revocation_counter SET seq = seq + 1
@@ -63,15 +104,7 @@ impl SqliteStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| CoreError::Storage(err.to_string()))?;
-        tx.execute(
-            "INSERT INTO workspace_policies (workspace_root, scope, updated_at_ms)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(workspace_root) DO UPDATE SET
-                 scope = excluded.scope,
-                 updated_at_ms = excluded.updated_at_ms",
-            params![workspace_root.as_str(), scope.as_str(), updated_at_ms],
-        )
-        .map_err(|err| CoreError::Storage(err.to_string()))?;
+        upsert_workspace_trust(&tx, workspace_root, scope, updated_at_ms)?;
         if scope == TrustScope::Denied {
             record_workspace_revocation(&tx, workspace_root)?;
         }
@@ -180,20 +213,13 @@ impl SqliteStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| CoreError::Storage(format!("failed to begin grant tx: {err}")))?;
-        tx.execute(
-            "INSERT INTO mcp_tool_grants (workspace_root, tool_name, decision, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(workspace_root, tool_name) DO UPDATE SET
-                 decision = excluded.decision,
-                 updated_at_ms = excluded.updated_at_ms",
-            params![
-                grant.workspace_root.as_str(),
-                &grant.tool_name,
-                grant.decision.as_str(),
-                grant.updated_at_ms,
-            ],
-        )
-        .map_err(|err| CoreError::Storage(format!("failed to upsert mcp_tool_grant: {err}")))?;
+        upsert_mcp_tool_grant(
+            &tx,
+            &grant.workspace_root,
+            &grant.tool_name,
+            grant.decision,
+            grant.updated_at_ms,
+        )?;
         if grant.decision == PermissionDecision::Deny {
             advance_revocation_sequence(&tx)?;
         }
@@ -345,8 +371,7 @@ impl SqliteStore {
     ) -> Result<(), CoreError> {
         let conn = self.lock_conn()?;
         conn.execute(
-            "INSERT INTO permission_audit (workspace_root, action, scope, recorded_at_ms)
-             VALUES (?1, ?2, ?3, ?4)",
+            INSERT_PERMISSION_AUDIT_SQL,
             params![
                 record.workspace_root.as_str(),
                 &record.action,

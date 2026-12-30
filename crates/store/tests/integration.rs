@@ -3,6 +3,7 @@
 //! Integration test harness for `kat0-nexus-store`.
 
 mod integration {
+    pub(crate) mod admission;
     pub(crate) mod concurrency;
     pub(crate) mod events;
     pub(crate) mod fts5;
