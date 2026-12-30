@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, TrustScope};
 use kat0_nexus_core::session::{
     Checkpoint, ContentHash, Criticality, EventId, EventKind, RuntimeId, SessionId, TurnId,
@@ -18,6 +19,42 @@ use tokio::task::JoinSet;
 use super::migrations::{
     EXPECTED_LATEST_SCHEMA_VERSION, LEGACY_MIGRATION_V1_DDL, LEGACY_SCHEMA_MIGRATIONS_DDL,
 };
+
+#[tokio::test]
+async fn concurrent_policy_writes_advance_one_shared_revocation_sequence()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("revocations.db");
+    let first = AsyncSqliteStore::open(&path).await?;
+    let second = AsyncSqliteStore::open(&path).await?;
+    let root = CanonicalWorkspaceRoot::new("/workspace")?;
+    let deny = async {
+        for time in 0..16 {
+            first
+                .set_workspace_trust(root.clone(), TrustScope::Denied, time)
+                .await?;
+        }
+        Ok::<_, CoreError>(())
+    };
+    let revoke = async {
+        for time in 16..32 {
+            second.revoke_workspace_trust(root.clone(), time).await?;
+        }
+        Ok::<_, CoreError>(())
+    };
+    tokio::try_join!(deny, revoke)?;
+
+    let conn = Connection::open(&path)?;
+    let (seq, workspace_seq, audit_count): (i64, i64, i64) = conn.query_row(
+        "SELECT seq, (SELECT last_revocation_seq FROM workspace_revocations WHERE workspace_root = ?1),
+                (SELECT count(*) FROM permission_audit WHERE workspace_root = ?1)
+         FROM revocation_counter WHERE id = 1",
+        [root.as_str()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!((seq, workspace_seq, audit_count), (32, 32, 32));
+    Ok(())
+}
 
 #[tokio::test]
 async fn wal_fts5_checkpoints_and_isolated_trust_survive_reopen()

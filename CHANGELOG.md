@@ -16,6 +16,7 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ### Security
 
+- Persist and audit restrictive policy writes atomically with the SQLite revocation sequence, including explicit revocations that find no stored policy or grant.
 - Require typed execution permits before accepting native file writes, commands, and MCP tool approvals in Codex, Antigravity, and Claude.
 - Require a typed execution permit before local MCP tools run over HTTP, the in-process SDK, or the STDIO bridge. Every MCP call admitted through ACP gets its own permission ticket and an audit entry carrying that ticket ID. A sensitive or external tool is denied as `audit record could not be stored` when that mandatory audit fails, and a call revoked after approval is rejected as stale. A session grant applies only to the same session, workspace root and `server/tool`, only while the workspace stays trusted, and never overrides a denial; a session grant approved in a dialog is saved only after the call is admitted. Broker session grants share the ACP session grant limit, and workspace approval still checks both qualified and legacy short-name denials before saving a grant.
 
