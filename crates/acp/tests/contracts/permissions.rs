@@ -3257,3 +3257,87 @@ async fn e1_permission_dialog_prevents_automatic_reconstruction_on_native_sessio
     }
     Ok(())
 }
+
+/// E3: a hot `_nexus/workspace/revoke` evicts the open window's session MCP
+/// approval, so the same tool asks again once the workspace is trusted again.
+#[tokio::test]
+async fn e3_hot_workspace_revoke_evicts_session_mcp_approval() -> TestResult<()> {
+    let (codex, _agy) = build_multi_runtime_adapters()?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let server = build_test_server(
+        NexusConfig::default(),
+        store.clone(),
+        vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+        SecretRedactor::new(),
+        false,
+    )
+    .await?;
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1)
+        .with_server_request_responder(Box::new(|method, _params| match method {
+            "session/request_permission" => Ok(json!({
+                "outcome": { "outcome": "selected", "optionId": "allow_session" }
+            })),
+            _ => Err((-32601, format!("unexpected server request {method}"))),
+        }));
+    client.initialize().await?;
+
+    let workspace = TempDir::new()?;
+    let canon = CanonicalWorkspaceRoot::new(
+        std::fs::canonicalize(workspace.path())?
+            .to_str()
+            .ok_or("utf8")?,
+    )?;
+    store
+        .set_workspace_trust(canon.clone(), TrustScope::Persistent, 1_700_000_000_000)
+        .await?;
+    let new_resp = client.session_new(workspace.path(), json!([])).await?;
+    let session_id = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+
+    let mcp_turn = async |client: &mut FakeAcpClient, text: &str| -> TestResult<usize> {
+        codex.set_mediated_mcp_call(Some(("srv".to_owned(), "deploy".to_owned())));
+        let prompt_id = client
+            .send_request_raw(
+                "session/prompt",
+                json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": text }] }),
+            )
+            .await?;
+        let (reply, _) = client
+            .read_until_response(prompt_id, DEFAULT_IO_TIMEOUT)
+            .await?;
+        assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+        Ok(client.traffic().server_requests.len())
+    };
+
+    // 1. The first call asks and keeps the approval for the session; 2. the
+    // second call reuses it without a new dialog.
+    assert_eq!(mcp_turn(&mut client, "first").await?, 1);
+    assert_eq!(mcp_turn(&mut client, "reused").await?, 1);
+
+    // 3. Hot revocation. Wait on the store instead of a mode change, which
+    // would clear session approvals by itself.
+    client
+        .send_notification(
+            "_nexus/workspace/revoke",
+            json!({ "workspaceRoot": canon.as_str() }),
+        )
+        .await?;
+    tokio::time::timeout(DEFAULT_IO_TIMEOUT, async {
+        while store.get_workspace_trust(canon.clone()).await?.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        TestResult::Ok(())
+    })
+    .await??;
+
+    // 4. Restoring trust does not restore the evicted session approval.
+    store
+        .set_workspace_trust(canon, TrustScope::Persistent, 1_700_000_000_001)
+        .await?;
+    assert_eq!(mcp_turn(&mut client, "after").await?, 2);
+
+    client.close_and_join().await?;
+    Ok(())
+}

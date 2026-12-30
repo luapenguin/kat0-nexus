@@ -8,6 +8,7 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 - Add conditional permission admission to the SQLite worker so it can commit permission audits and durable grants in the same transaction after rechecking revocations and persisted denials.
 - Add `CanonicalWorkspaceRoot::ancestors_bounded` for revocation checks, with a limit of 256 entries and rejection of ambiguous paths.
+- Add the `stale_rejected:{action}` permission audit action. It records an approval rejected at admission because a revocation or a persisted denial was committed after its dialog opened; no grant is stored.
 
 ### Changed
 
@@ -17,6 +18,7 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 - Record a hot workspace revocation in the permission audit only as the store's `revoke` row, replacing the separate `workspace_hot_revoke` row. Audit queries that filter by action must match `revoke`.
 - Audit every admitted MCP call, through ACP or the standalone `kat0-nexus mcp` broker, as `permission_evaluated:{runtime}:mcp:{server}/{tool}:ticket={id}`, redacted before it is stored.
 - Audit pending permission dialogs cancelled by a revocation from another process as `revoked_remote:pending={count}`, redacted before it is stored.
+- `kat0-nexus workspace revoke` on a workspace without stored trust prints `Workspace revocation recorded (no previous trust): <root>` instead of `Workspace was not trusted: <root>`. The revocation is still recorded, so open sessions in other processes drop session trust for that root and its descendant roots and cancel their pending dialogs there. `kat0-nexus mcp revoke` also records a revocation when no grant matches, and open windows drop their session MCP approvals.
 
 ### Security
 

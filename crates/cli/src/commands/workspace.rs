@@ -73,7 +73,10 @@ pub(crate) async fn run_workspace(
             if revoked {
                 println!("Revoked workspace trust: {}", root.as_str());
             } else {
-                println!("Workspace was not trusted: {}", root.as_str());
+                println!(
+                    "Workspace revocation recorded (no previous trust): {}",
+                    root.as_str()
+                );
             }
         }
         WorkspaceAction::Audit { workspace, limit } => {

@@ -451,6 +451,7 @@ pub struct ConfigurableMockRuntime {
     mediated_fs_action: StdMutex<Option<MockFsAction>>,
     mediated_command_action: StdMutex<Option<(String, Vec<String>)>>,
     mediated_elicitation_action: StdMutex<Option<Value>>,
+    mediated_mcp_call: StdMutex<Option<(String, String)>>,
     extra_turn_events: StdMutex<Vec<TurnEvent>>,
     real_input_tokens: StdMutex<Option<u64>>,
     context_usage: StdMutex<Option<ReportedContextUsage>>,
@@ -494,6 +495,7 @@ impl ConfigurableMockRuntime {
             mediated_fs_action: StdMutex::new(None),
             mediated_command_action: StdMutex::new(None),
             mediated_elicitation_action: StdMutex::new(None),
+            mediated_mcp_call: StdMutex::new(None),
             extra_turn_events: StdMutex::new(Vec::new()),
             real_input_tokens: StdMutex::new(Some(42)),
             context_usage: StdMutex::new(None),
@@ -566,6 +568,15 @@ impl ConfigurableMockRuntime {
     pub fn set_mediated_elicitation(&self, params: Option<Value>) {
         if let Ok(mut guard) = self.mediated_elicitation_action.lock() {
             *guard = params;
+        }
+    }
+
+    /// Configures a one-shot non-sensitive local MCP call `(server, tool)`
+    /// that the runtime itself allows, authorized through
+    /// `PermissionGate::authorize_mcp_call` on the next `run_turn` call.
+    pub fn set_mediated_mcp_call(&self, call: Option<(String, String)>) {
+        if let Ok(mut guard) = self.mediated_mcp_call.lock() {
+            *guard = call;
         }
     }
 
@@ -728,6 +739,11 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
             .lock()
             .ok()
             .and_then(|mut g| g.take());
+        let mcp_call = self
+            .mediated_mcp_call
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
         let extra_events: Vec<TurnEvent> = self
             .extra_turn_events
             .lock()
@@ -849,6 +865,35 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
                     )
                     .await?;
                 fs_suffix.push_str(&format!(" | elicit={resp}"));
+            }
+
+            if let Some((server_name, tool_name)) = mcp_call
+                && let Some(mediator) = input.host_mediator.as_ref()
+            {
+                let permit = mediator
+                    .permission_gate()
+                    .ok_or_else(|| CoreError::Runtime("missing permission gate".to_owned()))?
+                    .authorize_mcp_call(GateRequest {
+                        session_id: &input.session_id,
+                        workspace_root: &input.workspace_root,
+                        runtime_id: &runtime_id,
+                        operation: &OperationKind::McpTool {
+                            server_name: server_name.clone(),
+                            tool_name: tool_name.clone(),
+                            sensitive: false,
+                            external_resource: false,
+                        },
+                        // A runtime-approved call is eligible for session grants.
+                        runtime_decision: PermissionDecision::Allow,
+                        tool_call_id: None,
+                    })
+                    .await?;
+                if permit.is_none() {
+                    return Err(CoreError::PermissionDenied(format!(
+                        "mock runtime denied MCP call '{server_name}/{tool_name}'"
+                    )));
+                }
+                fs_suffix.push_str(" | mcp_call=ok");
             }
 
             for event in extra_events {
