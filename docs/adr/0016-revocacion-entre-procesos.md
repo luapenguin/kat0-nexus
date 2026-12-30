@@ -113,6 +113,11 @@ Las reglas de lectura de RC dependen del camino:
 - Tickets pendientes: una tarea refresca RC cada 250 ms mientras exista
   alguno, para retirar diálogos en una fracción de segundo con cuatro
   consultas periódicas por segundo por proceso.
+- Apertura de ticket: si la secuencia N leída supera la aplicada en RC, se
+  aplican primero las revocaciones pendientes y se deniega si falla. Así la
+  confianza y los grants resueltos para el ticket nunca son anteriores a N,
+  tampoco con `persist_trust = false`, donde no hay lectura de confianza en el
+  worker.
 
 En todos los caminos, si RC supera N, revalidar en memoria la ruta y sus
 ancestros y comprobar las restricciones aplicables. No basta comparar la raíz

@@ -334,8 +334,10 @@ impl PermissionAuthority {
             self.lock().session_grants.revoke_mcp_allow_grants();
         }
         for (root, _) in &changes.roots {
-            self.revoke_workspace_memory(root);
+            // Cancel dialogs first, like a local hot revoke, so none can be
+            // approved against trust that is about to disappear.
             let cancelled = self.rpc.permissions.cancel_root(root);
+            self.revoke_workspace_memory(root);
             if cancelled == 0 || local_root == Some(root) {
                 continue;
             }
@@ -428,6 +430,20 @@ impl PermissionAuthority {
         self.refresh_revocations(None).await
     }
 
+    /// Reads the current revocation sequence for a new ticket, first applying
+    /// in memory any revocation it already covers, so trust and grants
+    /// resolved for the ticket never predate its sequence (ADR-0016). Fails
+    /// closed on SQLite error.
+    pub(super) async fn ticket_revocation_sequence(&self) -> Result<u64, CoreError> {
+        let started_at = Instant::now();
+        let seq = self.store.revocation_sequence().await?;
+        self.revocations.bootstrap(seq, started_at);
+        if seq > self.revocations.applied_seq() {
+            self.refresh_revocations(None).await?;
+        }
+        Ok(seq)
+    }
+
     /// Returns whether `ticket`'s root, path, or an ancestor was revoked after
     /// the ticket opened, failing closed on an invalid ancestor chain.
     fn revoked_since_open(&self, ticket: &AuthorityTicket) -> bool {
@@ -470,9 +486,7 @@ impl PermissionAuthority {
         operation: &OperationKind,
         step_output_runtime: &str,
     ) -> Result<AuthorityTicket, CoreError> {
-        let started_at = Instant::now();
-        let opened_seq = self.store.revocation_sequence().await?;
-        self.revocations.bootstrap(opened_seq, started_at);
+        let opened_seq = self.ticket_revocation_sequence().await?;
         self.open_ticket_at_sequence(
             session_id,
             workspace_root,
@@ -876,7 +890,7 @@ impl PermissionAuthority {
         &self,
         request: GateRequest<'_>,
     ) -> Result<Option<ExecutionPermit<McpCall>>, CoreError> {
-        let opened_seq = self.store.revocation_sequence().await?;
+        let opened_seq = self.ticket_revocation_sequence().await?;
         self.admit_broker_tool(McpCallAdmission {
             request,
             store: Some(&self.store),

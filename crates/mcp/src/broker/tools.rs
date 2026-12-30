@@ -204,8 +204,10 @@ impl McpBrokerService {
     }
 
     /// Evaluates read-only mode, configuration and persisted grants, then lets
-    /// the gate apply session grants. Persisted grants stay broker-owned until
-    /// E3 and take precedence, so the gate is consulted only without one.
+    /// the gate apply session grants. A persisted grant takes precedence, so
+    /// the gate is consulted only without one. These reads only pre-evaluate:
+    /// the transactional admission revalidates the call before it runs
+    /// (ADR-0016).
     async fn evaluate_effective_decision(
         &self,
         descriptor: &McpToolDescriptor,

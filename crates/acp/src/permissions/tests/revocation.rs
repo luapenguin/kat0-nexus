@@ -148,6 +148,69 @@ async fn cross_process_revocation_evicts_session_trust_and_cancels_pending_ticke
     Ok(())
 }
 
+// ADR-0016: without persisted trust, a mandatory-audit admission must not reuse
+// a fresh-but-older cache snapshot that predates a remote revocation.
+#[tokio::test]
+async fn remote_revocation_within_freshness_cap_blocks_session_trusted_write() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let db_path = temp.path().join("shared.db");
+    let workspace_dir = temp.path().join("project");
+    std::fs::create_dir_all(&workspace_dir)?;
+    let root = canonical_root(&workspace_dir)?;
+
+    let store_a = AsyncSqliteStore::open(&db_path).await?;
+    let store_b = AsyncSqliteStore::open(&db_path).await?;
+    let (mut manager, mut rx) = test_manager(
+        store_a.clone(),
+        SharedRedactor::default(),
+        ProtectedCredentialRoots::default(),
+        PermissionsConfig::default(),
+    );
+    manager.workspace_cfg.persist_trust = false;
+    let sid = SessionId::new("fresh-cap")?;
+    let runtime = RuntimeId::new("codex")?;
+    manager
+        .record_session_trust_for_test(sid.clone(), root.clone(), TrustScope::Session)
+        .await;
+    // Warms the cache so the next policy read is within the 1 s cap.
+    assert_eq!(
+        manager.effective_trust(&sid, &root).await?,
+        Some(TrustScope::Session)
+    );
+
+    // Another process revokes the root; no watcher runs in this process.
+    store_b
+        .revoke_workspace_trust(root.clone(), now_epoch_ms())
+        .await?;
+
+    let write = OperationKind::FilesystemWrite {
+        path: "file.txt".into(),
+    };
+    let auth = manager.authorize_decision(kat0_nexus_core::permissions::GateRequest {
+        session_id: &sid,
+        workspace_root: &root,
+        runtime_id: &runtime,
+        operation: &write,
+        runtime_decision: PermissionDecision::Allow,
+        tool_call_id: None,
+    });
+    tokio::pin!(auth);
+    // Either outcome other than a silent Allow is acceptable: a trust prompt
+    // or a denial both show the revocation was applied before admission.
+    let silent = tokio::select! {
+        frame = rx.recv() => {
+            frame.ok_or("outbound channel closed")?;
+            None
+        }
+        res = &mut auth => Some(res?),
+    };
+    assert_ne!(silent, Some(PermissionDecision::Allow));
+
+    store_a.shutdown(Duration::from_secs(2)).await?;
+    store_b.shutdown(Duration::from_secs(2)).await?;
+    Ok(())
+}
+
 fn canonical_root(path: &std::path::Path) -> Result<CanonicalWorkspaceRoot, CoreError> {
     let canonical = path
         .canonicalize()
