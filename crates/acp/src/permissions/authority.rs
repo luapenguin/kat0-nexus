@@ -16,9 +16,9 @@ use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::mcp::format_untrusted_mcp_output;
 use kat0_nexus_core::permissions::{
     AdmissionOutcome, ApprovalScope, CanonicalWorkspaceRoot, Command, ExecutionPermit, FsWrite,
-    McpCall, OperationFingerprint, OperationKind, PermissionAuditRecord, PermissionDecision,
-    PermitClass, PolicyCore, SessionPermissionMode, StepOutputScope, TicketState, TransitionError,
-    TrustScope, WorkspaceRootSet,
+    GateRequest, McpCall, OperationCategory, OperationFingerprint, OperationKind,
+    PermissionAuditRecord, PermissionDecision, PermitClass, PolicyCore, SessionPermissionMode,
+    StepOutputScope, TicketState, TransitionError, TrustScope, WorkspaceRootSet,
 };
 use kat0_nexus_core::redaction::{REDACT_BLOCKING_THRESHOLD_BYTES, SharedRedactor};
 use kat0_nexus_core::runtime::BoxFuture;
@@ -29,6 +29,8 @@ use kat0_nexus_mcp::{MAX_MCP_INLINE_BYTES, MAX_MCP_PREVIEW_BYTES, ToolEventRecor
 use kat0_nexus_store::AsyncSqliteStore;
 use tokio::time::Instant;
 
+use super::denial::{AUDIT_UNAVAILABLE_CATEGORY, AUDIT_UNAVAILABLE_REASON, STALE_TICKET_CATEGORY};
+use super::mediation::{STALE_TICKET_REASON, requires_permission_audit};
 use super::pending::{Attempt, PendingPermission};
 use super::session_grants::{GrantKey, SessionGrants};
 use crate::outbound_rpc::OutboundClientRpc;
@@ -598,6 +600,147 @@ impl PermissionAuthority {
         })
     }
 
+    pub(crate) fn broker_grant_generation(&self) -> u64 {
+        self.lock().session_grants.generation()
+    }
+
+    pub(crate) fn broker_session_grant(
+        &self,
+        session_id: &SessionId,
+        root: &CanonicalWorkspaceRoot,
+        qualified_tool: &str,
+    ) -> Option<PermissionDecision> {
+        self.lookup_grant(
+            session_id,
+            root,
+            &GrantKey::BrokerMcpTool(qualified_tool.to_owned()),
+        )
+    }
+
+    pub(crate) fn commit_broker_session_grant(
+        &self,
+        identity: &McpSessionIdentity,
+        qualified_tool: &str,
+        generation: u64,
+        decision: PermissionDecision,
+    ) -> bool {
+        let key = GrantKey::BrokerMcpTool(qualified_tool.to_owned());
+        let mut state = self.lock();
+        if !state.session_grants.is_current(
+            &identity.session_id,
+            &identity.workspace_root,
+            Some(&key),
+            generation,
+        ) {
+            return false;
+        }
+        state.session_grants.insert(
+            identity.session_id.clone(),
+            identity.workspace_root.clone(),
+            key,
+            decision,
+        );
+        true
+    }
+
+    pub(crate) fn revoke_broker_session(&self, session: &SessionId) {
+        self.lock().session_grants.revoke_broker_session(session);
+    }
+
+    /// Opens, audits and admits a broker MCP call the broker already decided
+    /// to allow. The evaluation audit precedes admission, as in mediation; a
+    /// missing mandatory audit or a stale ticket rejects the admission, which
+    /// is audited as a denial with the ticket id.
+    pub(crate) async fn admit_broker_call(
+        &self,
+        request: GateRequest<'_>,
+    ) -> Result<Option<ExecutionPermit<McpCall>>, CoreError> {
+        let OperationKind::McpTool {
+            server_name,
+            tool_name,
+            ..
+        } = request.operation
+        else {
+            return Ok(None);
+        };
+        if request.runtime_decision != PermissionDecision::Allow {
+            return Ok(None);
+        }
+        let mut ticket = self.open_ticket(
+            request.session_id,
+            request.workspace_root.clone(),
+            request.runtime_id,
+            request.operation,
+            super::step_outputs::STEP_OUTPUT_RUNTIME,
+        )?;
+        self.apply_policy(&mut ticket, PermissionDecision::Allow);
+        let ticket_id = ticket.id().to_owned();
+        let label = format!("{}:mcp:{server_name}/{tool_name}", request.runtime_id);
+        let audited = match self
+            .store
+            .record_permission_audit(PermissionAuditRecord {
+                audit_id: None,
+                workspace_root: request.workspace_root.clone(),
+                action: self
+                    .redactor
+                    .redact(&format!("permission_evaluated:{label}:ticket={ticket_id}")),
+                scope: PermissionDecision::Allow.as_str().to_owned(),
+                recorded_at_ms: now_epoch_ms(),
+            })
+            .await
+        {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(
+                    "failed recording admitted MCP call: {}",
+                    self.redactor.redact(&error.to_string())
+                );
+                false
+            }
+        };
+        let audit_failed = !audited
+            && requires_permission_audit(request.operation, OperationCategory::McpToolCall);
+        let admitted = self
+            .begin_admission(
+                &mut ticket,
+                request.session_id,
+                request.runtime_id,
+                request.operation,
+            )
+            .and_then(|mut outcome| {
+                outcome.mandatory_audit_failed = audit_failed;
+                McpCall::admit(ticket.core, outcome)
+            });
+        let error = match admitted {
+            Ok(permit) => return Ok(Some(permit)),
+            Err(error) => error,
+        };
+        tracing::warn!(
+            ticket = ticket_id,
+            %error,
+            "rejected MCP broker admission"
+        );
+        let (category, denial) = if audit_failed {
+            (
+                AUDIT_UNAVAILABLE_CATEGORY,
+                CoreError::PermissionDenied(AUDIT_UNAVAILABLE_REASON.to_owned()),
+            )
+        } else {
+            (
+                STALE_TICKET_CATEGORY,
+                CoreError::StaleRejected(STALE_TICKET_REASON.to_owned()),
+            )
+        };
+        self.audit_denied_mcp_call(
+            request.workspace_root.clone(),
+            &self
+                .redactor
+                .redact(&format!("{label}:{category}:ticket={ticket_id}")),
+        )
+        .await;
+        Err(denial)
+    }
+
     pub(super) fn is_ticket_grants_current(&self, ticket: &AuthorityTicket) -> bool {
         ticket.is_current(&self.lock().session_grants)
     }
@@ -619,7 +762,7 @@ impl PermissionAuthority {
     }
 
     #[cfg(test)]
-    pub(super) fn clear_session_trusts_for_test(&self) {
+    pub(crate) fn clear_session_trusts_for_test(&self) {
         self.lock().session_trusts.clear();
     }
 

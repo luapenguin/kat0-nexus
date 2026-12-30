@@ -18,6 +18,14 @@ use kat0_nexus_core::unicode::escape_for_prompt_title;
 use super::WorkspacePermissionManager;
 use crate::outbound_rpc::OutboundRpcError;
 
+/// Category of a denial caused by a missing mandatory permission audit.
+pub(super) const AUDIT_UNAVAILABLE_CATEGORY: &str = "audit_unavailable";
+/// Reason of a denial caused by a missing mandatory permission audit.
+pub(super) const AUDIT_UNAVAILABLE_REASON: &str =
+    "the required permission audit record could not be stored";
+/// Category of a denial caused by a stale permission ticket.
+pub(super) const STALE_TICKET_CATEGORY: &str = "stale_permission_ticket";
+
 /// Maximum bytes of the reason shown in a denial notice.
 const MAX_NOTICE_REASON_BYTES: usize = 256;
 /// Maximum wait for a slow client before the notice is dropped.
@@ -56,16 +64,13 @@ impl PolicyDenial {
 
     /// The mandatory audit record of an otherwise allowed operation was not stored.
     pub(super) fn audit_unavailable() -> Self {
-        Self::new(
-            "audit_unavailable",
-            "the required permission audit record could not be stored",
-        )
+        Self::new(AUDIT_UNAVAILABLE_CATEGORY, AUDIT_UNAVAILABLE_REASON)
     }
 
     /// The ticket was revoked, cancelled or no longer matches the operation
     /// when revalidated before its effect (`StaleRejected`, ADR-0015).
     pub(super) fn stale_rejected(reason: &'static str) -> Self {
-        Self::new("stale_permission_ticket", reason)
+        Self::new(STALE_TICKET_CATEGORY, reason)
     }
 
     /// A workspace trust decision chosen in a dialog could not be persisted.

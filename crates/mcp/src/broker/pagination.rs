@@ -32,7 +32,7 @@ impl McpBrokerService {
             ])));
         }
 
-        let Some(store) = &self.store else {
+        let Some(store) = &self.recall_store else {
             return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                 ContentBlock::text("session_recall unavailable: no local session store attached."),
             ])));
@@ -125,7 +125,7 @@ impl McpBrokerService {
             ])));
         }
 
-        let Some(store) = &self.store else {
+        let Some(store) = &self.recall_store else {
             return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                 ContentBlock::text(
                     "resolve_payload_ref unavailable: no local session store attached.",

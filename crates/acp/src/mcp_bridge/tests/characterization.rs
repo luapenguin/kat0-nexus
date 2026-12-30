@@ -11,7 +11,7 @@ use kat0_nexus_core::session::{ContentHash, EventId, PayloadBlob, SessionEvent};
 use kat0_nexus_core::time::now_epoch_ms;
 use kat0_nexus_core::traits::{McpGrantStore, SessionRecallStore};
 use kat0_nexus_mcp::{
-    BrokerBindTarget, LocalHttpBroker, McpBrokerService, McpBrokerServiceConfig,
+    BrokerBindTarget, LocalHttpBroker, McpBrokerService, McpBrokerServiceConfig, McpBrokerStores,
     McpToolInvocationResult, McpUpstreamClient, ToolRegistry,
 };
 use secrecy::ExposeSecret;
@@ -142,7 +142,7 @@ enum Interleaving {
 
 async fn start_broker(
     server: &AcpServer,
-    prompter: AcpMcpPrompter,
+    gate: AcpMcpGate,
     writer: Arc<PausedWriter>,
     upstream: Arc<Upstream>,
 ) -> Result<LocalHttpBroker, CoreError> {
@@ -163,25 +163,25 @@ async fn start_broker(
             limits: Default::default(),
         },
         SharedRedactor::default(),
-        Some(writer),
+        McpBrokerStores::shared(writer),
         None,
-        Arc::new(prompter),
+        Arc::new(gate),
         recorder,
     );
     LocalHttpBroker::start_scoped(BrokerBindTarget::ephemeral_loopback(), true, service).await
 }
 
 async fn run_call(case: Interleaving) -> TestResult {
-    let PrompterHarness {
+    let GateHarness {
         server,
         rpc,
         mut out_rx,
-        prompter,
+        gate,
         session_id,
         root,
         _temp: temp,
         ..
-    } = setup_prompter(None).await?;
+    } = setup_gate(None).await?;
     let _attempt = rpc.permissions.begin_attempt(&session_id);
     let path = temp.path().join("grants.db");
     let writer = Arc::new(PausedWriter {
@@ -190,7 +190,7 @@ async fn run_call(case: Interleaving) -> TestResult {
     });
     let other = AsyncSqliteStore::open(&path).await?;
     let upstream = Arc::new(Upstream::default());
-    let mut broker = start_broker(&server, prompter, writer.clone(), upstream.clone()).await?;
+    let mut broker = start_broker(&server, gate, writer.clone(), upstream.clone()).await?;
     let token = broker.issue_session_token(session_id.clone(), root.clone())?;
     let call = reqwest::Client::builder()
         .no_proxy()
@@ -306,14 +306,14 @@ async fn e0_late_elicitation_after_cancel_or_close_still_waits_for_the_client() 
     use kat0_nexus_core::runtime::RuntimeHostMediator;
 
     for close in [false, true] {
-        let PrompterHarness {
+        let GateHarness {
             server,
             session_id,
             turn,
             mut out_rx,
             _temp,
             ..
-        } = setup_prompter(None).await?;
+        } = setup_gate(None).await?;
         let state = server.state();
         state.client_capabilities.write().await.elicitation_url = true;
         let manager = state.permission_manager().ok_or("missing mediator")?;
@@ -365,16 +365,16 @@ async fn e0_late_elicitation_after_cancel_or_close_still_waits_for_the_client() 
 // with "MCP approval expired with its originating turn." and never invoke upstream.
 #[tokio::test]
 async fn approval_completing_after_turn_change_fails_as_expired() -> TestResult {
-    let PrompterHarness {
+    let GateHarness {
         server,
         rpc,
         mut out_rx,
-        prompter,
+        gate,
         session_id,
         root,
         _temp: temp,
         ..
-    } = setup_prompter(None).await?;
+    } = setup_gate(None).await?;
     let _attempt = rpc.permissions.begin_attempt(&session_id);
     let path = temp.path().join("grants-turn-change.db");
     let writer = Arc::new(PausedWriter {
@@ -382,7 +382,7 @@ async fn approval_completing_after_turn_change_fails_as_expired() -> TestResult 
         before_write: Gate::default(),
     });
     let upstream = Arc::new(Upstream::default());
-    let mut broker = start_broker(&server, prompter, writer, upstream.clone()).await?;
+    let mut broker = start_broker(&server, gate, writer, upstream.clone()).await?;
     let token = broker.issue_session_token(session_id.clone(), root)?;
     let call = reqwest::Client::builder()
         .no_proxy()

@@ -111,7 +111,7 @@ flowchart TB
 
 ## Notas
 
-- **Dependencias:** `mcp` y `runtimes` solo conocen el *trait* `PermissionGate` y el tipo `ExecutionPermit<K>`, ambos en `core`. Ninguno depende de `acp`, igual que hoy `McpPermissionPrompter` se implementa en `acp` y se inyecta en `mcp`.
+- **Dependencias:** `mcp` y `runtimes` solo conocen el *trait* `PermissionGate` y el tipo `ExecutionPermit<K>`, ambos en `core`. Ninguno depende de `acp`: `AcpMcpGate` implementa en `acp` el adaptador `McpCallGate` y se inyecta en `mcp`, y el puente STDIO usa `DenyOnAskPermissionGate` sin estado ACP.
 - **Dos vías de entrada MCP, una sola puerta:** Codex y Agy llaman al broker por HTTP loopback con el bearer de sesión. Claude, con `mcp.broker.transport = "auto"`, envía `mcp_message` por su canal de control STDIO, y el adaptador los entrega al broker con `sdk_message` dentro del mismo proceso. Las dos vías deben acabar en el mismo `PermissionGate` antes de `invoke_upstream`, de modo que ninguna se salte el ticket ni la auditoría.
 - **Enrutado de peticiones:** el Reader nunca espera al encolar, porque bloquearía el camino de control (`session/cancel`, revocación). Las peticiones sin sesión van a la cola global; las que llevan `sessionId` buscan su `Sender` en `SessionRegistry` y se encolan con `try_send`, respondiendo `-32000` si la cola está llena. `session/close` va por la cola de su sesión para no adelantar a un prompt ya encolado.
 - **Qué incrementa el contador:** toda escritura que restringe permisos (revocar la confianza de un workspace, revocar un grant, añadir un `Deny` persistente) incrementa `global_revocation_seq` en la misma transacción.

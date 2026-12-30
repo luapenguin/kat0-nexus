@@ -12,11 +12,14 @@ use kat0_nexus_core::jsonrpc::map_json_strings;
 use kat0_nexus_core::mcp::{
     McpToolDescriptor, McpToolGrant, format_untrusted_mcp_output, sanitize_mcp_metadata_text,
 };
-use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision};
-use kat0_nexus_core::session::SessionId;
+use kat0_nexus_core::permissions::{
+    CanonicalWorkspaceRoot, ExecutionPermit, GateRequest, McpCall, OperationKind,
+    PermissionDecision,
+};
+use kat0_nexus_core::session::{RuntimeId, SessionId};
 use kat0_nexus_core::text::truncate_utf8;
 use kat0_nexus_core::time::now_epoch_ms;
-use kat0_nexus_core::traits::McpTurnContext;
+use kat0_nexus_core::traits::{McpSessionIdentity, McpTurnContext};
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
@@ -40,6 +43,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     BrokerSessionBinding, McpApproval, McpApprovalOutcome, McpApprovalRequest, McpBrokerService,
+    qualified_tool_key,
 };
 
 const APPROVAL_ARGS_PREVIEW_BYTES: usize = 512;
@@ -55,6 +59,25 @@ fn tool_error_response(message: impl Into<String>) -> CallToolResponse {
     CallToolResponse::Complete(CallToolResult::error(vec![ContentBlock::text(
         message.into(),
     )]))
+}
+
+fn expired_approval() -> Box<CallToolResponse> {
+    Box::new(tool_error_response(
+        "MCP approval expired with its originating turn.",
+    ))
+}
+
+fn session_approval_unavailable() -> Box<CallToolResponse> {
+    Box::new(tool_error_response(
+        "MCP session approval requires an active trusted workspace.",
+    ))
+}
+
+fn policy_denied(descriptor: &McpToolDescriptor) -> Box<CallToolResponse> {
+    Box::new(tool_error_response(format!(
+        "policy denied MCP tool '{}' (server '{}')",
+        descriptor.name, descriptor.server_name
+    )))
 }
 
 async fn race_with_cancellation<T, Fut>(
@@ -93,10 +116,71 @@ where
     }
 }
 
+/// Session of unbound STDIO calls, which have no grant scope.
+const STANDALONE_SESSION_ID: &str = "standalone-mcp";
+/// Root of calls without a bound workspace; it never matches a grant scope.
+const UNBOUND_WORKSPACE_ROOT: &str = "/";
+/// Runtime of calls without an active ACP turn.
+const BRIDGE_RUNTIME_ID: &str = "mcp-bridge";
+
+/// Identity a [`GateRequest`] carries for one MCP call: the active turn, else
+/// the authenticated binding, else the standalone constants.
+struct GateIdentity {
+    session_id: SessionId,
+    workspace_root: CanonicalWorkspaceRoot,
+    runtime_id: RuntimeId,
+}
+
+impl GateIdentity {
+    fn resolve(
+        turn: Option<&McpTurnContext>,
+        binding: Option<&BrokerSessionBinding>,
+        workspace_root: Option<&CanonicalWorkspaceRoot>,
+    ) -> Result<Self, CoreError> {
+        let session_id = match turn
+            .map(|turn| &turn.session)
+            .or_else(|| binding.map(|binding| &binding.identity))
+        {
+            Some(identity) => identity.session_id.clone(),
+            None => SessionId::new(STANDALONE_SESSION_ID)?,
+        };
+        let workspace_root = match workspace_root {
+            Some(root) => root.clone(),
+            None => CanonicalWorkspaceRoot::new(UNBOUND_WORKSPACE_ROOT)?,
+        };
+        let runtime_id = match turn {
+            Some(turn) => turn.runtime_id.clone(),
+            None => RuntimeId::new(BRIDGE_RUNTIME_ID)?,
+        };
+        Ok(Self {
+            session_id,
+            workspace_root,
+            runtime_id,
+        })
+    }
+
+    fn request<'a>(
+        &'a self,
+        operation: &'a OperationKind,
+        runtime_decision: PermissionDecision,
+    ) -> GateRequest<'a> {
+        GateRequest {
+            session_id: &self.session_id,
+            workspace_root: &self.workspace_root,
+            runtime_id: &self.runtime_id,
+            operation,
+            runtime_decision,
+            tool_call_id: None,
+        }
+    }
+}
+
 struct PreparedToolCall {
     turn: Option<McpTurnContext>,
     descriptor: McpToolDescriptor,
     workspace_root: Option<CanonicalWorkspaceRoot>,
+    identity: GateIdentity,
+    operation: OperationKind,
     grant_generation: u64,
     workspace_generation: u64,
     decision: PermissionDecision,
@@ -120,11 +204,15 @@ impl McpBrokerService {
         binding.map(|binding| binding.identity.session_id.clone())
     }
 
+    /// Evaluates read-only mode, configuration and persisted grants, then lets
+    /// the gate apply session grants. Persisted grants stay broker-owned until
+    /// E3 and take precedence, so the gate is consulted only without one.
     async fn evaluate_effective_decision(
         &self,
         descriptor: &McpToolDescriptor,
         workspace_root: Option<&CanonicalWorkspaceRoot>,
-        turn: Option<&McpTurnContext>,
+        identity: &GateIdentity,
+        operation: &OperationKind,
     ) -> Result<PermissionDecision, CoreError> {
         if self.config.read_only && (descriptor.sensitive || descriptor.external_resource) {
             return Ok(PermissionDecision::Deny);
@@ -132,7 +220,7 @@ impl McpBrokerService {
         let mut evaluator = McpPolicyEvaluator::new(self.config.permissions.clone());
         let key = qualified_grant_key(descriptor);
         let mut persisted = None;
-        if let (Some(store), Some(ws)) = (&self.store, workspace_root) {
+        if let (Some(store), Some(ws)) = (&self.grant_store, workspace_root) {
             persisted = store
                 .get_mcp_tool_grant(ws.clone(), key.clone())
                 .await?
@@ -156,15 +244,13 @@ impl McpBrokerService {
             descriptor.external_resource,
             PermissionDecision::Allow,
         );
-        if persisted.is_none()
-            && baseline != PermissionDecision::Deny
-            && let Some(turn) = turn.filter(|turn| turn.workspace_trusted)
-            && workspace_root == Some(&turn.session.workspace_root)
-            && let Some(grant) = self.session_grants.lock().await.lookup(&turn.session, &key)
-        {
-            return Ok(grant);
+        if persisted.is_some() || baseline == PermissionDecision::Deny {
+            return Ok(baseline);
         }
-        Ok(baseline)
+        self.gate
+            .permission_gate()
+            .authorize_decision(identity.request(operation, baseline))
+            .await
     }
 
     async fn prepare_target_tool_call(
@@ -200,12 +286,24 @@ impl McpBrokerService {
             )));
         }
 
-        let (grant_generation, workspace_generation) = {
-            let grants = self.session_grants.lock().await;
-            (grants.generation, grants.workspace_generation)
+        let identity =
+            GateIdentity::resolve(turn.as_ref(), explicit_binding, workspace_root.as_ref())
+                .map_err(|err| Box::new(tool_error_response(self.redact_str(&err.to_string()))))?;
+        let operation = OperationKind::McpTool {
+            server_name: descriptor.server_name.clone(),
+            tool_name: descriptor.upstream_name.clone(),
+            sensitive: descriptor.sensitive,
+            external_resource: descriptor.external_resource,
         };
+        let grant_generation = self.gate.grant_generation();
+        let workspace_generation = self.workspace_generation.load(Ordering::Acquire);
         let decision = match self
-            .evaluate_effective_decision(&descriptor, workspace_root.as_ref(), turn.as_ref())
+            .evaluate_effective_decision(
+                &descriptor,
+                workspace_root.as_ref(),
+                &identity,
+                &operation,
+            )
             .await
         {
             Ok(d) => d,
@@ -231,6 +329,8 @@ impl McpBrokerService {
             turn,
             descriptor,
             workspace_root,
+            identity,
+            operation,
             grant_generation,
             workspace_generation,
             decision,
@@ -240,280 +340,286 @@ impl McpBrokerService {
         })
     }
 
-    async fn revalidate_and_commit_approval<'a>(
+    fn check_revocation(
         &self,
-        prepared: &PreparedToolCall,
-        approval: Option<McpApproval<'a>>,
-        explicit_binding: Option<&BrokerSessionBinding>,
+        binding: Option<&BrokerSessionBinding>,
     ) -> Result<(), Box<CallToolResponse>> {
-        let Some((outcome, completion)) = approval else {
-            return Ok(());
-        };
-
         if self.revoked.load(Ordering::Acquire)
-            || explicit_binding.is_some_and(|binding| binding.revoked.is_cancelled())
+            || binding.is_some_and(|binding| binding.revoked.is_cancelled())
         {
-            if let Some(complete) = completion {
-                complete.finish(false).await;
-            }
             return Err(Box::new(tool_error_response(
                 "MCP access was revoked before execution; tool call cancelled.",
             )));
         }
+        Ok(())
+    }
+
+    fn check_workspace_approval(
+        &self,
+        prepared: &PreparedToolCall,
+        binding: Option<&BrokerSessionBinding>,
+    ) -> Result<(), Box<CallToolResponse>> {
+        self.check_revocation(binding)?;
+        if prepared.workspace_generation != self.workspace_generation.load(Ordering::Acquire) {
+            return Err(Box::new(tool_error_response(
+                "MCP workspace approval was revoked.",
+            )));
+        }
+        Ok(())
+    }
+
+    async fn revalidate_turn(
+        &self,
+        turn: Option<&McpTurnContext>,
+    ) -> Result<(), Box<CallToolResponse>> {
+        if let Some(turn) = turn {
+            let current = self
+                .recorder
+                .resolve_turn(Some(&turn.session))
+                .await
+                .ok()
+                .flatten();
+            if current.as_ref() != Some(turn) {
+                return Err(expired_approval());
+            }
+        }
+        Ok(())
+    }
+
+    async fn admit_target_tool(
+        &self,
+        prepared: &PreparedToolCall,
+        approval: Option<McpApproval<'_>>,
+        binding: Option<&BrokerSessionBinding>,
+    ) -> Result<ExecutionPermit<McpCall>, Box<CallToolResponse>> {
+        let (outcome, completion) = approval.unzip();
+        let completion = completion.flatten();
+        let is_live = completion
+            .as_ref()
+            .map(|completion| completion.is_live.as_ref());
+        let result: Result<_, Box<CallToolResponse>> = async {
+            self.check_revocation(binding)?;
+            if let Some(outcome) = outcome {
+                self.revalidate_approval(prepared, outcome, is_live, binding)
+                    .await?;
+            }
+            if is_live.is_some_and(|is_live| !is_live()) {
+                return Err(expired_approval());
+            }
+            // Only a user approval or a policy `Allow` reaches admission.
+            let runtime_decision = if outcome.is_some() {
+                PermissionDecision::Allow
+            } else {
+                prepared.decision
+            };
+            let identity = &prepared.identity;
+            let permit = self
+                .gate
+                .permission_gate()
+                .authorize_mcp_call(identity.request(&prepared.operation, runtime_decision))
+                .await
+                .map_err(|err| Box::new(tool_error_response(self.redact_str(&err.to_string()))))?;
+            let permit = permit
+                .filter(|permit| {
+                    let fingerprint = permit.fingerprint();
+                    fingerprint.session_id() == &identity.session_id
+                        && fingerprint.effective_root() == &identity.workspace_root
+                        && fingerprint.runtime_id() == &identity.runtime_id
+                        && fingerprint.operation() == &prepared.operation
+                })
+                .ok_or_else(|| Box::new(tool_error_response("MCP execution permission denied.")))?;
+            // Grants are committed only once the gate has admitted the call.
+            if let Some(outcome) = outcome {
+                self.commit_approval(prepared, outcome, is_live, binding)
+                    .await?;
+            }
+            self.revalidate_turn(prepared.turn.as_ref()).await?;
+            if outcome == Some(McpApprovalOutcome::AllowPersistent) {
+                self.check_workspace_approval(prepared, binding)?;
+            }
+            self.check_revocation(binding)?;
+            Ok(permit)
+        }
+        .await;
+
+        if let Some(complete) = completion
+            && !complete.finish(result.is_ok()).await
+            && result.is_ok()
+        {
+            return Err(expired_approval());
+        }
+        let permit = result?;
+        self.check_revocation(binding)?;
+        Ok(permit)
+    }
+
+    /// Session identity that may hold session grants: an active trusted turn
+    /// on the call's own workspace.
+    fn grantable_session(prepared: &PreparedToolCall) -> Option<&McpSessionIdentity> {
+        prepared
+            .turn
+            .as_ref()
+            .filter(|turn| {
+                turn.workspace_trusted
+                    && prepared.workspace_root.as_ref() == Some(&turn.session.workspace_root)
+            })
+            .map(|turn| &turn.session)
+    }
+
+    /// Revalidates a user decision against the turn, revocation and refreshed
+    /// policy. Denials end here (`DenySession` is recorded); approvals are
+    /// committed by [`Self::commit_approval`] after admission.
+    async fn revalidate_approval(
+        &self,
+        prepared: &PreparedToolCall,
+        outcome: McpApprovalOutcome,
+        is_live: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        binding: Option<&BrokerSessionBinding>,
+    ) -> Result<(), Box<CallToolResponse>> {
+        let original_turn = prepared.turn.as_ref();
+        self.revalidate_turn(original_turn).await?;
+        if is_live.is_some_and(|is_live| !is_live()) {
+            return Err(expired_approval());
+        }
+        self.check_revocation(binding)?;
+        let descriptor = &prepared.descriptor;
+        let root = prepared.workspace_root.as_ref();
+        let session = Self::grantable_session(prepared);
+        let key = qualified_grant_key(descriptor);
 
         if matches!(
             outcome,
             McpApprovalOutcome::Deny | McpApprovalOutcome::DenySession
         ) {
             if outcome == McpApprovalOutcome::DenySession
-                && let Some(turn) = prepared.turn.as_ref().filter(|turn| {
-                    turn.workspace_trusted
-                        && prepared.workspace_root.as_ref() == Some(&turn.session.workspace_root)
-                })
+                && let Some(identity) = session
             {
-                let mut grants = self.session_grants.lock().await;
-                if prepared.grant_generation == grants.generation {
-                    grants.insert(
-                        turn.session.clone(),
-                        qualified_grant_key(&prepared.descriptor),
-                        PermissionDecision::Deny,
-                    );
-                }
-            }
-            if let Some(complete) = completion {
-                complete.finish(false).await;
+                self.gate.commit_session_grant(
+                    identity,
+                    &key,
+                    prepared.grant_generation,
+                    PermissionDecision::Deny,
+                );
             }
             return Err(Box::new(tool_error_response(format!(
                 "user denied MCP tool '{}' (server '{}')",
-                prepared.descriptor.name, prepared.descriptor.server_name
+                descriptor.name, descriptor.server_name
             ))));
         }
 
-        // Revalidate turn identity, workspace trust, and effective policy
-        // after human approval so a concurrent Deny always wins.
-        let current_turn = if let Some(original_turn) = &prepared.turn {
-            let resolved = self
-                .recorder
-                .resolve_turn(Some(&original_turn.session))
-                .await
-                .ok()
-                .flatten();
-            if resolved.as_ref() != Some(original_turn) {
-                if let Some(complete) = completion {
-                    complete.finish(false).await;
-                }
-                return Err(Box::new(tool_error_response(
-                    "MCP approval expired with its originating turn.",
-                )));
-            }
-            resolved
-        } else {
-            None
-        };
-
-        if current_turn
-            .as_ref()
-            .is_some_and(|turn| !turn.workspace_trusted)
-            && (prepared.descriptor.sensitive || prepared.descriptor.external_resource)
-        {
-            if let Some(complete) = completion {
-                complete.finish(false).await;
-            }
-            return Err(Box::new(tool_error_response(
-                "This MCP tool requires a trusted workspace.",
-            )));
-        }
-
-        let refreshed_decision = match self
-            .evaluate_effective_decision(
-                &prepared.descriptor,
-                prepared.workspace_root.as_ref(),
-                current_turn.as_ref(),
-            )
+        let refreshed_decision = self
+            .evaluate_effective_decision(descriptor, root, &prepared.identity, &prepared.operation)
             .await
-        {
-            Ok(decision) => decision,
-            Err(err) => {
-                if let Some(complete) = completion {
-                    complete.finish(false).await;
-                }
-                let msg = self.redact_str(&format!("policy evaluation error: {err}"));
-                return Err(Box::new(tool_error_response(msg)));
-            }
-        };
+            .map_err(|err| {
+                Box::new(tool_error_response(
+                    self.redact_str(&format!("policy evaluation error: {err}")),
+                ))
+            })?;
         if refreshed_decision == PermissionDecision::Deny {
-            if let Some(complete) = completion {
-                complete.finish(false).await;
-            }
-            return Err(Box::new(tool_error_response(format!(
-                "policy denied MCP tool '{}' (server '{}')",
-                prepared.descriptor.name, prepared.descriptor.server_name
-            ))));
+            return Err(policy_denied(descriptor));
         }
-
-        // Verify approval liveness BEFORE installing grants without closing the
-        // card prematurely; card closure reflects the final authorization result.
-        if completion.as_ref().is_some_and(|c| !c.is_live()) {
-            if let Some(complete) = completion {
-                complete.finish(false).await;
-            }
-            return Err(Box::new(tool_error_response(
-                "MCP approval expired with its originating turn.",
-            )));
+        self.check_revocation(binding)?;
+        if is_live.is_some_and(|is_live| !is_live()) {
+            return Err(expired_approval());
         }
+        if outcome == McpApprovalOutcome::AllowSession && session.is_none() {
+            return Err(session_approval_unavailable());
+        }
+        Ok(())
+    }
 
-        let grant_result: Result<(), Box<CallToolResponse>> = match outcome {
-            McpApprovalOutcome::AllowOnce => Ok(()),
+    /// Commits an admitted approval: a session grant through the gate or a
+    /// workspace grant through the broker's grant store (until E3).
+    async fn commit_approval(
+        &self,
+        prepared: &PreparedToolCall,
+        outcome: McpApprovalOutcome,
+        is_live: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        binding: Option<&BrokerSessionBinding>,
+    ) -> Result<(), Box<CallToolResponse>> {
+        let descriptor = &prepared.descriptor;
+        let root = prepared.workspace_root.as_ref();
+        let key = qualified_grant_key(descriptor);
+        match outcome {
             McpApprovalOutcome::AllowSession => {
-                let Some(turn) = current_turn.as_ref().filter(|turn| {
-                    turn.workspace_trusted
-                        && prepared.workspace_root.as_ref() == Some(&turn.session.workspace_root)
-                }) else {
-                    if let Some(complete) = completion {
-                        complete.finish(false).await;
-                    }
-                    return Err(Box::new(tool_error_response(
-                        "MCP session approval requires an active trusted workspace.",
-                    )));
-                };
-                let mut grants = self.session_grants.lock().await;
-                if prepared.grant_generation != grants.generation {
-                    drop(grants);
-                    if let Some(complete) = completion {
-                        complete.finish(false).await;
-                    }
+                let identity =
+                    Self::grantable_session(prepared).ok_or_else(session_approval_unavailable)?;
+                if !self.gate.commit_session_grant(
+                    identity,
+                    &key,
+                    prepared.grant_generation,
+                    PermissionDecision::Allow,
+                ) {
                     return Err(Box::new(tool_error_response(
                         "MCP session approval was revoked.",
                     )));
                 }
-                grants.insert(
-                    turn.session.clone(),
-                    qualified_grant_key(&prepared.descriptor),
-                    PermissionDecision::Allow,
-                );
-                Ok(())
             }
             McpApprovalOutcome::AllowPersistent => {
-                if let (Some(store), Some(ws)) = (&self.store, prepared.workspace_root.clone()) {
-                    // Serialize durable grants with workspace revocation and fail closed
-                    // if reading persisted Deny grants fails.
-                    let grants = self.session_grants.lock().await;
-                    if prepared.workspace_generation != grants.workspace_generation
-                        || explicit_binding.is_some_and(|binding| binding.revoked.is_cancelled())
-                    {
-                        drop(grants);
-                        if let Some(complete) = completion {
-                            complete.finish(false).await;
-                        }
-                        return Err(Box::new(tool_error_response(
-                            "MCP workspace approval was revoked.",
-                        )));
+                self.check_workspace_approval(prepared, binding)?;
+                if let (Some(store), Some(root)) = (&self.grant_store, root) {
+                    // Check both keys immediately before writing. E3 will make these
+                    // checks and the write a single SQLite transaction.
+                    let is_denied = async {
+                        let primary = store.get_mcp_tool_grant(root.clone(), key.clone()).await?;
+                        let legacy_denied = descriptor.name != key
+                            && store
+                                .get_mcp_tool_grant(root.clone(), descriptor.name.clone())
+                                .await?
+                                .is_some_and(|grant| grant.decision == PermissionDecision::Deny);
+                        Ok::<_, CoreError>(
+                            legacy_denied
+                                || primary.is_some_and(|grant| {
+                                    grant.decision == PermissionDecision::Deny
+                                }),
+                        )
                     }
-                    let key = qualified_grant_key(&prepared.descriptor);
-                    let primary_grant =
-                        match store.get_mcp_tool_grant(ws.clone(), key.clone()).await {
-                            Ok(grant) => grant,
-                            Err(err) => {
-                                drop(grants);
-                                tracing::warn!(
-                                    "failed to verify persisted MCP tool grant: {}",
-                                    self.redact_str(&err.to_string())
-                                );
-                                if let Some(complete) = completion {
-                                    complete.finish(false).await;
-                                }
-                                return Err(Box::new(tool_error_response(
-                                    "MCP workspace approval could not verify persisted grant.",
-                                )));
-                            }
-                        };
-                    let legacy_denied = if prepared.descriptor.name != key {
-                        match store
-                            .get_mcp_tool_grant(ws.clone(), prepared.descriptor.name.clone())
-                            .await
-                        {
-                            Ok(grant) => {
-                                grant.is_some_and(|g| g.decision == PermissionDecision::Deny)
-                            }
-                            Err(err) => {
-                                drop(grants);
-                                tracing::warn!(
-                                    "failed to verify legacy persisted MCP tool grant: {}",
-                                    self.redact_str(&err.to_string())
-                                );
-                                if let Some(complete) = completion {
-                                    complete.finish(false).await;
-                                }
-                                return Err(Box::new(tool_error_response(
-                                    "MCP workspace approval could not verify persisted grant.",
-                                )));
-                            }
-                        }
-                    } else {
-                        false
-                    };
-                    let denied_now = primary_grant
-                        .is_some_and(|g| g.decision == PermissionDecision::Deny)
-                        || legacy_denied;
-                    if denied_now {
-                        drop(grants);
-                        if let Some(complete) = completion {
-                            complete.finish(false).await;
-                        }
-                        return Err(Box::new(tool_error_response(format!(
-                            "policy denied MCP tool '{}' (server '{}')",
-                            prepared.descriptor.name, prepared.descriptor.server_name
-                        ))));
+                    .await
+                    .map_err(|err| {
+                        tracing::warn!(
+                            "failed to verify persisted MCP tool grant: {}",
+                            self.redact_str(&err.to_string())
+                        );
+                        Box::new(tool_error_response(
+                            "MCP workspace approval could not verify persisted grant.",
+                        ))
+                    })?;
+                    if is_denied {
+                        return Err(policy_denied(descriptor));
                     }
-                    if let Err(err) = store
+                    self.check_workspace_approval(prepared, binding)?;
+                    if is_live.is_some_and(|is_live| !is_live()) {
+                        return Err(expired_approval());
+                    }
+                    store
                         .set_mcp_tool_grant(McpToolGrant {
-                            workspace_root: ws,
+                            workspace_root: root.clone(),
                             tool_name: key,
                             decision: PermissionDecision::Allow,
                             updated_at_ms: now_epoch_ms(),
                         })
                         .await
-                    {
-                        drop(grants);
-                        tracing::warn!(
-                            "failed to persist MCP tool grant: {}",
-                            self.redact_str(&err.to_string())
-                        );
-                        if let Some(complete) = completion {
-                            complete.finish(false).await;
-                        }
-                        return Err(Box::new(tool_error_response(
-                            "MCP workspace approval could not be stored.",
-                        )));
-                    }
+                        .map_err(|err| {
+                            tracing::warn!(
+                                "failed to persist MCP tool grant: {}",
+                                self.redact_str(&err.to_string())
+                            );
+                            Box::new(tool_error_response(
+                                "MCP workspace approval could not be stored.",
+                            ))
+                        })?;
                 }
-                Ok(())
             }
-            McpApprovalOutcome::Deny | McpApprovalOutcome::DenySession => Ok(()),
-        };
-        grant_result?;
-
-        if self.revoked.load(Ordering::Acquire) {
-            if let Some(complete) = completion {
-                complete.finish(false).await;
-            }
-            return Err(Box::new(tool_error_response(
-                "MCP access was revoked before execution; tool call cancelled.",
-            )));
-        }
-
-        if let Some(complete) = completion
-            && !complete.finish(true).await
-        {
-            return Err(Box::new(tool_error_response(
-                "MCP approval expired with its originating turn.",
-            )));
+            McpApprovalOutcome::AllowOnce
+            | McpApprovalOutcome::Deny
+            | McpApprovalOutcome::DenySession => {}
         }
         Ok(())
     }
 
-    async fn invoke_and_record_target_tool(
+    async fn invoke_upstream(
         &self,
+        _permit: ExecutionPermit<McpCall>,
         prepared: PreparedToolCall,
         arguments: Option<Map<String, Value>>,
         exec_deadline: Instant,
@@ -643,7 +749,7 @@ impl McpBrokerService {
                 // Human approval runs outside `broker_budget` and is bounded only
                 // by session revocation, transport/request cancellation, and the
                 // ACP attempt defensive cap.
-                let prompt = self.prompter.prepare_approval(McpApprovalRequest {
+                let prompt = self.gate.prepare_approval(McpApprovalRequest {
                     server_name: prepared.descriptor.server_name.clone(),
                     tool_name: prepared.descriptor.name.clone(),
                     description: prepared.redacted_description.clone(),
@@ -669,13 +775,14 @@ impl McpBrokerService {
         // so unrelated concurrent approvals never extend an in-flight upstream call.
         let exec_deadline = Instant::now() + remaining_budget;
         let post_phase = async move {
-            if let Err(response) = self
-                .revalidate_and_commit_approval(&prepared, approval_result, explicit_binding)
+            let permit = match self
+                .admit_target_tool(&prepared, approval_result, explicit_binding)
                 .await
             {
-                return Ok(*response);
-            }
-            self.invoke_and_record_target_tool(prepared, arguments, exec_deadline)
+                Ok(permit) => permit,
+                Err(response) => return Ok(*response),
+            };
+            self.invoke_upstream(permit, prepared, arguments, exec_deadline)
                 .await
         };
 
@@ -765,7 +872,7 @@ impl McpBrokerService {
             ));
         };
 
-        if self.store.is_some()
+        if self.recall_store.is_some()
             && let Some(builtin) = build_builtin_session_tools()
                 .into_iter()
                 .find(|t| t.name.as_ref() == name)
@@ -932,7 +1039,7 @@ impl McpBrokerService {
                 })
                 .collect(),
         };
-        if self.store.is_some() {
+        if self.recall_store.is_some() {
             tools.extend(build_builtin_session_tools());
         }
         ListToolsResult::with_all_items(tools)
@@ -1118,7 +1225,7 @@ impl McpBrokerService {
 }
 
 fn qualified_grant_key(descriptor: &McpToolDescriptor) -> String {
-    format!("{}/{}", descriptor.server_name, descriptor.upstream_name)
+    qualified_tool_key(&descriptor.server_name, &descriptor.upstream_name)
 }
 
 fn format_approval_args_preview(redacted_args: &str) -> String {
@@ -1230,8 +1337,9 @@ fn json_object(value: Value) -> JsonObject {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{DenyOnAskPrompter, McpBrokerServiceConfig, NoopToolEventRecorder};
+    use super::super::{McpBrokerServiceConfig, McpBrokerStores, NoopToolEventRecorder};
     use super::*;
+    use crate::DenyOnAskPermissionGate;
     use crate::client::ToolRegistry;
     use kat0_nexus_core::config::{McpPermissions, PayloadLimits};
     use kat0_nexus_core::redaction::SharedRedactor;
@@ -1254,9 +1362,9 @@ mod tests {
                 limits: PayloadLimits::default(),
             },
             redactor,
+            McpBrokerStores::default(),
             None,
-            None,
-            Arc::new(DenyOnAskPrompter),
+            Arc::new(DenyOnAskPermissionGate),
             Arc::new(NoopToolEventRecorder),
         );
         let nested = (0..200).fold(Value::String("deep-secret".to_owned()), |child, _| {
@@ -1399,9 +1507,9 @@ mod tests {
                 limits: PayloadLimits::default(),
             },
             SharedRedactor::default(),
+            McpBrokerStores::default(),
             None,
-            None,
-            Arc::new(DenyOnAskPrompter),
+            Arc::new(DenyOnAskPermissionGate),
             Arc::new(FixedTurnRecorder(turn)),
         );
         for blocked in ["sensitive_tool", "external_tool"] {
@@ -1434,13 +1542,15 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use crate::broker::{McpPermissionPrompter, ToolEventRecorder};
+        use crate::broker::{McpCallGate, ToolEventRecorder};
         use crate::client::{McpToolInvocationResult, McpUpstreamClient};
         use kat0_nexus_core::error::CoreError;
-        use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+        use kat0_nexus_core::permissions::{
+            CanonicalWorkspaceRoot, Command, FsWrite, PermissionGate,
+        };
         use kat0_nexus_core::runtime::BoxFuture;
         use kat0_nexus_core::session::{RuntimeId, SessionId, TurnId};
-        use kat0_nexus_core::traits::{McpBrokerStore, McpSessionIdentity, McpTurnContext};
+        use kat0_nexus_core::traits::{McpSessionIdentity, McpTurnContext};
         use kat0_nexus_store::AsyncSqliteStore;
 
         struct StubUpstream {
@@ -1491,17 +1601,82 @@ mod tests {
             }
         }
 
-        struct ScriptedPrompter {
+        struct ScriptedGate {
             prompts: AtomicUsize,
+            grants: std::sync::Mutex<std::collections::HashMap<String, PermissionDecision>>,
             outcome: tokio::sync::Mutex<McpApprovalOutcome>,
             before_persistent_reply: tokio::sync::Notify,
             release_persistent_reply: tokio::sync::Notify,
         }
-        impl McpPermissionPrompter for ScriptedPrompter {
-            fn request_approval(
+        // The gate, not the broker, applies session grants (`authorize_decision`).
+        impl PermissionGate for ScriptedGate {
+            fn authorize_fs_write<'a>(
+                &'a self,
+                request: GateRequest<'a>,
+            ) -> BoxFuture<'a, Result<Option<ExecutionPermit<FsWrite>>, CoreError>> {
+                DenyOnAskPermissionGate.authorize_fs_write(request)
+            }
+
+            fn authorize_command<'a>(
+                &'a self,
+                request: GateRequest<'a>,
+            ) -> BoxFuture<'a, Result<Option<ExecutionPermit<Command>>, CoreError>> {
+                DenyOnAskPermissionGate.authorize_command(request)
+            }
+
+            fn authorize_mcp_call<'a>(
+                &'a self,
+                request: GateRequest<'a>,
+            ) -> BoxFuture<'a, Result<Option<ExecutionPermit<McpCall>>, CoreError>> {
+                DenyOnAskPermissionGate.authorize_mcp_call(request)
+            }
+
+            fn authorize_decision<'a>(
+                &'a self,
+                request: GateRequest<'a>,
+            ) -> BoxFuture<'a, Result<PermissionDecision, CoreError>> {
+                Box::pin(async move {
+                    let OperationKind::McpTool {
+                        server_name,
+                        tool_name,
+                        ..
+                    } = request.operation
+                    else {
+                        return Ok(PermissionDecision::Deny);
+                    };
+                    let grant = self
+                        .grants
+                        .lock()
+                        .map_err(|_| CoreError::Runtime("poisoned test grants".into()))?
+                        .get(&qualified_tool_key(server_name, tool_name))
+                        .copied();
+                    Ok(grant.unwrap_or(request.runtime_decision))
+                })
+            }
+        }
+
+        impl McpCallGate for ScriptedGate {
+            fn permission_gate(&self) -> &dyn PermissionGate {
+                self
+            }
+
+            fn commit_session_grant(
+                &self,
+                _identity: &McpSessionIdentity,
+                key: &str,
+                _generation: u64,
+                decision: PermissionDecision,
+            ) -> bool {
+                self.grants.lock().is_ok_and(|mut grants| {
+                    grants.insert(key.to_owned(), decision);
+                    true
+                })
+            }
+
+            fn prepare_approval(
                 &self,
                 _: McpApprovalRequest,
-            ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>> {
+            ) -> BoxFuture<'_, Result<crate::McpApproval<'_>, CoreError>> {
                 self.prompts.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async move {
                     let outcome = *self.outcome.lock().await;
@@ -1509,7 +1684,7 @@ mod tests {
                         self.before_persistent_reply.notify_one();
                         self.release_persistent_reply.notified().await;
                     }
-                    Ok(outcome)
+                    Ok((outcome, None))
                 })
             }
         }
@@ -1555,16 +1730,15 @@ mod tests {
         let registry = ToolRegistry::new(vec![upstream.clone()]);
         assert!(registry.refresh().await.is_empty());
 
-        let prompter = Arc::new(ScriptedPrompter {
+        let gate = Arc::new(ScriptedGate {
             prompts: AtomicUsize::new(0),
+            grants: std::sync::Mutex::default(),
             outcome: tokio::sync::Mutex::new(McpApprovalOutcome::AllowSession),
             before_persistent_reply: tokio::sync::Notify::new(),
             release_persistent_reply: tokio::sync::Notify::new(),
         });
         let recorder = Arc::new(OptionalTurnRecorder(tokio::sync::Mutex::new(None)));
-        let grants = Arc::new(tokio::sync::Mutex::new(
-            crate::session_grants::SessionGrants::default(),
-        ));
+        let workspace_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let broker = McpBrokerService::new(
             registry,
             McpBrokerServiceConfig {
@@ -1575,12 +1749,12 @@ mod tests {
                 limits: PayloadLimits::default(),
             },
             SharedRedactor::default(),
-            Some(Arc::new(store.clone()) as Arc<dyn McpBrokerStore>),
+            McpBrokerStores::shared(Arc::new(store.clone())),
             Some(root.clone()),
-            prompter.clone(),
+            gate.clone(),
             recorder.clone(),
         )
-        .with_session_grants(Arc::clone(&grants));
+        .with_workspace_generation(Arc::clone(&workspace_generation));
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
 
         // 1. With turn = None, AllowSession fails closed.
@@ -1616,7 +1790,7 @@ mod tests {
             return Err("expected complete response".into());
         };
         assert_ne!(res.is_error, Some(true));
-        assert_eq!(prompter.prompts.load(Ordering::SeqCst), 2);
+        assert_eq!(gate.prompts.load(Ordering::SeqCst), 2);
         assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
 
         // Second invocation reuses session grant without prompting again.
@@ -1628,22 +1802,24 @@ mod tests {
             return Err("expected complete response".into());
         };
         assert_ne!(res.is_error, Some(true));
-        assert_eq!(prompter.prompts.load(Ordering::SeqCst), 2);
+        assert_eq!(gate.prompts.load(Ordering::SeqCst), 2);
         assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
         assert!(
             store
-                .get_mcp_tool_grant(root.clone(), "local_stub::echo_tool".to_owned())
+                .get_mcp_tool_grant(root.clone(), "local_stub/echo_tool".to_owned())
                 .await?
                 .is_none(),
             "session grant must never be persisted in mcp_tool_grants"
         );
 
         // 3. Legacy persisted short-name Deny wins even if a session Allow were inserted.
-        grants.lock().await.insert(
-            turn.session.clone(),
-            "local_stub::denied_short".to_owned(),
-            PermissionDecision::Allow,
-        );
+        gate.grants
+            .lock()
+            .map_err(|_| "poisoned test grants")?
+            .insert(
+                "local_stub/denied_short".to_owned(),
+                PermissionDecision::Allow,
+            );
         let denied = broker
             .execute_target_tool("denied_short", None, None, None, None)
             .await
@@ -1655,8 +1831,11 @@ mod tests {
         assert!(format!("{res:?}").contains("policy denied"));
 
         // 4. Revocation clears session grant; DenySession then blocks future calls without prompting.
-        grants.lock().await.revoke_session(&session_id);
-        *prompter.outcome.lock().await = McpApprovalOutcome::DenySession;
+        gate.grants
+            .lock()
+            .map_err(|_| "poisoned test grants")?
+            .clear();
+        *gate.outcome.lock().await = McpApprovalOutcome::DenySession;
         let denied_first = broker
             .execute_target_tool("echo_tool", None, None, None, None)
             .await
@@ -1665,7 +1844,7 @@ mod tests {
             return Err("expected complete response".into());
         };
         assert_eq!(res.is_error, Some(true));
-        assert_eq!(prompter.prompts.load(Ordering::SeqCst), 3);
+        assert_eq!(gate.prompts.load(Ordering::SeqCst), 3);
 
         let denied_cached = broker
             .execute_target_tool("echo_tool", None, None, None, None)
@@ -1675,24 +1854,25 @@ mod tests {
             return Err("expected complete response".into());
         };
         assert_eq!(res.is_error, Some(true));
-        assert_eq!(prompter.prompts.load(Ordering::SeqCst), 3);
+        assert_eq!(gate.prompts.load(Ordering::SeqCst), 3);
         // A late persistent approval cannot recreate a grant after workspace revocation.
-        grants.lock().await.revoke_session(&session_id);
-        *prompter.outcome.lock().await = McpApprovalOutcome::AllowPersistent;
+        gate.grants
+            .lock()
+            .map_err(|_| "poisoned test grants")?
+            .clear();
+        *gate.outcome.lock().await = McpApprovalOutcome::AllowPersistent;
         let (result, revocation) = tokio::join!(
             tokio::time::timeout_at(
                 deadline,
                 broker.execute_target_tool("echo_tool", None, None, None, None)
             ),
             async {
-                tokio::time::timeout_at(deadline, prompter.before_persistent_reply.notified())
-                    .await?;
-                let mut grants = grants.lock().await;
-                grants.revoke_workspace(&root);
+                tokio::time::timeout_at(deadline, gate.before_persistent_reply.notified()).await?;
+                workspace_generation.fetch_add(1, Ordering::AcqRel);
                 store
                     .revoke_all_mcp_tool_grants(root.clone(), now_epoch_ms())
                     .await?;
-                prompter.release_persistent_reply.notify_one();
+                gate.release_persistent_reply.notify_one();
                 Ok::<_, Box<dyn std::error::Error>>(())
             }
         );
@@ -1712,20 +1892,24 @@ mod tests {
         use std::time::Duration;
         use tokio::sync::Notify;
 
-        use crate::broker::{McpPermissionPrompter, NoopToolEventRecorder};
+        use crate::broker::{McpCallGate, NoopToolEventRecorder};
         use crate::client::{McpToolInvocationResult, McpUpstreamClient};
         use kat0_nexus_core::error::CoreError;
         use kat0_nexus_core::runtime::BoxFuture;
 
-        struct BlockingPrompter {
+        struct BlockingGate {
             entered: Notify,
         }
 
-        impl McpPermissionPrompter for BlockingPrompter {
-            fn request_approval(
+        impl McpCallGate for BlockingGate {
+            fn permission_gate(&self) -> &dyn kat0_nexus_core::permissions::PermissionGate {
+                &DenyOnAskPermissionGate
+            }
+
+            fn prepare_approval(
                 &self,
                 _request: McpApprovalRequest,
-            ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>> {
+            ) -> BoxFuture<'_, Result<crate::McpApproval<'_>, CoreError>> {
                 Box::pin(async move {
                     self.entered.notify_one();
                     std::future::pending().await
@@ -1733,7 +1917,7 @@ mod tests {
             }
         }
 
-        impl McpUpstreamClient for BlockingPrompter {
+        impl McpUpstreamClient for BlockingGate {
             fn server_name(&self) -> &str {
                 "slot_server"
             }
@@ -1766,10 +1950,10 @@ mod tests {
             }
         }
 
-        let prompter = Arc::new(BlockingPrompter {
+        let gate = Arc::new(BlockingGate {
             entered: Notify::new(),
         });
-        let registry = ToolRegistry::new(vec![prompter.clone()]);
+        let registry = ToolRegistry::new(vec![gate.clone()]);
         assert!(registry.refresh().await.is_empty());
         let broker = McpBrokerService::new(
             registry,
@@ -1781,9 +1965,9 @@ mod tests {
                 limits: PayloadLimits::default(),
             },
             SharedRedactor::default(),
+            McpBrokerStores::default(),
             None,
-            None,
-            prompter.clone(),
+            gate.clone(),
             Arc::new(NoopToolEventRecorder),
         );
 
@@ -1798,7 +1982,7 @@ mod tests {
                 .await
         });
 
-        tokio::time::timeout(Duration::from_secs(2), prompter.entered.notified()).await?;
+        tokio::time::timeout(Duration::from_secs(2), gate.entered.notified()).await?;
         assert_eq!(broker.inflight_calls.available_permits(), initial_slots - 1);
 
         // Saturate the remaining slots and verify the 65th call fails closed immediately.
@@ -1836,13 +2020,13 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::sync::Notify;
 
-        use crate::broker::{McpPermissionPrompter, ToolEventRecorder};
+        use crate::broker::{McpCallGate, ToolEventRecorder};
         use crate::client::{McpToolInvocationResult, McpUpstreamClient};
         use kat0_nexus_core::error::CoreError;
         use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
         use kat0_nexus_core::runtime::BoxFuture;
         use kat0_nexus_core::session::{RuntimeId, SessionId, TurnId};
-        use kat0_nexus_core::traits::{McpBrokerStore, McpSessionIdentity, McpTurnContext};
+        use kat0_nexus_core::traits::{McpSessionIdentity, McpTurnContext};
         use kat0_nexus_store::AsyncSqliteStore;
 
         struct StubUpstream {
@@ -1882,20 +2066,24 @@ mod tests {
             }
         }
 
-        struct GatedPrompter {
+        struct ReleasedApprovalGate {
             outcome: tokio::sync::Mutex<McpApprovalOutcome>,
             entered: Notify,
             release: Notify,
         }
-        impl McpPermissionPrompter for GatedPrompter {
-            fn request_approval(
+        impl McpCallGate for ReleasedApprovalGate {
+            fn permission_gate(&self) -> &dyn kat0_nexus_core::permissions::PermissionGate {
+                &DenyOnAskPermissionGate
+            }
+
+            fn prepare_approval(
                 &self,
                 _: McpApprovalRequest,
-            ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>> {
+            ) -> BoxFuture<'_, Result<crate::McpApproval<'_>, CoreError>> {
                 Box::pin(async move {
                     self.entered.notify_one();
                     self.release.notified().await;
-                    Ok(*self.outcome.lock().await)
+                    Ok((*self.outcome.lock().await, None))
                 })
             }
         }
@@ -1924,10 +2112,11 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let root = CanonicalWorkspaceRoot::new(dir.path().canonicalize()?.to_string_lossy())?;
-        for outcome in [
-            McpApprovalOutcome::AllowOnce,
-            McpApprovalOutcome::AllowSession,
-            McpApprovalOutcome::AllowPersistent,
+        for (outcome, deny_key) in [
+            (McpApprovalOutcome::AllowOnce, "deny_srv/mut_tool"),
+            (McpApprovalOutcome::AllowSession, "deny_srv/mut_tool"),
+            (McpApprovalOutcome::AllowPersistent, "deny_srv/mut_tool"),
+            (McpApprovalOutcome::AllowPersistent, "mut_tool"),
         ] {
             let store = AsyncSqliteStore::open_in_memory().await?;
             let upstream = Arc::new(StubUpstream {
@@ -1935,7 +2124,7 @@ mod tests {
             });
             let registry = ToolRegistry::new(vec![upstream.clone()]);
             assert!(registry.refresh().await.is_empty());
-            let prompter = Arc::new(GatedPrompter {
+            let gate = Arc::new(ReleasedApprovalGate {
                 outcome: tokio::sync::Mutex::new(outcome),
                 entered: Notify::new(),
                 release: Notify::new(),
@@ -1960,27 +2149,45 @@ mod tests {
                     limits: PayloadLimits::default(),
                 },
                 SharedRedactor::default(),
-                Some(Arc::new(store.clone()) as Arc<dyn McpBrokerStore>),
+                McpBrokerStores::shared(Arc::new(store.clone())),
                 Some(root.clone()),
-                prompter.clone(),
+                gate.clone(),
                 Arc::new(FixedRecorder(turn)),
             );
 
-            let (call_res, ()) = tokio::join!(
+            let (call_res, written) = tokio::join!(
                 broker.execute_target_tool("mut_tool", None, None, None, None),
                 async {
-                    prompter.entered.notified().await;
-                    let _ = store
-                        .set_mcp_tool_grant(McpToolGrant {
-                            workspace_root: root.clone(),
-                            tool_name: "deny_srv/mut_tool".to_owned(),
-                            decision: PermissionDecision::Deny,
-                            updated_at_ms: now_epoch_ms(),
-                        })
-                        .await;
-                    prompter.release.notify_one();
+                    gate.entered.notified().await;
+                    // A qualified Allow masks the short-name Deny in the
+                    // baseline policy lookup. The persistent write must still
+                    // check the legacy key independently.
+                    let written = async {
+                        if deny_key == "mut_tool" {
+                            store
+                                .set_mcp_tool_grant(McpToolGrant {
+                                    workspace_root: root.clone(),
+                                    tool_name: "deny_srv/mut_tool".to_owned(),
+                                    decision: PermissionDecision::Allow,
+                                    updated_at_ms: 1,
+                                })
+                                .await?;
+                        }
+                        store
+                            .set_mcp_tool_grant(McpToolGrant {
+                                workspace_root: root.clone(),
+                                tool_name: deny_key.to_owned(),
+                                decision: PermissionDecision::Deny,
+                                updated_at_ms: 2,
+                            })
+                            .await
+                    }
+                    .await;
+                    gate.release.notify_one();
+                    written
                 }
             );
+            written?;
             let CallToolResponse::Complete(res) = call_res.map_err(|err| format!("{err:?}"))?
             else {
                 return Err("expected complete response".into());
@@ -1992,7 +2199,7 @@ mod tests {
             );
             assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
             let stored = store
-                .get_mcp_tool_grant(root.clone(), "deny_srv/mut_tool".to_owned())
+                .get_mcp_tool_grant(root.clone(), deny_key.to_owned())
                 .await?
                 .ok_or("expected Deny grant to remain persisted")?;
             assert_eq!(stored.decision, PermissionDecision::Deny);
@@ -2006,7 +2213,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::time::Duration;
 
-        use crate::broker::{McpPermissionPrompter, NoopToolEventRecorder};
+        use crate::broker::{McpCallGate, NoopToolEventRecorder};
         use crate::client::{McpToolInvocationResult, McpUpstreamClient};
         use kat0_nexus_core::error::CoreError;
         use kat0_nexus_core::runtime::BoxFuture;
@@ -2019,15 +2226,19 @@ mod tests {
             upstream_calls: AtomicUsize,
         }
 
-        impl McpPermissionPrompter for VirtualClockFixture {
-            fn request_approval(
+        impl McpCallGate for VirtualClockFixture {
+            fn permission_gate(&self) -> &dyn kat0_nexus_core::permissions::PermissionGate {
+                &DenyOnAskPermissionGate
+            }
+
+            fn prepare_approval(
                 &self,
                 _: McpApprovalRequest,
-            ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>> {
+            ) -> BoxFuture<'_, Result<crate::McpApproval<'_>, CoreError>> {
                 let wait = self.approval_wait;
                 Box::pin(async move {
                     tokio::time::sleep(wait).await;
-                    Ok(McpApprovalOutcome::AllowOnce)
+                    Ok((McpApprovalOutcome::AllowOnce, None))
                 })
             }
         }
@@ -2104,7 +2315,7 @@ mod tests {
                 limits: PayloadLimits::default(),
             },
             SharedRedactor::default(),
-            None,
+            McpBrokerStores::default(),
             None,
             fixture.clone(),
             Arc::new(NoopToolEventRecorder),
@@ -2175,7 +2386,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-        use crate::broker::{McpApprovalCompletion, McpPermissionPrompter, NoopToolEventRecorder};
+        use crate::broker::{McpApprovalCompletion, McpCallGate, NoopToolEventRecorder};
         use crate::client::{McpToolInvocationResult, McpUpstreamClient};
         use kat0_nexus_core::error::CoreError;
         use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
@@ -2183,7 +2394,7 @@ mod tests {
         use kat0_nexus_core::session::{
             ContentHash, EventId, PayloadBlob, SessionEvent, SessionId,
         };
-        use kat0_nexus_core::traits::{McpBrokerStore, McpGrantStore, SessionRecallStore};
+        use kat0_nexus_core::traits::{McpGrantStore, SessionRecallStore};
 
         struct FailingPostReadStore {
             reads: AtomicUsize,
@@ -2252,13 +2463,17 @@ mod tests {
             }
         }
 
-        struct CardTrackingPrompter {
+        struct CardTrackingGate {
             card_closed_with: Arc<std::sync::Mutex<Option<bool>>>,
             live: AtomicBool,
             upstream_calls: AtomicUsize,
         }
 
-        impl McpPermissionPrompter for CardTrackingPrompter {
+        impl McpCallGate for CardTrackingGate {
+            fn permission_gate(&self) -> &dyn kat0_nexus_core::permissions::PermissionGate {
+                &DenyOnAskPermissionGate
+            }
+
             fn prepare_approval(
                 &self,
                 _request: McpApprovalRequest,
@@ -2282,7 +2497,7 @@ mod tests {
             }
         }
 
-        impl McpUpstreamClient for CardTrackingPrompter {
+        impl McpUpstreamClient for CardTrackingGate {
             fn server_name(&self) -> &str {
                 "fail_read_srv"
             }
@@ -2323,12 +2538,12 @@ mod tests {
             writes: AtomicUsize::new(0),
         });
         let card_closed_with = Arc::new(std::sync::Mutex::new(None));
-        let prompter = Arc::new(CardTrackingPrompter {
+        let gate = Arc::new(CardTrackingGate {
             card_closed_with: Arc::clone(&card_closed_with),
             live: AtomicBool::new(true),
             upstream_calls: AtomicUsize::new(0),
         });
-        let registry = ToolRegistry::new(vec![prompter.clone()]);
+        let registry = ToolRegistry::new(vec![gate.clone()]);
         assert!(registry.refresh().await.is_empty());
 
         let broker = McpBrokerService::new(
@@ -2341,9 +2556,9 @@ mod tests {
                 limits: PayloadLimits::default(),
             },
             SharedRedactor::default(),
-            Some(store.clone() as Arc<dyn McpBrokerStore>),
+            McpBrokerStores::shared(store.clone()),
             Some(root),
-            prompter.clone(),
+            gate.clone(),
             Arc::new(NoopToolEventRecorder),
         );
 
@@ -2360,7 +2575,7 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(store.writes.load(Ordering::SeqCst), 0);
-        assert_eq!(prompter.upstream_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(gate.upstream_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             *card_closed_with.lock().map_err(|_| "poisoned")?,
             Some(false),

@@ -235,6 +235,10 @@ fn escalation_options(key: Option<&GrantKey>, redactor: &SharedRedactor) -> Vec<
                 escape_for_prompt_title(&redactor.redact(tool_name)),
                 escape_for_prompt_title(&redactor.redact(server_name)),
             ),
+            GrantKey::BrokerMcpTool(tool) => format!(
+                "MCP tool '{}'",
+                escape_for_prompt_title(&redactor.redact(tool)),
+            ),
             GrantKey::ExactCommand(..) => "this exact command".to_owned(),
             GrantKey::CommandPrefix(program, subcommand) => format!("'{program} {subcommand} …'"),
             GrantKey::WorkspaceWriteDir(dir) => format!(

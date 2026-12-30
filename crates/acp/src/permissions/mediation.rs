@@ -42,7 +42,7 @@ use super::{ClientFsDelegate, WorkspacePermissionManager};
 
 const CREDENTIAL_ACCESS_CATEGORY: &str = "personal_credential_access";
 const CREDENTIAL_ACCESS_REASON: &str = "the path resolves to a protected credential location";
-const STALE_TICKET_REASON: &str =
+pub(super) const STALE_TICKET_REASON: &str =
     "the permission ticket was revoked, cancelled or does not match the operation";
 
 pub(super) fn requires_permission_audit(

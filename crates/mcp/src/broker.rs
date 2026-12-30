@@ -12,18 +12,22 @@
 mod http_auth;
 mod pagination;
 mod tools;
+#[cfg(test)]
+mod transport_tests;
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kat0_nexus_core::config::{McpPermissions, PayloadLimits, ToolDiscoveryMode};
 use kat0_nexus_core::error::CoreError;
-use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision, PermissionGate};
 use kat0_nexus_core::redaction::{EphemeralRedaction, SharedRedactor};
 use kat0_nexus_core::runtime::BoxFuture;
 use kat0_nexus_core::session::ContentHash;
-use kat0_nexus_core::traits::{McpBrokerStore, McpSessionIdentity, McpTurnContext};
+use kat0_nexus_core::traits::{
+    McpBrokerStore, McpGrantStore, McpSessionIdentity, McpTurnContext, SessionRecallStore,
+};
 use rmcp::service::ServiceExt;
 use tokio_util::sync::CancellationToken;
 
@@ -100,47 +104,49 @@ impl<'a> McpApprovalCompletion<'a> {
 /// A client's choice and optional final notification.
 pub type McpApproval<'a> = (McpApprovalOutcome, Option<McpApprovalCompletion<'a>>);
 
-/// Callback boundary allowing [`McpBrokerService`] to escalate `Ask` decisions
-/// to Zed via ACP `session/request_permission` without coupling `crates/mcp`
-/// directly to `crates/acp`.
-///
-/// The broker always calls [`Self::prepare_approval`]. Stateless prompters that
-/// do not retain a synthetic dialog card only need to implement
-/// [`Self::request_approval`]; card-backed prompters override
-/// [`Self::prepare_approval`] directly.
-pub trait McpPermissionPrompter: Send + Sync {
-    /// Suspends the MCP tool call and requests user approval for stateless
-    /// prompters without a synthetic dialog card.
-    fn request_approval(
-        &self,
-        _request: McpApprovalRequest,
-    ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>> {
-        Box::pin(async { Ok(McpApprovalOutcome::Deny) })
-    }
-
-    /// Requests approval and optionally retains the dialog until authorization finishes.
-    fn prepare_approval(
-        &self,
-        request: McpApprovalRequest,
-    ) -> BoxFuture<'_, Result<McpApproval<'_>, CoreError>> {
-        Box::pin(async move {
-            self.request_approval(request)
-                .await
-                .map(|outcome| (outcome, None))
-        })
-    }
+/// Key that scopes MCP grants to one upstream tool: `"{server_name}/{tool_name}"`,
+/// where `tool_name` is the upstream (not the exposed) tool name.
+#[must_use]
+pub fn qualified_tool_key(server_name: &str, tool_name: &str) -> String {
+    format!("{server_name}/{tool_name}")
 }
 
-/// Safe fail-closed default prompter used when no interactive ACP client is attached.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct DenyOnAskPrompter;
+/// Transitional MCP transport adapter around a [`PermissionGate`] (ADR-0015, E2).
+///
+/// The wrapped gate decides session grants (`authorize_decision`) and admits
+/// calls (`authorize_mcp_call`). Until E3 moves persisted grants and approval
+/// commits into the authority, this adapter also carries the interactive
+/// approval and the session-grant commit hooks used by the broker.
+pub trait McpCallGate: Send + Sync {
+    /// Gate that decides and admits the resolved operation and issues the
+    /// execution permit.
+    fn permission_gate(&self) -> &dyn PermissionGate;
 
-impl McpPermissionPrompter for DenyOnAskPrompter {
-    fn request_approval(
+    /// Snapshot the authority's session-grant epoch before evaluating a call.
+    fn grant_generation(&self) -> u64 {
+        0
+    }
+
+    /// Commit a session decision if its epoch is still current.
+    fn commit_session_grant(
+        &self,
+        _identity: &McpSessionIdentity,
+        _qualified_tool: &str,
+        _generation: u64,
+        _decision: PermissionDecision,
+    ) -> bool {
+        false
+    }
+
+    /// Invalidate session-scoped grants when the broker binding is retired.
+    fn revoke_session(&self, _session_id: &kat0_nexus_core::session::SessionId) {}
+
+    /// Requests user approval and optionally retains the dialog until admission finishes.
+    fn prepare_approval(
         &self,
         _request: McpApprovalRequest,
-    ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>> {
-        Box::pin(async { Ok(McpApprovalOutcome::Deny) })
+    ) -> BoxFuture<'_, Result<McpApproval<'_>, CoreError>> {
+        Box::pin(async { Ok((McpApprovalOutcome::Deny, None)) })
     }
 }
 
@@ -208,6 +214,26 @@ pub(crate) struct BrokerSessionBinding {
     _redaction: Arc<EphemeralRedaction>,
 }
 
+/// Independent persistence roles available to the broker.
+#[derive(Clone, Default)]
+pub struct McpBrokerStores {
+    /// Durable MCP policy lookup and grant updates.
+    pub grants: Option<Arc<dyn McpGrantStore>>,
+    /// Read-only context lookup for the built-in session tools.
+    pub recall: Option<Arc<dyn SessionRecallStore>>,
+}
+
+impl McpBrokerStores {
+    /// Use the same backing store for both roles.
+    #[must_use]
+    pub fn shared(store: Arc<dyn McpBrokerStore>) -> Self {
+        Self {
+            grants: Some(store.clone()),
+            recall: Some(store),
+        }
+    }
+}
+
 /// `rmcp::ServerHandler` mediating all local MCP tool discovery and execution
 /// through policy evaluation, persisted `mcp_tool_grants`, `Ask` approval
 /// escalation, redaction, and central revocation.
@@ -216,12 +242,13 @@ pub struct McpBrokerService {
     registry: ToolRegistry,
     config: McpBrokerServiceConfig,
     redactor: SharedRedactor,
-    store: Option<Arc<dyn McpBrokerStore>>,
+    grant_store: Option<Arc<dyn McpGrantStore>>,
+    recall_store: Option<Arc<dyn SessionRecallStore>>,
     workspace_root: Option<CanonicalWorkspaceRoot>,
-    prompter: Arc<dyn McpPermissionPrompter>,
+    gate: Arc<dyn McpCallGate>,
     recorder: Arc<dyn ToolEventRecorder>,
     revoked: Arc<AtomicBool>,
-    session_grants: Arc<tokio::sync::Mutex<crate::session_grants::SessionGrants>>,
+    workspace_generation: Arc<AtomicU64>,
     inflight_calls: Arc<tokio::sync::Semaphore>,
 }
 
@@ -242,32 +269,30 @@ impl McpBrokerService {
         registry: ToolRegistry,
         config: McpBrokerServiceConfig,
         redactor: impl Into<SharedRedactor>,
-        store: Option<Arc<dyn McpBrokerStore>>,
+        stores: McpBrokerStores,
         workspace_root: Option<CanonicalWorkspaceRoot>,
-        prompter: Arc<dyn McpPermissionPrompter>,
+        gate: Arc<dyn McpCallGate>,
         recorder: Arc<dyn ToolEventRecorder>,
     ) -> Self {
         Self {
             registry,
             config,
             redactor: redactor.into(),
-            store,
+            grant_store: stores.grants,
+            recall_store: stores.recall,
             workspace_root,
-            prompter,
+            gate,
             recorder,
             revoked: Arc::new(AtomicBool::new(false)),
-            session_grants: Arc::default(),
+            workspace_generation: Arc::default(),
             inflight_calls: Arc::new(tokio::sync::Semaphore::new(
                 http_auth::MAX_BROKER_INFLIGHT_REQUESTS,
             )),
         }
     }
 
-    pub(crate) fn with_session_grants(
-        mut self,
-        grants: Arc<tokio::sync::Mutex<crate::session_grants::SessionGrants>>,
-    ) -> Self {
-        self.session_grants = grants;
+    pub(crate) fn with_workspace_generation(mut self, generation: Arc<AtomicU64>) -> Self {
+        self.workspace_generation = generation;
         self
     }
 

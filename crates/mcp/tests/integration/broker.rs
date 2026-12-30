@@ -19,9 +19,9 @@ use kat0_nexus_core::session::{
 };
 use kat0_nexus_core::traits::{McpTurnContext, NewSessionEvent};
 use kat0_nexus_mcp::{
-    BrokerBindTarget, BrokerCredentialResolver, DenyOnAskPrompter, LocalHttpBroker,
+    BrokerBindTarget, BrokerCredentialResolver, DenyOnAskPermissionGate, LocalHttpBroker,
     McpApprovalOutcome, McpApprovalRequest, McpBrokerService, McpBrokerServiceConfig,
-    McpPermissionPrompter, McpPolicyEvaluator, McpToolInvocationResult, McpUpstreamClient,
+    McpBrokerStores, McpCallGate, McpPolicyEvaluator, McpToolInvocationResult, McpUpstreamClient,
     NoopToolEventRecorder, PROGRESSIVE_CALL_TOOL, PROGRESSIVE_DESCRIBE_TOOL,
     PROGRESSIVE_SEARCH_TOOL, ToolEventRecorder, ToolRegistry, build_local_upstream_client,
 };
@@ -80,19 +80,23 @@ impl McpUpstreamClient for FakeUpstream {
     }
 }
 
-struct CountingPrompter {
+struct CountingGate {
     outcome: McpApprovalOutcome,
     calls: AtomicUsize,
 }
 
-impl McpPermissionPrompter for CountingPrompter {
-    fn request_approval(
+impl McpCallGate for CountingGate {
+    fn permission_gate(&self) -> &dyn kat0_nexus_core::permissions::PermissionGate {
+        &kat0_nexus_mcp::DenyOnAskPermissionGate
+    }
+
+    fn prepare_approval(
         &self,
         _request: McpApprovalRequest,
-    ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>> {
+    ) -> BoxFuture<'_, Result<kat0_nexus_mcp::McpApproval<'_>, CoreError>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let outcome = self.outcome;
-        Box::pin(async move { Ok(outcome) })
+        Box::pin(async move { Ok((outcome, None)) })
     }
 }
 
@@ -200,7 +204,7 @@ async fn local_http_broker_enforces_auth_policy_ask_escalation_redaction_and_rev
         })
         .await?;
 
-    let prompter = Arc::new(CountingPrompter {
+    let gate = Arc::new(CountingGate {
         outcome: McpApprovalOutcome::AllowPersistent,
         calls: AtomicUsize::new(0),
     });
@@ -216,9 +220,9 @@ async fn local_http_broker_enforces_auth_policy_ask_escalation_redaction_and_rev
             limits: PayloadLimits::default(),
         },
         redactor,
-        Some(Arc::new(store.clone())),
+        McpBrokerStores::shared(Arc::new(store.clone())),
         Some(ws.clone()),
-        Arc::clone(&prompter) as Arc<dyn McpPermissionPrompter>,
+        Arc::clone(&gate) as Arc<dyn McpCallGate>,
         Arc::clone(&recorder) as Arc<dyn ToolEventRecorder>,
     );
 
@@ -272,7 +276,7 @@ async fn local_http_broker_enforces_auth_policy_ask_escalation_redaction_and_rev
         )
         .await?;
     assert_eq!(denied.is_error, Some(true));
-    assert_eq!(prompter.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 0);
 
     let first_call = client
         .peer()
@@ -282,7 +286,7 @@ async fn local_http_broker_enforces_auth_policy_ask_escalation_redaction_and_rev
         )
         .await?;
     assert_ne!(first_call.is_error, Some(true));
-    assert_eq!(prompter.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
     let first_text = first_call
         .content
         .first()
@@ -301,7 +305,7 @@ async fn local_http_broker_enforces_auth_policy_ask_escalation_redaction_and_rev
         )
         .await?;
     assert_ne!(second_call.is_error, Some(true));
-    assert_eq!(prompter.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
     assert_eq!(recorder.entries.lock().await.len(), 2);
 
     broker.revoke();
@@ -414,9 +418,12 @@ async fn builtin_session_recall_and_resolve_payload_ref_enforce_isolation_and_re
             },
         },
         redactor,
-        Some(Arc::new(store.clone())),
+        McpBrokerStores {
+            grants: None,
+            recall: Some(Arc::new(store.clone())),
+        },
         None,
-        Arc::new(DenyOnAskPrompter),
+        Arc::new(DenyOnAskPermissionGate),
         Arc::new(NoopToolEventRecorder),
     );
 
@@ -667,24 +674,28 @@ async fn stage2_broker_per_session_isolation_origin_body_limit_qualified_grants_
         })
         .await?;
 
-    struct CapturingPrompter {
+    struct CapturingGate {
         seen: Arc<StdMutex<Vec<McpApprovalRequest>>>,
         outcome: McpApprovalOutcome,
     }
-    impl McpPermissionPrompter for CapturingPrompter {
-        fn request_approval(
+    impl McpCallGate for CapturingGate {
+        fn permission_gate(&self) -> &dyn kat0_nexus_core::permissions::PermissionGate {
+            &kat0_nexus_mcp::DenyOnAskPermissionGate
+        }
+
+        fn prepare_approval(
             &self,
             request: McpApprovalRequest,
-        ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>> {
+        ) -> BoxFuture<'_, Result<kat0_nexus_mcp::McpApproval<'_>, CoreError>> {
             if let Ok(mut guard) = self.seen.lock() {
                 guard.push(request);
             }
             let out = self.outcome;
-            Box::pin(async move { Ok(out) })
+            Box::pin(async move { Ok((out, None)) })
         }
     }
     let seen_approvals = Arc::new(StdMutex::new(Vec::new()));
-    let prompter = Arc::new(CapturingPrompter {
+    let gate = Arc::new(CapturingGate {
         seen: Arc::clone(&seen_approvals),
         outcome: McpApprovalOutcome::AllowPersistent,
     });
@@ -703,9 +714,9 @@ async fn stage2_broker_per_session_isolation_origin_body_limit_qualified_grants_
             limits,
         },
         shared_redactor.clone(),
-        Some(Arc::new(store.clone())),
+        McpBrokerStores::shared(Arc::new(store.clone())),
         None,
-        prompter,
+        gate,
         Arc::new(NoopToolEventRecorder),
     );
 
@@ -1005,9 +1016,9 @@ async fn tool_catalog_serialization_is_independent_of_registration_order()
                 limits: PayloadLimits::default(),
             },
             SharedRedactor::default(),
+            McpBrokerStores::default(),
             None,
-            None,
-            Arc::new(DenyOnAskPrompter),
+            Arc::new(DenyOnAskPermissionGate),
             Arc::new(NoopToolEventRecorder),
         );
         let (server_io, client_io) = tokio::io::duplex(16 * 1024);
@@ -1061,9 +1072,9 @@ async fn large_tool_result_without_confirmed_spill_is_bounded_and_inline()
             },
         },
         SharedRedactor::default(),
-        None,
+        McpBrokerStores::default(),
         Some(CanonicalWorkspaceRoot::new("/workspace")?),
-        Arc::new(CountingPrompter {
+        Arc::new(CountingGate {
             outcome: McpApprovalOutcome::AllowOnce,
             calls: AtomicUsize::new(0),
         }),
@@ -1120,15 +1131,19 @@ async fn broker_deadline_excludes_approval_and_bounds_upstream_execution()
         calls: AtomicUsize,
     }
 
-    impl McpPermissionPrompter for SlowCall {
-        fn request_approval(
+    impl McpCallGate for SlowCall {
+        fn permission_gate(&self) -> &dyn kat0_nexus_core::permissions::PermissionGate {
+            &kat0_nexus_mcp::DenyOnAskPermissionGate
+        }
+
+        fn prepare_approval(
             &self,
             _request: McpApprovalRequest,
-        ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>> {
+        ) -> BoxFuture<'_, Result<kat0_nexus_mcp::McpApproval<'_>, CoreError>> {
             Box::pin(async move {
                 sleep(self.approval_delay).await;
                 *self.approval_finished_at.lock().await = Some(Instant::now());
-                Ok(McpApprovalOutcome::AllowOnce)
+                Ok((McpApprovalOutcome::AllowOnce, None))
             })
         }
     }
@@ -1197,7 +1212,7 @@ async fn broker_deadline_excludes_approval_and_bounds_upstream_execution()
             limits: PayloadLimits::default(),
         },
         SharedRedactor::default(),
-        None,
+        McpBrokerStores::default(),
         None,
         slow.clone(),
         Arc::new(NoopToolEventRecorder),
@@ -1294,7 +1309,7 @@ async fn broker_deadline_excludes_approval_and_bounds_upstream_execution()
             limits: PayloadLimits::default(),
         },
         SharedRedactor::default(),
-        None,
+        McpBrokerStores::default(),
         None,
         slow.clone(),
         Arc::new(NoopToolEventRecorder),
@@ -1346,7 +1361,7 @@ async fn broker_http_cancel_and_disconnect_drop_pending_approval_without_invokin
     use tokio::sync::Notify;
     use tokio::time::timeout;
 
-    struct DropTrackingPrompter {
+    struct DropTrackingGate {
         started: Notify,
         dropped: Notify,
         dropped_count: AtomicUsize,
@@ -1361,11 +1376,15 @@ async fn broker_http_cancel_and_disconnect_drop_pending_approval_without_invokin
         }
     }
 
-    impl McpPermissionPrompter for DropTrackingPrompter {
-        fn request_approval(
+    impl McpCallGate for DropTrackingGate {
+        fn permission_gate(&self) -> &dyn kat0_nexus_core::permissions::PermissionGate {
+            &kat0_nexus_mcp::DenyOnAskPermissionGate
+        }
+
+        fn prepare_approval(
             &self,
             _request: McpApprovalRequest,
-        ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>> {
+        ) -> BoxFuture<'_, Result<kat0_nexus_mcp::McpApproval<'_>, CoreError>> {
             Box::pin(async move {
                 let _guard = DropGuard(&self.dropped, &self.dropped_count);
                 self.started.notify_one();
@@ -1374,7 +1393,7 @@ async fn broker_http_cancel_and_disconnect_drop_pending_approval_without_invokin
         }
     }
 
-    impl McpUpstreamClient for DropTrackingPrompter {
+    impl McpUpstreamClient for DropTrackingGate {
         fn server_name(&self) -> &str {
             "cancel_upstream"
         }
@@ -1410,7 +1429,7 @@ async fn broker_http_cancel_and_disconnect_drop_pending_approval_without_invokin
         }
     }
 
-    let tracker = Arc::new(DropTrackingPrompter {
+    let tracker = Arc::new(DropTrackingGate {
         started: Notify::new(),
         dropped: Notify::new(),
         dropped_count: AtomicUsize::new(0),
@@ -1442,7 +1461,7 @@ async fn broker_http_cancel_and_disconnect_drop_pending_approval_without_invokin
             limits: PayloadLimits::default(),
         },
         SharedRedactor::default(),
-        None,
+        McpBrokerStores::default(),
         None,
         tracker.clone(),
         Arc::new(NoopToolEventRecorder),
@@ -1666,7 +1685,7 @@ async fn broker_64_negotiated_approvals_do_not_block_tools_list_cancel_or_fail_f
     use tokio::sync::Notify;
     use tokio::time::timeout;
 
-    struct SaturationPrompter {
+    struct SaturationGate {
         started: Notify,
         started_count: AtomicUsize,
         dropped: Notify,
@@ -1674,7 +1693,7 @@ async fn broker_64_negotiated_approvals_do_not_block_tools_list_cancel_or_fail_f
         calls: AtomicUsize,
     }
 
-    struct DropCounter<'a>(&'a SaturationPrompter);
+    struct DropCounter<'a>(&'a SaturationGate);
     impl Drop for DropCounter<'_> {
         fn drop(&mut self) {
             self.0.dropped_count.fetch_add(1, Ordering::SeqCst);
@@ -1682,11 +1701,15 @@ async fn broker_64_negotiated_approvals_do_not_block_tools_list_cancel_or_fail_f
         }
     }
 
-    impl McpPermissionPrompter for SaturationPrompter {
-        fn request_approval(
+    impl McpCallGate for SaturationGate {
+        fn permission_gate(&self) -> &dyn kat0_nexus_core::permissions::PermissionGate {
+            &kat0_nexus_mcp::DenyOnAskPermissionGate
+        }
+
+        fn prepare_approval(
             &self,
             _request: McpApprovalRequest,
-        ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>> {
+        ) -> BoxFuture<'_, Result<kat0_nexus_mcp::McpApproval<'_>, CoreError>> {
             Box::pin(async move {
                 let _guard = DropCounter(self);
                 self.started_count.fetch_add(1, Ordering::SeqCst);
@@ -1696,7 +1719,7 @@ async fn broker_64_negotiated_approvals_do_not_block_tools_list_cancel_or_fail_f
         }
     }
 
-    impl McpUpstreamClient for SaturationPrompter {
+    impl McpUpstreamClient for SaturationGate {
         fn server_name(&self) -> &str {
             "sat"
         }
@@ -1730,7 +1753,7 @@ async fn broker_64_negotiated_approvals_do_not_block_tools_list_cancel_or_fail_f
         }
     }
 
-    let tracker = Arc::new(SaturationPrompter {
+    let tracker = Arc::new(SaturationGate {
         started: Notify::new(),
         started_count: AtomicUsize::new(0),
         dropped: Notify::new(),
@@ -1778,7 +1801,7 @@ async fn broker_64_negotiated_approvals_do_not_block_tools_list_cancel_or_fail_f
             limits: PayloadLimits::default(),
         },
         SharedRedactor::default(),
-        None,
+        McpBrokerStores::default(),
         None,
         tracker.clone(),
         Arc::new(NoopToolEventRecorder),
@@ -1833,7 +1856,7 @@ async fn broker_64_negotiated_approvals_do_not_block_tools_list_cancel_or_fail_f
     }
     wait_started(64, Duration::from_secs(5))
         .await
-        .map_err(|_| "64 negotiated approvals did not enter prompter in time")?;
+        .map_err(|_| "64 negotiated approvals did not enter the gate in time")?;
 
     // 1. Session B `tools/list` must respond promptly (never queued behind the 64 open approvals).
     let tools_list_resp = timeout(
@@ -1964,9 +1987,9 @@ async fn broker_bounds_concurrent_body_reads_fail_fast_and_recovers_on_disconnec
             limits: PayloadLimits::default(),
         },
         SharedRedactor::default(),
+        McpBrokerStores::default(),
         None,
-        None,
-        Arc::new(CountingPrompter {
+        Arc::new(CountingGate {
             outcome: McpApprovalOutcome::DenySession,
             calls: AtomicUsize::new(0),
         }),
