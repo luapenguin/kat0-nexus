@@ -148,9 +148,13 @@ Límites de la implementación:
 
 ## Consecuencias
 
-`kat0-nexus workspace revoke` afectará a ventanas abiertas incluso sin fila
-previa. En ese caso informará «Workspace revocation recorded (no previous
-trust)» en lugar de sugerir que no hubo efecto. El intervalo de 1 s es riesgo
+`kat0-nexus workspace revoke` afecta a ventanas abiertas incluso sin fila
+previa. En ese caso informa «Workspace revocation recorded (no previous
+trust)» en lugar de sugerir que no hubo efecto. `kat0-nexus mcp revoke`
+también avanza la secuencia aunque no encuentre grants, y las ventanas
+abiertas retiran sus aprobaciones MCP de sesión. Los tests de integración de
+la CLI ejecutan el binario real contra una sesión ACP abierta sobre la misma
+base WAL. El intervalo de 1 s es riesgo
 residual para permisos sin auditoría obligatoria. Una base v14 requiere un
 binario compatible. Antes de migrar se cerrarán las ventanas y se hará copia.
 

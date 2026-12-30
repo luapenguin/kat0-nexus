@@ -188,3 +188,17 @@ La [admisión transaccional](0016-revocacion-entre-procesos.md) fijará el
 orden entre revocación, auditoría y grant. Una cancelación observada tras
 confirmar impedirá ejecutar y conceder acceso de sesión. El grant persistente
 confirmado pertenece al workspace y conserva su auditoría.
+
+## Actualización (2026-12-30 · E3, ventana cerrada)
+
+La ventana descrita en la actualización anterior queda cerrada. La admisión
+transaccional de [ADR-0016](0016-revocacion-entre-procesos.md) revalida en la
+misma transacción la secuencia de revocación, las raíces ancestras revocadas
+y los Deny persistidos antes de escribir auditoría y grant. Una aprobación
+obsoleta se audita como `stale_rejected` y no guarda grant. Una cancelación
+observada tras confirmar impide ejecutar y conceder acceso de sesión, mientras
+que el grant persistente ya confirmado pertenece al workspace y conserva su
+auditoría. Las revocaciones de otros procesos, como `kat0-nexus workspace
+revoke`, retiran la confianza de sesión y cancelan los diálogos pendientes de
+las ventanas abiertas. El único riesgo residual es el intervalo de frescura de
+1 s de ADR-0016 para permisos sin auditoría obligatoria.
