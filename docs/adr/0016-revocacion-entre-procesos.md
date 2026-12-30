@@ -25,7 +25,9 @@ a escritura. Se conserva el comportamiento por defecto del resto de la conexión
 Incrementan la secuencia en la misma transacción `revoke_workspace_trust`,
 `set_workspace_trust(Denied)`, `set_mcp_tool_grant(Deny)`, `revoke_mcp_tool_grant`
 y `revoke_all_mcp_tool_grants`. Las dos primeras actualizan o insertan la raíz
-incluso sin política previa. Siempre se audita la revocación. Ante un fallo de
+incluso sin política previa. Las revocaciones de confianza y de grants MCP
+avanzan la secuencia y se auditan aunque no eliminen filas. El cambio de
+política, la secuencia y la auditoría se confirman juntos. Ante un fallo de
 auditoría de `prompt_lazy_workspace_trust`, Denied mantiene el bloqueo local
 y se comunica el error de persistencia.
 

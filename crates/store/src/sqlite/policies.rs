@@ -8,7 +8,7 @@ use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, PermissionAuditRecord, PermissionDecision, TrustScope,
     WorkspaceTrustRecord,
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::SqliteStore;
 
@@ -25,6 +25,33 @@ const GLOBAL_PERMISSION_AUDIT_SQL: &str =
      ORDER BY audit_id DESC
      LIMIT ?1";
 
+fn advance_revocation_sequence(tx: &Transaction<'_>) -> Result<i64, CoreError> {
+    tx.query_row(
+        "UPDATE revocation_counter SET seq = seq + 1
+         WHERE id = 1 AND seq < ?1
+         RETURNING seq",
+        [i64::MAX],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|err| CoreError::storage("failed to advance revocation counter", err))?
+    .ok_or_else(|| CoreError::Storage("revocation counter is missing or exhausted".to_owned()))
+}
+
+fn record_workspace_revocation(
+    tx: &Transaction<'_>,
+    root: &CanonicalWorkspaceRoot,
+) -> Result<(), CoreError> {
+    let seq = advance_revocation_sequence(tx)?;
+    tx.execute(
+        "INSERT INTO workspace_revocations (workspace_root, last_revocation_seq) VALUES (?1, ?2)
+         ON CONFLICT(workspace_root) DO UPDATE SET last_revocation_seq = excluded.last_revocation_seq",
+        params![root.as_str(), seq],
+    )
+    .map_err(|err| CoreError::storage("failed to record workspace revocation", err))?;
+    Ok(())
+}
+
 impl SqliteStore {
     pub(super) fn set_workspace_trust(
         &self,
@@ -34,7 +61,7 @@ impl SqliteStore {
     ) -> Result<(), CoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| CoreError::Storage(err.to_string()))?;
         tx.execute(
             "INSERT INTO workspace_policies (workspace_root, scope, updated_at_ms)
@@ -45,6 +72,9 @@ impl SqliteStore {
             params![workspace_root.as_str(), scope.as_str(), updated_at_ms],
         )
         .map_err(|err| CoreError::Storage(err.to_string()))?;
+        if scope == TrustScope::Denied {
+            record_workspace_revocation(&tx, workspace_root)?;
+        }
         tx.execute(
             "INSERT INTO permission_audit (workspace_root, action, scope, recorded_at_ms)
              VALUES (?1, 'grant', ?2, ?3)",
@@ -125,7 +155,7 @@ impl SqliteStore {
     ) -> Result<bool, CoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| CoreError::Storage(err.to_string()))?;
         let deleted = tx
             .execute(
@@ -133,14 +163,13 @@ impl SqliteStore {
                 params![workspace_root.as_str()],
             )
             .map_err(|err| CoreError::Storage(err.to_string()))?;
-        if deleted > 0 {
-            tx.execute(
-                "INSERT INTO permission_audit (workspace_root, action, scope, recorded_at_ms)
-                 VALUES (?1, 'revoke', 'denied', ?2)",
-                params![workspace_root.as_str(), revoked_at_ms],
-            )
-            .map_err(|err| CoreError::Storage(err.to_string()))?;
-        }
+        record_workspace_revocation(&tx, workspace_root)?;
+        tx.execute(
+            "INSERT INTO permission_audit (workspace_root, action, scope, recorded_at_ms)
+             VALUES (?1, 'revoke', 'denied', ?2)",
+            params![workspace_root.as_str(), revoked_at_ms],
+        )
+        .map_err(|err| CoreError::Storage(err.to_string()))?;
         tx.commit()
             .map_err(|err| CoreError::Storage(err.to_string()))?;
         Ok(deleted > 0)
@@ -149,7 +178,7 @@ impl SqliteStore {
     pub(super) fn set_mcp_tool_grant(&self, grant: &McpToolGrant) -> Result<(), CoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| CoreError::Storage(format!("failed to begin grant tx: {err}")))?;
         tx.execute(
             "INSERT INTO mcp_tool_grants (workspace_root, tool_name, decision, updated_at_ms)
@@ -165,6 +194,9 @@ impl SqliteStore {
             ],
         )
         .map_err(|err| CoreError::Storage(format!("failed to upsert mcp_tool_grant: {err}")))?;
+        if grant.decision == PermissionDecision::Deny {
+            advance_revocation_sequence(&tx)?;
+        }
         tx.execute(
             "INSERT INTO permission_audit (workspace_root, action, scope, recorded_at_ms)
              VALUES (?1, ?2, ?3, ?4)",
@@ -251,7 +283,7 @@ impl SqliteStore {
     ) -> Result<bool, CoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| CoreError::Storage(format!("failed to begin revoke tx: {err}")))?;
         let removed = tx
             .execute(
@@ -260,21 +292,19 @@ impl SqliteStore {
                 params![workspace_root.as_str(), tool_name],
             )
             .map_err(|err| CoreError::Storage(format!("failed to revoke mcp_tool_grant: {err}")))?;
-        if removed > 0 {
-            tx.execute(
-                "INSERT INTO permission_audit (workspace_root, action, scope, recorded_at_ms)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    workspace_root.as_str(),
-                    format!("mcp_revoke:{tool_name}"),
-                    "revoked",
-                    revoked_at_ms,
-                ],
-            )
-            .map_err(|err| {
-                CoreError::Storage(format!("failed to audit mcp_tool_grant revoke: {err}"))
-            })?;
-        }
+        advance_revocation_sequence(&tx)?;
+        tx.execute(
+            "INSERT INTO permission_audit (workspace_root, action, scope, recorded_at_ms)
+             VALUES (?1, ?2, 'revoked', ?3)",
+            params![
+                workspace_root.as_str(),
+                format!("mcp_revoke:{tool_name}"),
+                revoked_at_ms,
+            ],
+        )
+        .map_err(|err| {
+            CoreError::Storage(format!("failed to audit mcp_tool_grant revoke: {err}"))
+        })?;
         tx.commit()
             .map_err(|err| CoreError::Storage(format!("failed to commit revoke tx: {err}")))?;
         Ok(removed > 0)
@@ -287,7 +317,7 @@ impl SqliteStore {
     ) -> Result<usize, CoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| CoreError::Storage(format!("failed to begin revoke_all tx: {err}")))?;
         let removed = tx
             .execute(
@@ -297,19 +327,13 @@ impl SqliteStore {
             .map_err(|err| {
                 CoreError::Storage(format!("failed to revoke all mcp_tool_grants: {err}"))
             })?;
-        if removed > 0 {
-            tx.execute(
-                "INSERT INTO permission_audit (workspace_root, action, scope, recorded_at_ms)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    workspace_root.as_str(),
-                    "mcp_revoke_all",
-                    "revoked",
-                    revoked_at_ms,
-                ],
-            )
-            .map_err(|err| CoreError::Storage(format!("failed to audit mcp_revoke_all: {err}")))?;
-        }
+        advance_revocation_sequence(&tx)?;
+        tx.execute(
+            "INSERT INTO permission_audit (workspace_root, action, scope, recorded_at_ms)
+             VALUES (?1, 'mcp_revoke_all', 'revoked', ?2)",
+            params![workspace_root.as_str(), revoked_at_ms],
+        )
+        .map_err(|err| CoreError::Storage(format!("failed to audit mcp_revoke_all: {err}")))?;
         tx.commit()
             .map_err(|err| CoreError::Storage(format!("failed to commit revoke_all tx: {err}")))?;
         Ok(removed)
@@ -391,38 +415,4 @@ fn parse_audit_row(row: &rusqlite::Row<'_>) -> Result<PermissionAuditRecord, Cor
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn permission_audit_queries_avoid_temporary_sorting() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let store = SqliteStore::open_in_memory()?;
-        let conn = store.lock_conn()?;
-        let ws_plan = conn
-            .prepare(&format!(
-                "EXPLAIN QUERY PLAN {WORKSPACE_PERMISSION_AUDIT_SQL}"
-            ))?
-            .query_map(params!["/workspace/demo", 50_i64], |row| {
-                row.get::<_, String>(3)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        assert_eq!(ws_plan.len(), 1, "{ws_plan:?}");
-        assert!(
-            ws_plan[0]
-                .contains("SEARCH permission_audit USING INDEX idx_permission_audit_workspace"),
-            "{ws_plan:?}"
-        );
-
-        let global_plan = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {GLOBAL_PERMISSION_AUDIT_SQL}"))?
-            .query_map(params![50_i64], |row| row.get::<_, String>(3))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        assert_eq!(global_plan.len(), 1, "{global_plan:?}");
-        assert!(
-            !global_plan[0].contains("USE TEMP B-TREE"),
-            "{global_plan:?}"
-        );
-        Ok(())
-    }
-}
+mod tests;
