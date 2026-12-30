@@ -128,6 +128,24 @@ nativas en curso continúan, pues no se puede deshacer un efecto ya admitido.
 La revocación local en caliente conserva su cancelación y retirada de handles.
 Detener y recoger la tarea de RC antes de `store.shutdown()`.
 
+Límites de la implementación:
+
+- RC toma como línea base la secuencia vigente al abrir el primer ticket o
+  refresco, sin reproducir el historial previo: una conexión nueva ya relee la
+  confianza persistida.
+- Cada refresco lee como máximo 16 páginas de 256 raíces. Una página truncada
+  publica la secuencia de su última fila sin renovar la frescura. Si queda
+  backlog, el refresco falla y la admisión se deniega.
+- RC conserva hasta 1024 raíces revocadas. Al podar la más antigua eleva un
+  suelo: un ticket abierto antes de él se considera revocado (fallo cerrado).
+- Las restricciones MCP avanzan la secuencia sin fila de raíz. Si el salto de
+  secuencia supera el número de valores distintos de raíz del delta, se
+  retiran los grants MCP de sesión no denegatorios. La heurística solo puede
+  sobrerreportar.
+- La auditoría `revoked_remote:pending=N` solo se registra para raíces ajenas
+  a la revocación local en curso y con tickets cancelados, pasando por el
+  Redactor.
+
 ## Consecuencias
 
 `kat0-nexus workspace revoke` afectará a ventanas abiertas incluso sin fila

@@ -204,13 +204,18 @@ impl AcpServer {
         self.dispatch_connection(reader, &out_tx, &outbound_rpc)
             .await;
 
-        if let Some(services) = self.state.take_services()
-            && let Some(mcp_mgr) = &services.mcp_manager
-            && tokio::time::timeout(SERVICE_SHUTDOWN_TIMEOUT, mcp_mgr.shutdown())
-                .await
-                .is_err()
-        {
-            tracing::warn!("ACP MCP shutdown exceeded its deadline");
+        if let Some(services) = self.state.take_services() {
+            services
+                .revocation_watcher
+                .shutdown(SERVICE_SHUTDOWN_TIMEOUT)
+                .await;
+            if let Some(mcp_mgr) = &services.mcp_manager
+                && tokio::time::timeout(SERVICE_SHUTDOWN_TIMEOUT, mcp_mgr.shutdown())
+                    .await
+                    .is_err()
+            {
+                tracing::warn!("ACP MCP shutdown exceeded its deadline");
+            }
         }
         if tokio::time::timeout(SERVICE_SHUTDOWN_TIMEOUT, self.state.registry.shutdown_all())
             .await
@@ -337,10 +342,15 @@ impl AcpServer {
             let _ = permission_manager.mcp_manager.set(Arc::downgrade(manager));
         }
 
+        let revocation_watcher = crate::permissions::revocation::RevocationWatcher::spawn(
+            permission_manager.authority(),
+        );
+
         Arc::new(Services {
             mcp_manager,
             permission_manager,
             elicitation_broker,
+            revocation_watcher,
         })
     }
 

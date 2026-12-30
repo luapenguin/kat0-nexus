@@ -35,7 +35,7 @@ use crate::terminal_output::normalize_for_model;
 use crate::terminal_stream::{LiveTerminalRunParams, run_sandbox_command_with_live_terminal};
 
 use super::authority::{AdmitClass, AuthorityTicket};
-use super::denial::{AuthorizationHalt, PolicyDenial};
+use super::denial::{AuthorizationHalt, PolicyDenial, REVOCATION_UNAVAILABLE_REASON};
 use super::prompts::{OperationDecision, OperationEscalation, short_op_label};
 use super::session_grants::GrantKey;
 use super::step_outputs::{STEP_OUTPUT_RUNTIME, resolve_inside};
@@ -389,6 +389,23 @@ impl WorkspacePermissionManager {
         CoreError::StaleRejected(STALE_TICKET_REASON.into())
     }
 
+    /// Refreshes revocations past the 1 s cap before admission; a storage
+    /// failure denies the operation as unavailable, not stale (ADR-0016).
+    async fn ensure_revocations_fresh(&self, session_id: &SessionId) -> Result<(), CoreError> {
+        let Err(error) = self.authority.ensure_revocations_fresh().await else {
+            return Ok(());
+        };
+        tracing::warn!(
+            error = %self.redactor.redact(&error.to_string()),
+            "revocation refresh failed before admission"
+        );
+        self.notify_denial(session_id, &PolicyDenial::revocation_unavailable())
+            .await;
+        Err(CoreError::PermissionDenied(
+            REVOCATION_UNAVAILABLE_REASON.to_owned(),
+        ))
+    }
+
     /// Runs the gate flow for a typed permit: `Ok(None)` when the operation is
     /// denied or the ticket went stale before admission.
     async fn authorize_permit<K: AdmitClass>(
@@ -432,6 +449,7 @@ impl WorkspacePermissionManager {
         runtime_id: &RuntimeId,
         operation: &OperationKind,
     ) -> Result<ExecutionPermit<K>, CoreError> {
+        self.ensure_revocations_fresh(session_id).await?;
         match self
             .authority
             .admit(ticket, session_id, runtime_id, operation)
@@ -448,6 +466,7 @@ impl WorkspacePermissionManager {
         runtime_id: &RuntimeId,
         operation: &OperationKind,
     ) -> Result<(), CoreError> {
+        self.ensure_revocations_fresh(session_id).await?;
         match self
             .authority
             .admit_untyped(ticket, session_id, runtime_id, operation)

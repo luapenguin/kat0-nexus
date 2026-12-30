@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! E0(c). Run the actual CLI against a live ACP connection on the same WAL.
+//! E3 (inverted from E0(c)). Run the actual CLI against a live ACP connection on the same WAL.
 
 // Reuse the ACP test client source instead of copying it or publishing a
 // test-support crate; Cargo cannot share integration-test modules across crates.
@@ -22,7 +22,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 #[tokio::test]
-async fn e0_cli_revoke_removes_persistent_trust_but_session_trust_survives() -> TestResult<()> {
+async fn cli_revoke_invalidates_both_persistent_and_session_trust() -> TestResult<()> {
     for persistent in [true, false] {
         let temp = tempfile::tempdir()?;
         let workspace = temp.path().join("workspace");
@@ -108,11 +108,13 @@ async fn e0_cli_revoke_removes_persistent_trust_but_session_trust_survives() -> 
             let (reply, _) = client.read_until_response(id, DEFAULT_IO_TIMEOUT).await?;
             assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
             assert_eq!(std::fs::read_to_string(workspace.join(phase))?, phase);
-            // E3 must prompt again after revocation even for session-only trust.
-            let expected = if phase == "before" && persistent {
-                0
-            } else {
-                1
+            // E3 propagates the CLI revocation across processes for both
+            // persistent and session-only trust, so "after" prompts again.
+            let expected = match (phase, persistent) {
+                ("before", true) => 0,
+                ("before", false) | ("after", true) => 1,
+                ("after", false) => 2,
+                _ => return Err(format!("unexpected phase {phase}").into()),
             };
             assert_eq!(
                 client.traffic().server_requests.len(),

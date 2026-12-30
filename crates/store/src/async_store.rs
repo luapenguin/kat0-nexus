@@ -416,6 +416,29 @@ impl AsyncSqliteStore {
         self.run(SqliteStore::revocation_sequence).await
     }
 
+    /// Reads the current revocation sequence and any workspace revocations
+    /// newer than `since_seq` in a single worker round-trip.
+    pub async fn revocation_delta(
+        &self,
+        since_seq: u64,
+    ) -> Result<crate::sqlite::RevocationDelta, CoreError> {
+        self.run(move |store| store.revocation_delta(since_seq))
+            .await
+    }
+
+    /// Reads the persisted trust record for `workspace_root` together with any
+    /// cross-process revocations newer than `since_seq` in one worker call.
+    pub async fn get_workspace_trust_with_revocations(
+        &self,
+        workspace_root: CanonicalWorkspaceRoot,
+        since_seq: u64,
+    ) -> Result<(Option<WorkspaceTrustRecord>, crate::sqlite::RevocationDelta), CoreError> {
+        self.run(move |store| {
+            store.get_workspace_trust_with_revocations(&workspace_root, since_seq)
+        })
+        .await
+    }
+
     /// Revalidates an approved permission and commits its audit and any durable
     /// grant in one worker transaction. An error means admission failed.
     ///

@@ -104,8 +104,31 @@ impl SessionGrants {
     pub(super) fn revoke_workspace(&mut self, root: &CanonicalWorkspaceRoot) {
         self.revocations.record_workspace(root.clone());
         self.entries.retain(|_, queue| {
-            queue.retain(|(workspace, _, _)| workspace != root);
+            queue.retain(|(workspace, _, _)| {
+                workspace != root && !root.strictly_contains_lexical(workspace.as_str())
+            });
             !queue.is_empty()
         });
+    }
+
+    /// Evicts in-memory MCP session approvals (native and broker) after a
+    /// SQLite MCP grant change so the next call is revalidated, and records an
+    /// epoch for every affected root (ADR-0016). Session denials are kept.
+    pub(super) fn revoke_mcp_allow_grants(&mut self) {
+        let mut affected = Vec::new();
+        self.entries.retain(|_, queue| {
+            queue.retain(|(workspace, key, decision)| {
+                let evict = matches!(key, GrantKey::McpTool { .. } | GrantKey::BrokerMcpTool(_))
+                    && *decision != PermissionDecision::Deny;
+                if evict && !affected.contains(workspace) {
+                    affected.push(workspace.clone());
+                }
+                !evict
+            });
+            !queue.is_empty()
+        });
+        for root in affected {
+            self.revocations.record_workspace(root);
+        }
     }
 }
