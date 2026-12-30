@@ -36,7 +36,7 @@ use tokio::task::JoinSet;
 
 use crate::elicitation::ElicitationBroker;
 use crate::fs_bridge::ClientFsBridge;
-use crate::mcp_bridge::AcpMcpPrompter;
+use crate::mcp_bridge::AcpMcpGate;
 use crate::outbound_rpc::OutboundClientRpc;
 use crate::permissions::{PermissionManagerInit, WorkspacePermissionManager};
 use crate::session_lifecycle::{
@@ -286,9 +286,10 @@ impl AcpServer {
             .authority
             .bind_server_state(Arc::downgrade(&self.state));
 
-        let prompter = Arc::new(AcpMcpPrompter::new(
+        let gate = Arc::new(AcpMcpGate::new(
             Arc::clone(&outbound_rpc),
             Arc::downgrade(&self.state),
+            permission_manager.authority(),
         ));
         let recorder = permission_manager.authority();
         let cred_resolver = BrokerCredentialResolver::default();
@@ -299,7 +300,7 @@ impl AcpServer {
             store: Some(Arc::new(self.state.store.clone())),
             redactor: &self.state.redactor,
             credential_resolver: &cred_resolver,
-            prompter,
+            gate,
             recorder,
             self_binary: None,
             config_path: self.state.config_path.clone(),

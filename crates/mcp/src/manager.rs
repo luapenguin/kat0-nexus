@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use kat0_nexus_core::config::{McpAccessMode, McpServerConfig, NexusConfig, ToolDiscoveryMode};
 use kat0_nexus_core::error::CoreError;
@@ -21,7 +22,7 @@ use kat0_nexus_core::traits::{McpBrokerStore, McpSessionIdentity};
 use tokio::sync::Mutex;
 
 use crate::broker::{
-    LocalHttpBroker, McpBrokerService, McpBrokerServiceConfig, McpPermissionPrompter,
+    LocalHttpBroker, McpBrokerService, McpBrokerServiceConfig, McpBrokerStores, McpCallGate,
     ToolEventRecorder,
 };
 use crate::client::{
@@ -62,8 +63,8 @@ pub struct LocalMcpStartOptions<'a> {
     pub redactor: &'a SharedRedactor,
     /// Local credential resolver (`token_env`, `token_file`, `keyring`, `token_command`).
     pub credential_resolver: &'a BrokerCredentialResolver,
-    /// Approval prompter for `Ask` MCP tool invocations.
-    pub prompter: Arc<dyn McpPermissionPrompter>,
+    /// Permission gate for brokered calls.
+    pub gate: Arc<dyn McpCallGate>,
     /// Event recorder sink for authorized MCP tool calls and results.
     pub recorder: Arc<dyn ToolEventRecorder>,
     /// Optional path to the `kat0-nexus` executable (used by the STDIO bridge transport).
@@ -90,7 +91,8 @@ impl std::fmt::Debug for LocalMcpStartOptions<'_> {
 /// graceful shutdown.
 pub struct LocalMcpManager {
     brokers: Mutex<Vec<ManagedBroker>>,
-    session_grants: Arc<Mutex<crate::session_grants::SessionGrants>>,
+    workspace_generation: Arc<AtomicU64>,
+    gate: Arc<dyn McpCallGate>,
     registries: Vec<ToolRegistry>,
     injections: Vec<McpServerInjection>,
     discovered_tools: usize,
@@ -130,20 +132,21 @@ impl LocalMcpManager {
             store,
             redactor,
             credential_resolver,
-            prompter,
+            gate,
             recorder,
             self_binary,
             config_path,
             db_path,
         } = options;
-        let session_grants = Arc::new(Mutex::new(crate::session_grants::SessionGrants::default()));
+        let workspace_generation = Arc::new(AtomicU64::new(0));
         let mut report = LocalMcpStartupReport::default();
 
         if !config.mcp.enabled || !config.mcp.auto_inject {
             return Ok((
                 Self {
                     brokers: Mutex::new(Vec::new()),
-                    session_grants,
+                    workspace_generation,
+                    gate,
                     registries: Vec::new(),
                     injections: Vec::new(),
                     discovered_tools: 0,
@@ -165,7 +168,8 @@ impl LocalMcpManager {
             return Ok((
                 Self {
                     brokers: Mutex::new(Vec::new()),
-                    session_grants,
+                    workspace_generation,
+                    gate,
                     registries: Vec::new(),
                     injections: Vec::new(),
                     discovered_tools: 0,
@@ -259,12 +263,15 @@ impl LocalMcpManager {
                         registry.clone(),
                         service_cfg,
                         redactor.clone(),
-                        store.clone(),
+                        store
+                            .clone()
+                            .map(McpBrokerStores::shared)
+                            .unwrap_or_default(),
                         None,
-                        prompter,
+                        Arc::clone(&gate),
                         recorder,
                     )
-                    .with_session_grants(Arc::clone(&session_grants));
+                    .with_workspace_generation(Arc::clone(&workspace_generation));
                     let broker = LocalHttpBroker::start_scoped(
                         BrokerBindTarget::ephemeral_loopback(),
                         config.mcp.broker.require_session_auth,
@@ -285,7 +292,8 @@ impl LocalMcpManager {
                 Ok((
                     Self {
                         brokers: Mutex::new(brokers),
-                        session_grants,
+                        workspace_generation,
+                        gate,
                         registries: vec![registry],
                         injections,
                         discovered_tools: report.discovered_tools,
@@ -326,12 +334,15 @@ impl LocalMcpManager {
                                 limits: config.limits,
                             },
                             redactor.clone(),
-                            store.clone(),
+                            store
+                                .clone()
+                                .map(McpBrokerStores::shared)
+                                .unwrap_or_default(),
                             None,
-                            Arc::clone(&prompter),
+                            Arc::clone(&gate),
                             Arc::clone(&recorder),
                         )
-                        .with_session_grants(Arc::clone(&session_grants));
+                        .with_workspace_generation(Arc::clone(&workspace_generation));
                         let broker = LocalHttpBroker::start_scoped(
                             BrokerBindTarget::ephemeral_loopback(),
                             config.mcp.broker.require_session_auth,
@@ -378,7 +389,8 @@ impl LocalMcpManager {
                 Ok((
                     Self {
                         brokers: Mutex::new(brokers),
-                        session_grants,
+                        workspace_generation,
+                        gate,
                         registries,
                         injections,
                         discovered_tools: report.discovered_tools,
@@ -473,8 +485,8 @@ impl LocalMcpManager {
 
     /// Revokes per-session HTTP broker tokens issued to `session_id` (invoked on `session/close`).
     pub async fn revoke_session(&self, session_id: &SessionId) {
-        self.session_grants.lock().await.revoke_session(session_id);
         let brokers = self.brokers.lock().await;
+        self.gate.revoke_session(session_id);
         for managed in brokers.iter() {
             managed.broker.revoke_session_tokens(session_id);
         }
@@ -487,12 +499,11 @@ impl LocalMcpManager {
     ) -> Result<(), CoreError> {
         {
             let brokers = self.brokers.lock().await;
+            self.workspace_generation.fetch_add(1, Ordering::AcqRel);
             for managed in brokers.iter() {
                 managed.broker.revoke_workspace_tokens(workspace_root);
             }
         }
-        let mut grants = self.session_grants.lock().await;
-        grants.revoke_workspace(workspace_root);
         if let Some(store) = &self.store {
             store
                 .revoke_all_mcp_tool_grants(workspace_root.clone(), now_epoch_ms())

@@ -15,6 +15,7 @@ pub(super) enum GrantKey {
     ExactCommand(String, Vec<String>),
     CommandPrefix(String, String),
     WorkspaceWriteDir(PathBuf),
+    BrokerMcpTool(String),
     McpTool {
         runtime_id: RuntimeId,
         server_name: String,
@@ -88,6 +89,16 @@ impl SessionGrants {
     pub(super) fn revoke_session(&mut self, session: &SessionId) {
         self.revocations.record_session(session.clone());
         self.entries.remove(session);
+    }
+
+    pub(super) fn revoke_broker_session(&mut self, session: &SessionId) {
+        self.revocations.record_session(session.clone());
+        if let Some(queue) = self.entries.get_mut(session) {
+            queue.retain(|(_, key, _)| !matches!(key, GrantKey::BrokerMcpTool(_)));
+            if queue.is_empty() {
+                self.entries.remove(session);
+            }
+        }
     }
 
     pub(super) fn revoke_workspace(&mut self, root: &CanonicalWorkspaceRoot) {

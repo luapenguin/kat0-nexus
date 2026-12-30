@@ -19,9 +19,9 @@ mod broker;
 mod bypass;
 mod client;
 mod credentials;
+mod gate;
 mod manager;
 mod output;
-mod session_grants;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -31,15 +31,16 @@ use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::permissions::PermissionDecision;
 
 pub use broker::{
-    DenyOnAskPrompter, LocalHttpBroker, McpApproval, McpApprovalCompletion, McpApprovalOutcome,
-    McpApprovalRequest, McpBrokerService, McpBrokerServiceConfig, McpPermissionPrompter,
-    NoopToolEventRecorder, ToolEventRecorder, serve_stdio_bridge,
+    LocalHttpBroker, McpApproval, McpApprovalCompletion, McpApprovalOutcome, McpApprovalRequest,
+    McpBrokerService, McpBrokerServiceConfig, McpBrokerStores, McpCallGate, NoopToolEventRecorder,
+    ToolEventRecorder, qualified_tool_key, serve_stdio_bridge,
 };
 pub use bypass::{
     DuplicateMcpWarning, detect_duplicate_mcp_configs, detect_workspace_mcp_duplicates,
 };
 pub use client::{McpToolInvocationResult, McpUpstreamClient, ToolRegistry};
 pub use credentials::{BrokerCredentialResolver, EnvCredentialProvider};
+pub use gate::DenyOnAskPermissionGate;
 pub use manager::{
     LocalMcpManager, LocalMcpStartOptions, LocalMcpStartupReport, build_local_upstream_client,
 };

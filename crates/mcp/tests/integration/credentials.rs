@@ -12,8 +12,8 @@ use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision};
 use kat0_nexus_core::redaction::SharedRedactor;
 use kat0_nexus_core::session::SessionId;
 use kat0_nexus_mcp::{
-    BrokerCredentialResolver, DenyOnAskPrompter, LocalMcpManager, LocalMcpStartOptions,
-    McpPermissionPrompter, NoopToolEventRecorder, ToolEventRecorder,
+    BrokerCredentialResolver, DenyOnAskPermissionGate, LocalMcpManager, LocalMcpStartOptions,
+    McpCallGate, NoopToolEventRecorder, ToolEventRecorder,
 };
 use kat0_nexus_store::AsyncSqliteStore;
 use secrecy::ExposeSecret;
@@ -26,7 +26,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 async fn local_mcp_manager_supports_none_individual_and_broker_modes()
 -> Result<(), Box<dyn std::error::Error>> {
     let resolver = BrokerCredentialResolver::default();
-    let prompter: Arc<dyn McpPermissionPrompter> = Arc::new(DenyOnAskPrompter);
+    let gate: Arc<dyn McpCallGate> = Arc::new(DenyOnAskPermissionGate);
     let recorder: Arc<dyn ToolEventRecorder> = Arc::new(NoopToolEventRecorder);
 
     // 1. Default config has zero MCP servers -> zero injections (MCPHub not required).
@@ -39,7 +39,7 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
         store: None,
         redactor: &redactor,
         credential_resolver: &resolver,
-        prompter: Arc::clone(&prompter),
+        gate: Arc::clone(&gate),
         recorder: Arc::clone(&recorder),
         self_binary: None,
         config_path: None,
@@ -99,7 +99,7 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
         store: None,
         redactor: &redactor,
         credential_resolver: &resolver,
-        prompter: Arc::clone(&prompter),
+        gate: Arc::clone(&gate),
         recorder: Arc::clone(&recorder),
         self_binary: None,
         config_path: None,
@@ -183,7 +183,7 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
         store: Some(Arc::new(store.clone())),
         redactor: &redactor,
         credential_resolver: &resolver,
-        prompter,
+        gate,
         recorder,
         self_binary: None,
         config_path: None,

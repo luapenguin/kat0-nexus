@@ -8,6 +8,10 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 - Report a mediated file access or terminal command blocked by a revocation after approval as `permission rejected as stale` instead of a generic `permission denied`. The JSON-RPC error code is unchanged. Client `fs/*` delegation now runs only after the operation is admitted, and the sandbox fallback after a client decline still rechecks revocations.
 
+### Security
+
+- Require a typed execution permit before local MCP tools run over HTTP, the in-process SDK, or the STDIO bridge. Every MCP call admitted through ACP gets its own permission ticket and an audit entry carrying that ticket ID. A sensitive or external tool is denied as `audit record could not be stored` when that mandatory audit fails, and a call revoked after approval is rejected as stale. A session grant applies only to the same session, workspace root and `server/tool`, only while the workspace stays trusted, and never overrides a denial; a session grant approved in a dialog is saved only after the call is admitted. Broker session grants share the ACP session grant limit, and workspace approval still checks both qualified and legacy short-name denials before saving a grant.
+
 ## [0.5.2] - 2026-12-29
 
 ### Security

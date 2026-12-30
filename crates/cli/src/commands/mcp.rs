@@ -11,8 +11,9 @@ use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::redaction::SharedRedactor;
 use kat0_nexus_core::time::now_epoch_ms;
 use kat0_nexus_mcp::{
-    BrokerCredentialResolver, DenyOnAskPrompter, McpBrokerService, McpBrokerServiceConfig,
-    NoopToolEventRecorder, ToolRegistry, build_local_upstream_client, serve_stdio_bridge,
+    BrokerCredentialResolver, DenyOnAskPermissionGate, McpBrokerService, McpBrokerServiceConfig,
+    McpBrokerStores, NoopToolEventRecorder, ToolRegistry, build_local_upstream_client,
+    serve_stdio_bridge,
 };
 use kat0_nexus_store::AsyncSqliteStore;
 
@@ -167,9 +168,9 @@ pub(crate) async fn run_mcp_bridge(paths: &AppPaths) -> Result<ExitCode, CoreErr
             limits: config.limits,
         },
         redactor,
-        Some(Arc::new(store)),
+        McpBrokerStores::shared(Arc::new(store)),
         None,
-        Arc::new(DenyOnAskPrompter),
+        Arc::new(DenyOnAskPermissionGate),
         Arc::new(NoopToolEventRecorder),
     );
     let res = serve_stdio_bridge(service).await;

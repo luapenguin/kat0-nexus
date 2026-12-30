@@ -13,37 +13,152 @@ use agent_client_protocol::v1::schema::{
     ToolKind,
 };
 use kat0_nexus_core::error::CoreError;
-use kat0_nexus_core::permissions::SessionPermissionMode;
+use kat0_nexus_core::permissions::{
+    CanonicalWorkspaceRoot, Command, ExecutionPermit, FsWrite, GateRequest, McpCall, OperationKind,
+    PermissionDecision, PermissionGate, SessionPermissionMode,
+};
 use kat0_nexus_core::runtime::BoxFuture;
+use kat0_nexus_core::session::SessionId;
+use kat0_nexus_core::traits::McpSessionIdentity;
 use kat0_nexus_mcp::{
-    McpApproval, McpApprovalCompletion, McpApprovalOutcome, McpApprovalRequest,
-    McpPermissionPrompter,
+    McpApproval, McpApprovalCompletion, McpApprovalOutcome, McpApprovalRequest, McpCallGate,
+    qualified_tool_key,
 };
 use serde_json::Value;
 
 use crate::outbound_rpc::OutboundClientRpc;
+use crate::permissions::authority::PermissionAuthority;
 use crate::permissions::denial::PolicyDenial;
 use crate::server::{ServerState, TurnLifecycle};
 
-/// Bridges MCP broker `Ask` decisions to ACP `session/request_permission`
-/// correlated with the currently active logical session.
-pub(crate) struct AcpMcpPrompter {
+/// Connects the broker to ACP permission dialogs and the session authority.
+pub(crate) struct AcpMcpGate {
     rpc: Arc<OutboundClientRpc>,
     call_seq: AtomicU64,
+    authority: Arc<PermissionAuthority>,
     state: Weak<ServerState>,
 }
 
-impl AcpMcpPrompter {
-    pub(crate) fn new(rpc: Arc<OutboundClientRpc>, state: Weak<ServerState>) -> Self {
+impl AcpMcpGate {
+    /// Session grants apply only while the session trusts the workspace.
+    async fn is_workspace_trusted(
+        &self,
+        session_id: &SessionId,
+        root: &CanonicalWorkspaceRoot,
+    ) -> bool {
+        let Some(manager) = self
+            .state
+            .upgrade()
+            .and_then(|state| state.permission_manager())
+        else {
+            return false;
+        };
+        manager
+            .native_sandbox_policy(session_id, root)
+            .await
+            .workspace_trusted
+    }
+
+    pub(crate) fn new(
+        rpc: Arc<OutboundClientRpc>,
+        state: Weak<ServerState>,
+        authority: Arc<PermissionAuthority>,
+    ) -> Self {
         Self {
             rpc,
             call_seq: AtomicU64::new(1),
+            authority,
             state,
         }
     }
 }
 
-impl McpPermissionPrompter for AcpMcpPrompter {
+impl PermissionGate for AcpMcpGate {
+    fn authorize_fs_write<'a>(
+        &'a self,
+        _request: GateRequest<'a>,
+    ) -> BoxFuture<'a, Result<Option<ExecutionPermit<FsWrite>>, CoreError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn authorize_command<'a>(
+        &'a self,
+        _request: GateRequest<'a>,
+    ) -> BoxFuture<'a, Result<Option<ExecutionPermit<Command>>, CoreError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn authorize_mcp_call<'a>(
+        &'a self,
+        request: GateRequest<'a>,
+    ) -> BoxFuture<'a, Result<Option<ExecutionPermit<McpCall>>, CoreError>> {
+        Box::pin(async move { self.authority.admit_broker_call(request).await })
+    }
+
+    /// Applies the session grant of `(session, root, server/tool)` to the
+    /// broker's policy decision while the workspace stays trusted. Opens no
+    /// ticket and writes no audit: admission happens in `authorize_mcp_call`.
+    fn authorize_decision<'a>(
+        &'a self,
+        request: GateRequest<'a>,
+    ) -> BoxFuture<'a, Result<PermissionDecision, CoreError>> {
+        Box::pin(async move {
+            let OperationKind::McpTool {
+                server_name,
+                tool_name,
+                ..
+            } = request.operation
+            else {
+                return Ok(PermissionDecision::Deny);
+            };
+            if request.runtime_decision == PermissionDecision::Deny {
+                return Ok(PermissionDecision::Deny);
+            }
+            let Some(grant) = self.authority.broker_session_grant(
+                request.session_id,
+                request.workspace_root,
+                &qualified_tool_key(server_name, tool_name),
+            ) else {
+                return Ok(request.runtime_decision);
+            };
+            Ok(
+                if self
+                    .is_workspace_trusted(request.session_id, request.workspace_root)
+                    .await
+                {
+                    grant
+                } else {
+                    request.runtime_decision
+                },
+            )
+        })
+    }
+}
+
+impl McpCallGate for AcpMcpGate {
+    fn permission_gate(&self) -> &dyn PermissionGate {
+        self
+    }
+
+    fn grant_generation(&self) -> u64 {
+        self.authority.broker_grant_generation()
+    }
+
+    fn commit_session_grant(
+        &self,
+        identity: &McpSessionIdentity,
+        qualified_tool: &str,
+        generation: u64,
+        decision: PermissionDecision,
+    ) -> bool {
+        self.authority
+            .commit_broker_session_grant(identity, qualified_tool, generation, decision)
+    }
+
+    fn revoke_session(&self, session: &SessionId) {
+        self.authority.revoke_broker_session(session);
+    }
+
     fn prepare_approval(
         &self,
         request: McpApprovalRequest,
@@ -178,6 +293,7 @@ impl McpPermissionPrompter for AcpMcpPrompter {
 #[cfg(test)]
 mod tests {
     mod characterization;
+    mod contract;
     use std::io::{self, Write};
     use std::sync::Mutex;
 
@@ -215,20 +331,25 @@ mod tests {
         }
     }
 
-    struct PrompterHarness {
+    struct GateHarness {
         server: Arc<AcpServer>,
         rpc: Arc<OutboundClientRpc>,
         out_rx: mpsc::Receiver<Value>,
-        prompter: AcpMcpPrompter,
+        gate: AcpMcpGate,
         session_id: SessionId,
         root: CanonicalWorkspaceRoot,
         turn: McpTurnContext,
         _temp: tempfile::TempDir,
     }
 
-    async fn setup_prompter(
+    async fn setup_gate(sentinel: Option<&str>) -> Result<GateHarness, Box<dyn std::error::Error>> {
+        setup_gate_with_store(sentinel, AsyncSqliteStore::open_in_memory().await?).await
+    }
+
+    async fn setup_gate_with_store(
         sentinel: Option<&str>,
-    ) -> Result<PrompterHarness, Box<dyn std::error::Error>> {
+        store: AsyncSqliteStore,
+    ) -> Result<GateHarness, Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
         let mut config = NexusConfig::default();
@@ -239,7 +360,7 @@ mod tests {
         }
         let server = Arc::new(AcpServer::new(
             config,
-            AsyncSqliteStore::open_in_memory().await?,
+            store,
             AgentRegistry::with_adapters(Vec::new(), 0, None),
             redactor.clone(),
             WireTracer::new(false, 512, redactor)?,
@@ -251,7 +372,7 @@ mod tests {
             .await;
         server.state().set_services(services);
 
-        let session_id = SessionId::new("mcp-prompter-test")?;
+        let session_id = SessionId::new("mcp-gate-test")?;
         let turn_id = TurnId::new("turn-1")?;
         let runtime_id = RuntimeId::new("codex")?;
         let (cancel_tx, _cancel_rx) = watch::channel(false);
@@ -286,7 +407,12 @@ mod tests {
             )
             .await;
         }
-        let prompter = AcpMcpPrompter::new(Arc::clone(&rpc), Arc::downgrade(server.state()));
+        let authority = server
+            .state()
+            .permission_manager()
+            .ok_or("missing permission manager")?
+            .authority();
+        let gate = AcpMcpGate::new(Arc::clone(&rpc), Arc::downgrade(server.state()), authority);
         let turn = McpTurnContext {
             session: McpSessionIdentity {
                 session_id: session_id.clone(),
@@ -297,11 +423,11 @@ mod tests {
             model_id: "gpt-test".to_owned(),
             workspace_trusted: true,
         };
-        Ok(PrompterHarness {
+        Ok(GateHarness {
             server,
             rpc,
             out_rx,
-            prompter,
+            gate,
             session_id,
             root,
             turn,
@@ -327,16 +453,16 @@ mod tests {
     async fn prepare_approval_rpc_error_logs_warn_closes_card_and_notifies()
     -> Result<(), Box<dyn std::error::Error>> {
         const SENTINEL: &str = "mcp-bridge-sentinel-secret-99";
-        let PrompterHarness {
+        let GateHarness {
             server: _server,
             rpc,
             mut out_rx,
-            prompter,
+            gate,
             session_id,
             root,
             turn,
             _temp,
-        } = setup_prompter(Some(SENTINEL)).await?;
+        } = setup_gate(Some(SENTINEL)).await?;
         let _attempt = rpc.permissions.begin_attempt(&session_id);
         let logs = LogBuf::default();
         let writer = logs.clone();
@@ -349,7 +475,7 @@ mod tests {
         let _log_guard = crate::lock_log_capture().await;
         let (result, answered) = async {
             let req = approval_request(&root, &turn);
-            let prepare = prompter.prepare_approval(req);
+            let prepare = gate.prepare_approval(req);
             let reply = async {
                 let frame = out_rx.recv().await.ok_or("missing permission request")?;
                 assert_eq!(frame["method"], "session/request_permission");
@@ -400,19 +526,19 @@ mod tests {
     #[tokio::test]
     async fn prepare_approval_cancelled_outcome_is_silent_and_closes_card()
     -> Result<(), Box<dyn std::error::Error>> {
-        let PrompterHarness {
+        let GateHarness {
             server: _server,
             rpc,
             mut out_rx,
-            prompter,
+            gate,
             session_id,
             root,
             turn,
             _temp,
-        } = setup_prompter(None).await?;
+        } = setup_gate(None).await?;
         let _attempt = rpc.permissions.begin_attempt(&session_id);
         let req = approval_request(&root, &turn);
-        let prepare = prompter.prepare_approval(req);
+        let prepare = gate.prepare_approval(req);
         let reply = async {
             let frame = out_rx.recv().await.ok_or("missing permission request")?;
             rpc.resolve_response(
@@ -441,20 +567,20 @@ mod tests {
     #[tokio::test]
     async fn prepare_approval_completion_closes_card_with_completed_or_failed()
     -> Result<(), Box<dyn std::error::Error>> {
-        let PrompterHarness {
+        let GateHarness {
             server: _server,
             rpc,
             mut out_rx,
-            prompter,
+            gate,
             session_id,
             root,
             turn,
             _temp,
-        } = setup_prompter(None).await?;
+        } = setup_gate(None).await?;
         let _attempt = rpc.permissions.begin_attempt(&session_id);
         for granted in [true, false] {
             let req = approval_request(&root, &turn);
-            let prepare = prompter.prepare_approval(req);
+            let prepare = gate.prepare_approval(req);
             let reply = async {
                 let frame = out_rx.recv().await.ok_or("missing permission request")?;
                 rpc.resolve_response(
@@ -489,16 +615,16 @@ mod tests {
     #[tokio::test]
     async fn prepare_approval_aborts_when_attempt_ends_while_dialog_is_open()
     -> Result<(), Box<dyn std::error::Error>> {
-        let PrompterHarness {
+        let GateHarness {
             server: _server,
             rpc,
             mut out_rx,
-            prompter,
+            gate,
             session_id,
             root,
             turn,
             _temp,
-        } = setup_prompter(None).await?;
+        } = setup_gate(None).await?;
         let attempt = rpc.permissions.begin_attempt(&session_id);
         let observer = rpc
             .permissions
@@ -506,7 +632,7 @@ mod tests {
             .ok_or("expected human wait observer for active attempt")?;
         assert!(!observer.pause_state().0);
         let req = approval_request(&root, &turn);
-        let prepare = prompter.prepare_approval(req);
+        let prepare = gate.prepare_approval(req);
         tokio::pin!(prepare);
 
         let frame = tokio::select! {
@@ -520,7 +646,7 @@ mod tests {
         let req_id = frame["id"].clone();
         assert!(
             observer.pause_state().0,
-            "AcpMcpPrompter dialog must activate the attempt's human_wait_observer"
+            "AcpMcpGate dialog must activate the attempt's human_wait_observer"
         );
 
         // Simulate turn / runtime exit while the MCP dialog is still open.
@@ -554,22 +680,118 @@ mod tests {
         Ok(())
     }
 
+    /// Decision the gate returns for `local/{tool}` given the broker's policy decision.
+    async fn broker_decision(
+        gate: &AcpMcpGate,
+        session_id: &SessionId,
+        root: &CanonicalWorkspaceRoot,
+        tool: &str,
+        runtime_decision: PermissionDecision,
+    ) -> Result<PermissionDecision, CoreError> {
+        let operation = OperationKind::McpTool {
+            server_name: "local".to_owned(),
+            tool_name: tool.to_owned(),
+            sensitive: false,
+            external_resource: false,
+        };
+        gate.authorize_decision(GateRequest {
+            session_id,
+            workspace_root: root,
+            runtime_id: &RuntimeId::new("codex")?,
+            operation: &operation,
+            runtime_decision,
+            tool_call_id: None,
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn broker_grants_are_scoped_to_session_and_root_and_reject_stale_commits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use PermissionDecision::{Allow, Ask, Deny};
+
+        let harness = setup_gate(None).await?;
+        let gate = &harness.gate;
+        let identity = &harness.turn.session;
+        let (session, root) = (&identity.session_id, &identity.workspace_root);
+        let other_session = SessionId::new("another-session")?;
+        let other_root = CanonicalWorkspaceRoot::new("/another-workspace")?;
+        let tool = "local/inspect";
+        let generation = gate.grant_generation();
+
+        assert!(gate.commit_session_grant(identity, tool, generation, Allow));
+        assert_eq!(
+            broker_decision(gate, session, root, "inspect", Ask).await?,
+            Allow
+        );
+        assert_eq!(
+            broker_decision(gate, session, root, "another", Ask).await?,
+            Ask
+        );
+        assert_eq!(
+            broker_decision(gate, &other_session, root, "inspect", Ask).await?,
+            Ask
+        );
+        assert_eq!(
+            broker_decision(gate, session, &other_root, "inspect", Ask).await?,
+            Ask
+        );
+        // A session grant never overrides a policy Deny.
+        assert_eq!(
+            broker_decision(gate, session, root, "inspect", Deny).await?,
+            Deny
+        );
+
+        // Without workspace trust, the grant is ignored rather than applied.
+        gate.authority.clear_session_trusts_for_test();
+        assert_eq!(
+            broker_decision(gate, session, root, "inspect", Ask).await?,
+            Ask
+        );
+        let manager = harness
+            .server
+            .state()
+            .permission_manager()
+            .ok_or("missing permission manager")?;
+        manager
+            .record_session_trust_for_test(session.clone(), root.clone(), TrustScope::Session)
+            .await;
+        assert_eq!(
+            broker_decision(gate, session, root, "inspect", Ask).await?,
+            Allow
+        );
+
+        assert!(gate.commit_session_grant(identity, tool, generation, Deny));
+        assert_eq!(
+            broker_decision(gate, session, root, "inspect", Allow).await?,
+            Deny
+        );
+        assert!(!gate.commit_session_grant(identity, tool, generation, Allow));
+        gate.revoke_session(session);
+        assert_eq!(
+            broker_decision(gate, session, root, "inspect", Ask).await?,
+            Ask
+        );
+        assert!(!gate.commit_session_grant(identity, tool, generation, Allow));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn native_session_grant_on_the_broker_wrapper_never_skips_upstream_approval()
     -> Result<(), Box<dyn std::error::Error>> {
         use kat0_nexus_core::permissions::{OperationKind, PermissionDecision};
         use kat0_nexus_core::runtime::RuntimeHostMediator;
 
-        let PrompterHarness {
+        let GateHarness {
             server,
             rpc,
             mut out_rx,
-            prompter,
+            gate,
             session_id,
             root,
             turn,
             _temp,
-        } = setup_prompter(None).await?;
+        } = setup_gate(None).await?;
         let manager = server
             .state()
             .permission_manager()
@@ -613,7 +835,7 @@ mod tests {
         }
 
         // The broker still asks before the upstream tool runs.
-        let prepare = prompter.prepare_approval(approval_request(&root, &turn));
+        let prepare = gate.prepare_approval(approval_request(&root, &turn));
         let reply = async {
             let frame = out_rx.recv().await.ok_or("missing broker prompt")?;
             assert_eq!(frame["method"], "session/request_permission");
