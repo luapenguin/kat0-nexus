@@ -32,6 +32,9 @@ use super::StepOutputScope;
 pub struct CanonicalWorkspaceRoot(String);
 
 impl CanonicalWorkspaceRoot {
+    /// Maximum number of entries in an ancestor chain, including the path and `/`.
+    pub const MAX_ANCESTOR_ENTRIES: usize = 256;
+
     /// Wraps an already-canonicalized absolute path string, rejecting empty
     /// values, null bytes, or relative traversal components.
     pub fn new(canonical_path: impl Into<String>) -> Result<Self, CoreError> {
@@ -61,6 +64,45 @@ impl CanonicalWorkspaceRoot {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Returns the path itself followed by its parents, ending with `/` once.
+    ///
+    /// The limit counts entries, including both endpoints when distinct, and
+    /// is capped at [`Self::MAX_ANCESTOR_ENTRIES`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidPath`] if the complete chain exceeds the
+    /// limit or the path is not canonical for ancestor lookup. In particular,
+    /// empty and `.` components are rejected so path iteration cannot skip
+    /// revocation keys.
+    pub fn ancestors_bounded(&self, max_depth: usize) -> Result<Vec<&str>, CoreError> {
+        let path = self.as_str();
+        let invalid_path = || {
+            CoreError::InvalidPath("ancestor lookup requires a canonical absolute path".to_owned())
+        };
+        let components = path.strip_prefix('/').ok_or_else(invalid_path)?;
+        if path.contains('\0')
+            || (!components.is_empty()
+                && components
+                    .split('/')
+                    .any(|component| matches!(component, "" | "." | "..")))
+        {
+            return Err(invalid_path());
+        }
+
+        let limit = max_depth.min(Self::MAX_ANCESTOR_ENTRIES);
+        let mut ancestors = Vec::new();
+        for ancestor in Path::new(path).ancestors() {
+            if ancestors.len() == limit {
+                return Err(CoreError::InvalidPath(format!(
+                    "workspace ancestor chain exceeds {limit} entries"
+                )));
+            }
+            ancestors.push(ancestor.to_str().ok_or_else(invalid_path)?);
+        }
+        Ok(ancestors)
     }
 
     /// Returns `true` strictly when `candidate_path` equals this root or lies
@@ -511,6 +553,107 @@ fn path_token_is_outside(workspace_root: &CanonicalWorkspaceRoot, token: &str) -
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod ancestor_tests {
+    use super::*;
+
+    #[test]
+    fn ancestors_include_self_and_root_in_order() -> Result<(), CoreError> {
+        let root = CanonicalWorkspaceRoot::new("/")?;
+        assert_eq!(root.ancestors_bounded(1)?, ["/"]);
+        assert!(matches!(
+            root.ancestors_bounded(0),
+            Err(CoreError::InvalidPath(_))
+        ));
+
+        let root = CanonicalWorkspaceRoot::new("/work/project/src/")?;
+        assert_eq!(
+            root.ancestors_bounded(4)?,
+            ["/work/project/src", "/work/project", "/work", "/"]
+        );
+        assert!(matches!(
+            root.ancestors_bounded(3),
+            Err(CoreError::InvalidPath(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn deep_ancestor_chains_are_rejected_instead_of_truncated() -> Result<(), CoreError> {
+        let limit = CanonicalWorkspaceRoot::MAX_ANCESTOR_ENTRIES;
+        assert_eq!(limit, 256);
+        let path = "/component".repeat(limit - 1);
+        let root = CanonicalWorkspaceRoot::new(path.clone())?;
+        let ancestors = root.ancestors_bounded(limit)?;
+        assert_eq!(ancestors.len(), limit);
+        assert_eq!(ancestors.last(), Some(&"/"));
+
+        let too_deep = CanonicalWorkspaceRoot::new(format!("{path}/child"))?;
+        assert!(matches!(
+            too_deep.ancestors_bounded(usize::MAX),
+            Err(CoreError::InvalidPath(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn ancestor_lookup_rejects_ambiguous_paths_without_changing_construction()
+    -> Result<(), CoreError> {
+        for path in ["//workspace", "/a//b", "/a/./b", "/a/b/.", "/."] {
+            let root = CanonicalWorkspaceRoot::new(path)?;
+            assert_eq!(root.as_str(), path);
+            assert!(matches!(
+                root.ancestors_bounded(16),
+                Err(CoreError::InvalidPath(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ancestor_lookup_rejects_invalid_deserialized_paths() -> Result<(), serde_json::Error> {
+        for path in ["", "workspace", "/a/../b", "/a\0b", "/a/"] {
+            let root: CanonicalWorkspaceRoot = serde_json::from_value(serde_json::json!(path))?;
+            assert!(matches!(
+                root.ancestors_bounded(16),
+                Err(CoreError::InvalidPath(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ancestor_membership_matches_lexical_containment() -> Result<(), CoreError> {
+        // Generate canonical paths with varying depth, sibling prefix
+        // collisions, UTF-8, and dots that are part of a component name.
+        let segments = ["app", "app2", "árbol", ".config", "name.."];
+        let mut paths = vec![CanonicalWorkspaceRoot::new("/")?];
+        let mut start = 0;
+        for _ in 0..3 {
+            let end = paths.len();
+            for index in start..end {
+                let prefix = paths[index].as_str().trim_end_matches('/').to_owned();
+                for segment in segments {
+                    paths.push(CanonicalWorkspaceRoot::new(format!("{prefix}/{segment}"))?);
+                }
+            }
+            start = end;
+        }
+
+        for path in &paths {
+            let ancestors = path.ancestors_bounded(4)?;
+            for root in &paths {
+                assert_eq!(
+                    ancestors.contains(&root.as_str()),
+                    root.strictly_contains_lexical(path.as_str()),
+                    "root={root:?}, path={path:?}"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

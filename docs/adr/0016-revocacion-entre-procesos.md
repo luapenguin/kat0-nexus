@@ -54,16 +54,18 @@ y se comunica el error de persistencia.
    ni se realiza E/S externa dentro de la transacción.
 
 En core, `CanonicalWorkspaceRoot::ancestors_bounded(&self, max_depth: usize) -> Result<Vec<&str>, CoreError>`
-usará `Path::ancestors()`, incluyendo la propia ruta y contando `/` una sola
+usa `Path::ancestors()`, incluyendo la propia ruta y contando `/` una sola
 vez. `CanonicalWorkspaceRoot::new` no cambia: solo recorta la `/` final y no
 colapsa `//` ni `.`. `Path::ancestors()` sí los ignora y devolvería cadenas que
 no coinciden con las filas de SQLite. Con `/a/b/.` saltaría `/a/b`, y una
 revocación o un Deny guardados en `/a/b` no se verían. Por eso
 `ancestors_bounded` devuelve error, y la admisión deniega, si la ruta contiene
 segmentos vacíos (`//`) o `.` (`/./` o `/.` final). `canonicalize` nunca los
-produce. Se fijan 256 entradas para admitir árboles profundos con memoria y
-SQL acotados. Si se exceden, denegar sin truncar. Una prueba de propiedad
-comparará pertenencia con `strictly_contains_lexical`, incluidas igualdad,
+produce. `CanonicalWorkspaceRoot::MAX_ANCESTOR_ENTRIES` fija 256 entradas
+para acotar la memoria y el número de parámetros SQL. El helper aplica el
+menor valor entre esa cota y `max_depth` y devuelve un error si la cadena
+completa excede el límite. Una prueba de propiedad
+compara pertenencia con `strictly_contains_lexical`, incluidas igualdad,
 raíz y colisiones de prefijos, con aserciones explícitas para `//`, `/./` y
 `/.` final. Una sentencia `prepare_cached` usa 256 parámetros IN con relleno
 NULL para evitar variantes por profundidad.

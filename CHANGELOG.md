@@ -4,6 +4,10 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+### Added
+
+- Add `CanonicalWorkspaceRoot::ancestors_bounded` for revocation checks, with a limit of 256 entries and rejection of ambiguous paths.
+
 ### Changed
 
 - Remove the transitional `RuntimeHostMediator::authorize_operation` method. Call the focused `PermissionGate` for authorization.
