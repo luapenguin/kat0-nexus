@@ -4,6 +4,7 @@
 
 use super::*;
 use PermissionDecision::{Allow, Ask, Deny};
+use kat0_nexus_core::permissions::{GateRequest, PermissionGate};
 use kat0_nexus_core::runtime::BoxFuture;
 use session_grants::{GrantKey, SessionGrants};
 use tokio::time::timeout;
@@ -83,16 +84,29 @@ async fn wal_remains_writable_and_session_grants_are_qualified_and_ephemeral() -
             .record_session_trust_for_test(sid.clone(), workspace.clone(), TrustScope::Session)
             .await;
     }
-    let authorize =
-        |sid: &SessionId, workspace: &CanonicalWorkspaceRoot, agent: &RuntimeId, server| {
-            manager.authorize_operation(
-                sid.clone(),
-                workspace.clone(),
-                agent.clone(),
-                tool(server),
-                Allow,
-            )
-        };
+    let authorize = |sid: &SessionId,
+                     workspace: &CanonicalWorkspaceRoot,
+                     agent: &RuntimeId,
+                     server|
+     -> Approval<'_> {
+        let manager = &manager;
+        let sid = sid.clone();
+        let operation = tool(server);
+        let workspace = workspace.clone();
+        let agent = agent.clone();
+        Box::pin(async move {
+            manager
+                .authorize_decision(GateRequest {
+                    session_id: &sid,
+                    workspace_root: &workspace,
+                    runtime_id: &agent,
+                    operation: &operation,
+                    runtime_decision: Allow,
+                    tool_call_id: None,
+                })
+                .await
+        })
+    };
     let mut first = authorize(&session, &root, &runtime, "srvA");
     let request = prompt(&mut rx, &mut first).await?;
     assert_eq!(
@@ -208,13 +222,14 @@ async fn either_audit_failure_blocks_sensitive_calls_and_discards_session_choice
                 sensitive,
                 external_resource,
             };
-            let mut approval = manager.authorize_operation(
-                session.clone(),
-                root.clone(),
-                runtime.clone(),
-                op,
-                Allow,
-            );
+            let mut approval = manager.authorize_decision(GateRequest {
+                session_id: &session,
+                workspace_root: &root,
+                runtime_id: &runtime,
+                operation: &op,
+                runtime_decision: Allow,
+                tool_call_id: None,
+            });
             let request = prompt(&mut rx, &mut approval).await?;
             assert!(!request.to_string().contains("secret-server"));
             answer(&manager, &request, choice);
@@ -282,13 +297,15 @@ async fn mcp_session_options_respect_policy_and_reject_fabricated_choices() -> T
                 .register_subagent_parent(session.clone(), parent)
                 .await;
         }
-        let mut approval = manager.authorize_operation(
-            session.clone(),
-            root.clone(),
-            runtime.clone(),
-            tool(server),
-            runtime_choice,
-        );
+        let operation = tool(server);
+        let mut approval = manager.authorize_decision(GateRequest {
+            session_id: &session,
+            workspace_root: &root,
+            runtime_id: &runtime,
+            operation: &operation,
+            runtime_decision: runtime_choice,
+            tool_call_id: None,
+        });
         if profile == "read-only" {
             assert_eq!(timeout(Duration::from_secs(2), approval).await??, Deny);
             continue;
@@ -332,14 +349,24 @@ async fn concurrent_denial_and_revocation_win_over_stale_allows() -> TestResult 
     manager
         .register_subagent_parent(child.clone(), session.clone())
         .await;
-    let authorize = |sid: &SessionId, server| {
-        manager.authorize_operation(
-            sid.clone(),
-            root.clone(),
-            runtime.clone(),
-            tool(server),
-            Allow,
-        )
+    let authorize = |sid: &SessionId, server| -> Approval<'_> {
+        let manager = &manager;
+        let sid = sid.clone();
+        let operation = tool(server);
+        let root = &root;
+        let runtime = &runtime;
+        Box::pin(async move {
+            manager
+                .authorize_decision(GateRequest {
+                    session_id: &sid,
+                    workspace_root: root,
+                    runtime_id: runtime,
+                    operation: &operation,
+                    runtime_decision: Allow,
+                    tool_call_id: None,
+                })
+                .await
+        })
     };
     let mut first = authorize(&session, "srv");
     let stale = prompt(&mut rx, &mut first).await?;

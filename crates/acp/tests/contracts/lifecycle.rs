@@ -2140,7 +2140,9 @@ async fn acp_send_now_with_open_permission_and_parallel_card_closure_on_cancel_e
 -> Result<(), Box<dyn std::error::Error>> {
     use kat0_nexus_core::error::CoreError;
     use kat0_nexus_core::mcp::McpServerInjection;
-    use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, OperationKind, PermissionDecision};
+    use kat0_nexus_core::permissions::{
+        CanonicalWorkspaceRoot, GateRequest, OperationKind, PermissionDecision,
+    };
     use kat0_nexus_core::runtime::{
         BoxFuture, ModelDescriptor, NativeSessionHandle, PromptInput, RuntimeAdapter,
         RuntimeCatalog, ToolCallEventKind, ToolCallEventStatus, TurnEvent, TurnEventSink,
@@ -2233,15 +2235,20 @@ async fn acp_send_now_with_open_permission_and_parallel_card_closure_on_cancel_e
                             .host_mediator
                             .ok_or_else(|| CoreError::Runtime("missing mediator".to_owned()))?;
                         let decision = mediator
-                            .authorize_operation(
-                                input.session_id,
-                                input.workspace_root,
-                                self.runtime_id.clone(),
-                                OperationKind::NetworkAccess {
+                            .permission_gate()
+                            .ok_or_else(|| {
+                                CoreError::Runtime("missing permission gate".to_owned())
+                            })?
+                            .authorize_decision(GateRequest {
+                                session_id: &input.session_id,
+                                workspace_root: &input.workspace_root,
+                                runtime_id: &self.runtime_id,
+                                operation: &OperationKind::NetworkAccess {
                                     target: "https://example.com".to_owned(),
                                 },
-                                PermissionDecision::Ask,
-                            )
+                                runtime_decision: PermissionDecision::Ask,
+                                tool_call_id: None,
+                            })
                             .await?;
                         assert_eq!(decision, PermissionDecision::Deny);
                         Ok(TurnOutcome {

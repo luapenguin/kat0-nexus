@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::jsonrpc::JsonRpcError;
+use kat0_nexus_core::permissions::{GateRequest, PermissionGate};
 use kat0_nexus_core::permissions::{
     OperationKind, PermissionDecision, SessionPermissionMode, WorkspaceRootSet,
 };
@@ -160,16 +161,17 @@ async fn audit_storage_failure_blocks_mutations_and_redacts_the_warning()
             "readable"
         );
         let read = manager
-            .authorize_operation(
-                session_id,
-                root,
-                runtime_id,
-                OperationKind::TerminalCommand {
+            .authorize_decision(GateRequest {
+                session_id: &session_id,
+                workspace_root: &root,
+                runtime_id: &runtime_id,
+                operation: &OperationKind::TerminalCommand {
                     command: "git".to_owned(),
                     args: vec!["status".to_owned()],
                 },
-                PermissionDecision::Allow,
-            )
+                runtime_decision: PermissionDecision::Allow,
+                tool_call_id: None,
+            })
             .await?;
         assert_eq!(read, PermissionDecision::Allow);
         Ok::<_, CoreError>(())
@@ -298,13 +300,22 @@ async fn denials_without_a_dialog_send_one_redacted_bounded_notice()
         .authority
         .insert_session_trust(session_id.clone(), root.clone(), TrustScope::Session);
     let authorize = |operation| {
-        manager.authorize_operation(
-            session_id.clone(),
-            root.clone(),
-            runtime_id.clone(),
-            operation,
-            PermissionDecision::Allow,
-        )
+        let manager = &manager;
+        let root = &root;
+        let session_id = &session_id;
+        let runtime_id = &runtime_id;
+        Box::pin(async move {
+            manager
+                .authorize_decision(GateRequest {
+                    session_id,
+                    workspace_root: root,
+                    runtime_id,
+                    operation: &operation,
+                    runtime_decision: PermissionDecision::Allow,
+                    tool_call_id: None,
+                })
+                .await
+        })
     };
 
     let read = |path: &str| OperationKind::FilesystemRead {
@@ -403,14 +414,17 @@ async fn trailing_slash_command_asks_and_only_unanswered_requests_send_a_notice(
                     .resolve_response(request["id"].clone(), result, error);
                 Ok::<_, Box<dyn std::error::Error>>(())
             };
+            let runtime = RuntimeId::new("any-runtime")?;
+            let operation = command(r#"rg -n "foo|bar" crates/runtimes/src/"#);
             let (decision, answered) = tokio::join!(
-                manager.authorize_operation(
-                    session_id.clone(),
-                    root.clone(),
-                    RuntimeId::new("any-runtime")?,
-                    command(r#"rg -n "foo|bar" crates/runtimes/src/"#),
-                    PermissionDecision::Allow,
-                ),
+                manager.authorize_decision(GateRequest {
+                    session_id: &session_id,
+                    workspace_root: &root,
+                    runtime_id: &runtime,
+                    operation: &operation,
+                    runtime_decision: PermissionDecision::Allow,
+                    tool_call_id: None,
+                }),
                 answer
             );
             answered?;
@@ -577,13 +591,15 @@ impl StepOutputFixture {
             root,
             ..
         } = self;
-        let mut authorization = manager.authorize_operation(
-            session_id.clone(),
-            root.clone(),
-            RuntimeId::new(runtime)?,
-            operation,
-            PermissionDecision::Allow,
-        );
+        let runtime_id = RuntimeId::new(runtime)?;
+        let mut authorization = manager.authorize_decision(GateRequest {
+            session_id,
+            workspace_root: root,
+            runtime_id: &runtime_id,
+            operation: &operation,
+            runtime_decision: PermissionDecision::Allow,
+            tool_call_id: None,
+        });
         let decision = tokio::select! {
             biased;
             decision = &mut authorization => decision?,
@@ -1149,15 +1165,25 @@ async fn workspace_session_grant_is_reused_and_revoked() -> Result<(), Box<dyn s
         .authority
         .insert_session_trust(session.clone(), root.clone(), TrustScope::Session);
     let authorize = |path: &str| {
-        manager.authorize_operation(
-            session.clone(),
-            root.clone(),
-            runtime.clone(),
-            OperationKind::FilesystemWrite {
-                path: path.to_owned(),
-            },
-            PermissionDecision::Allow,
-        )
+        let manager = &manager;
+        let root = &root;
+        let session = &session;
+        let runtime = &runtime;
+        let operation = OperationKind::FilesystemWrite {
+            path: path.to_owned(),
+        };
+        Box::pin(async move {
+            manager
+                .authorize_decision(GateRequest {
+                    session_id: session,
+                    workspace_root: root,
+                    runtime_id: runtime,
+                    operation: &operation,
+                    runtime_decision: PermissionDecision::Allow,
+                    tool_call_id: None,
+                })
+                .await
+        })
     };
     let mut first = authorize("one.txt");
     let request = tokio::select! {
@@ -1228,15 +1254,17 @@ async fn session_deny_overrides_accept_edits_and_auto_while_allow_survives_dont_
         .set_session_mode(session.clone(), SessionPermissionMode::Ask);
 
     // 1. Deny writes in `.` for this session while in Ask mode.
-    let mut denied_write = manager.authorize_operation(
-        session.clone(),
-        root.clone(),
-        runtime.clone(),
-        OperationKind::FilesystemWrite {
-            path: "a.txt".to_owned(),
-        },
-        PermissionDecision::Allow,
-    );
+    let denied_write_operation = OperationKind::FilesystemWrite {
+        path: "a.txt".to_owned(),
+    };
+    let mut denied_write = manager.authorize_decision(GateRequest {
+        session_id: &session,
+        workspace_root: &root,
+        runtime_id: &runtime,
+        operation: &denied_write_operation,
+        runtime_decision: PermissionDecision::Allow,
+        tool_call_id: None,
+    });
     let req = tokio::select! {
         frame = out_rx.recv() => frame.ok_or("channel closed")?,
         res = &mut denied_write => return Err(format!("expected prompt, got {res:?}").into()),
@@ -1257,15 +1285,16 @@ async fn session_deny_overrides_accept_edits_and_auto_while_allow_survives_dont_
         manager.authority.set_session_mode(session.clone(), mode);
         assert_eq!(
             manager
-                .authorize_operation(
-                    session.clone(),
-                    root.clone(),
-                    runtime.clone(),
-                    OperationKind::FilesystemWrite {
+                .authorize_decision(GateRequest {
+                    session_id: &session,
+                    workspace_root: &root,
+                    runtime_id: &runtime,
+                    operation: &OperationKind::FilesystemWrite {
                         path: "b.txt".to_owned(),
                     },
-                    PermissionDecision::Allow,
-                )
+                    runtime_decision: PermissionDecision::Allow,
+                    tool_call_id: None,
+                })
                 .await?,
             PermissionDecision::Deny,
             "session Deny must hold in {mode:?}"
@@ -1277,16 +1306,18 @@ async fn session_deny_overrides_accept_edits_and_auto_while_allow_survives_dont_
     manager
         .authority
         .set_session_mode(session.clone(), SessionPermissionMode::Ask);
-    let mut allowed_cmd = manager.authorize_operation(
-        session.clone(),
-        root.clone(),
-        runtime.clone(),
-        OperationKind::TerminalCommand {
-            command: "cargo".to_owned(),
-            args: vec!["test".to_owned(), "unit".to_owned()],
-        },
-        PermissionDecision::Allow,
-    );
+    let allowed_cmd_operation = OperationKind::TerminalCommand {
+        command: "cargo".to_owned(),
+        args: vec!["test".to_owned(), "unit".to_owned()],
+    };
+    let mut allowed_cmd = manager.authorize_decision(GateRequest {
+        session_id: &session,
+        workspace_root: &root,
+        runtime_id: &runtime,
+        operation: &allowed_cmd_operation,
+        runtime_decision: PermissionDecision::Allow,
+        tool_call_id: None,
+    });
     let req = tokio::select! {
         frame = out_rx.recv() => frame.ok_or("channel closed")?,
         res = &mut allowed_cmd => return Err(format!("expected prompt, got {res:?}").into()),
@@ -1305,16 +1336,17 @@ async fn session_deny_overrides_accept_edits_and_auto_while_allow_survives_dont_
     assert_eq!(
         tokio::time::timeout(
             Duration::from_secs(2),
-            manager.authorize_operation(
-                session.clone(),
-                root.clone(),
-                runtime.clone(),
-                OperationKind::TerminalCommand {
+            manager.authorize_decision(GateRequest {
+                session_id: &session,
+                workspace_root: &root,
+                runtime_id: &runtime,
+                operation: &OperationKind::TerminalCommand {
                     command: "cargo".to_owned(),
                     args: vec!["test".to_owned(), "other".to_owned()],
                 },
-                PermissionDecision::Allow,
-            ),
+                runtime_decision: PermissionDecision::Allow,
+                tool_call_id: None,
+            }),
         )
         .await??,
         PermissionDecision::Allow
@@ -1322,16 +1354,17 @@ async fn session_deny_overrides_accept_edits_and_auto_while_allow_survives_dont_
     // Unapproved command is denied immediately in DontAsk.
     assert_eq!(
         manager
-            .authorize_operation(
-                session,
-                root,
-                runtime,
-                OperationKind::TerminalCommand {
+            .authorize_decision(GateRequest {
+                session_id: &session,
+                workspace_root: &root,
+                runtime_id: &runtime,
+                operation: &OperationKind::TerminalCommand {
                     command: "python3".to_owned(),
                     args: vec!["script.py".to_owned()],
                 },
-                PermissionDecision::Allow,
-            )
+                runtime_decision: PermissionDecision::Allow,
+                tool_call_id: None,
+            })
             .await?,
         PermissionDecision::Deny
     );
@@ -1387,13 +1420,14 @@ async fn session_grants_exclude_high_risk_support_relative_exact_paths_and_enfor
         command: "pytest".to_owned(),
         args: vec!["tests/unit/test_auth.py".to_owned()],
     };
-    let mut relative_fut = manager.authorize_operation(
-        session.clone(),
-        root.clone(),
-        runtime.clone(),
-        relative_op,
-        PermissionDecision::Allow,
-    );
+    let mut relative_fut = manager.authorize_decision(GateRequest {
+        session_id: &session,
+        workspace_root: &root,
+        runtime_id: &runtime,
+        operation: &relative_op,
+        runtime_decision: PermissionDecision::Allow,
+        tool_call_id: None,
+    });
     let req = tokio::select! {
         frame = out_rx.recv() => frame.ok_or("channel closed")?,
         res = &mut relative_fut => return Err(format!("expected prompt, got {res:?}").into()),
@@ -1443,13 +1477,14 @@ async fn session_grants_exclude_high_risk_support_relative_exact_paths_and_enfor
             },
         ),
     ] {
-        let mut fut = manager.authorize_operation(
-            sid,
-            root.clone(),
-            runtime.clone(),
-            op.clone(),
-            PermissionDecision::Allow,
-        );
+        let mut fut = manager.authorize_decision(GateRequest {
+            session_id: &sid,
+            workspace_root: &root,
+            runtime_id: &runtime,
+            operation: &op,
+            runtime_decision: PermissionDecision::Allow,
+            tool_call_id: None,
+        });
         let req = tokio::select! {
             frame = out_rx.recv() => frame.ok_or("channel closed")?,
             res = &mut fut => return Err(format!("expected prompt for {op:?}, got {res:?}").into()),
@@ -1499,16 +1534,17 @@ async fn session_grants_exclude_high_risk_support_relative_exact_paths_and_enfor
         .insert_session_trust(session.clone(), root.clone(), TrustScope::Session);
     assert_eq!(
         deny_mgr
-            .authorize_operation(
-                session.clone(),
-                root.clone(),
-                runtime.clone(),
-                OperationKind::TerminalCommand {
+            .authorize_decision(GateRequest {
+                session_id: &session,
+                workspace_root: &root,
+                runtime_id: &runtime,
+                operation: &OperationKind::TerminalCommand {
                     command: "echo hi && rm -rf tmp".to_owned(),
                     args: Vec::new(),
                 },
-                PermissionDecision::Ask,
-            )
+                runtime_decision: PermissionDecision::Ask,
+                tool_call_id: None,
+            })
             .await?,
         PermissionDecision::Deny
     );
@@ -1546,15 +1582,16 @@ async fn session_grants_exclude_high_risk_support_relative_exact_paths_and_enfor
         .set_session_mode(session.clone(), SessionPermissionMode::DontAsk);
     assert_eq!(
         manager
-            .authorize_operation(
-                child,
-                root,
-                runtime,
-                OperationKind::FilesystemWrite {
+            .authorize_decision(GateRequest {
+                session_id: &child,
+                workspace_root: &root,
+                runtime_id: &runtime,
+                operation: &OperationKind::FilesystemWrite {
                     path: "capped.txt".to_owned(),
                 },
-                PermissionDecision::Allow,
-            )
+                runtime_decision: PermissionDecision::Allow,
+                tool_call_id: None,
+            })
             .await?,
         PermissionDecision::Deny
     );
@@ -1598,15 +1635,16 @@ async fn external_system_alias_blocks_workspace_and_credential_targets_and_allow
     std::os::unix::fs::symlink(&real_target, &custom_link)?;
     assert_eq!(
         manager
-            .authorize_operation(
-                session.clone(),
-                root.clone(),
-                runtime.clone(),
-                OperationKind::FilesystemWrite {
+            .authorize_decision(GateRequest {
+                session_id: &session,
+                workspace_root: &root,
+                runtime_id: &runtime,
+                operation: &OperationKind::FilesystemWrite {
                     path: custom_link.to_string_lossy().into_owned(),
                 },
-                PermissionDecision::Allow,
-            )
+                runtime_decision: PermissionDecision::Allow,
+                tool_call_id: None,
+            })
             .await?,
         PermissionDecision::Deny
     );
@@ -1619,15 +1657,17 @@ async fn external_system_alias_blocks_workspace_and_credential_targets_and_allow
         .is_ok_and(|meta| meta.is_symlink())
     {
         let alias_path = "/var/run/kat0-nexus-nonexistent-test-probe.pid";
-        let mut fut = manager.authorize_operation(
-            session,
-            root,
-            runtime,
-            OperationKind::FilesystemWrite {
-                path: alias_path.to_owned(),
-            },
-            PermissionDecision::Allow,
-        );
+        let operation = OperationKind::FilesystemWrite {
+            path: alias_path.to_owned(),
+        };
+        let mut fut = manager.authorize_decision(GateRequest {
+            session_id: &session,
+            workspace_root: &root,
+            runtime_id: &runtime,
+            operation: &operation,
+            runtime_decision: PermissionDecision::Allow,
+            tool_call_id: None,
+        });
         let req = tokio::select! {
             frame = out_rx.recv() => frame.ok_or("channel closed")?,
             res = &mut fut => return Err(format!("expected escalation for OS alias, got {res:?}").into()),
@@ -1680,16 +1720,18 @@ async fn post_choice_audit_failure_closes_card_as_failed_and_hides_sentinel_secr
 
     let _log_guard = crate::lock_log_capture().await;
     let (decision, answered) = async {
-        let auth = manager.authorize_operation(
-            session.clone(),
-            root.clone(),
-            runtime.clone(),
-            OperationKind::TerminalCommand {
-                command: "git".to_owned(),
-                args: vec!["push".to_owned()],
-            },
-            PermissionDecision::Allow,
-        );
+        let operation = OperationKind::TerminalCommand {
+            command: "git".to_owned(),
+            args: vec!["push".to_owned()],
+        };
+        let auth = manager.authorize_decision(GateRequest {
+            session_id: &session,
+            workspace_root: &root,
+            runtime_id: &runtime,
+            operation: &operation,
+            runtime_decision: PermissionDecision::Allow,
+            tool_call_id: None,
+        });
         let reply = async {
             let req = out_rx.recv().await.ok_or("missing escalation request")?;
             assert_eq!(req["method"], "session/request_permission");
@@ -1755,15 +1797,17 @@ async fn trust_persistence_failure_after_dialog_closes_card_as_failed_with_appro
     let session = SessionId::new("trust-persist-fail")?;
     let runtime = RuntimeId::new("test-runtime")?;
 
-    let auth = manager.authorize_operation(
-        session.clone(),
-        root.clone(),
-        runtime.clone(),
-        OperationKind::FilesystemRead {
-            path: "README.md".to_owned(),
-        },
-        PermissionDecision::Allow,
-    );
+    let operation = OperationKind::FilesystemRead {
+        path: "README.md".to_owned(),
+    };
+    let auth = manager.authorize_decision(GateRequest {
+        session_id: &session,
+        workspace_root: &root,
+        runtime_id: &runtime,
+        operation: &operation,
+        runtime_decision: PermissionDecision::Allow,
+        tool_call_id: None,
+    });
     let reply = async {
         let req = out_rx.recv().await.ok_or("missing trust request")?;
         assert_eq!(req["method"], "session/request_permission");
@@ -1817,16 +1861,18 @@ async fn concurrent_revocation_during_escalation_denies_and_closes_card_as_faile
         .authority
         .insert_session_trust(session.clone(), root.clone(), TrustScope::Session);
 
-    let auth = manager.authorize_operation(
-        session.clone(),
-        root.clone(),
-        runtime.clone(),
-        OperationKind::TerminalCommand {
-            command: "cargo".to_owned(),
-            args: vec!["test".to_owned()],
-        },
-        PermissionDecision::Allow,
-    );
+    let operation = OperationKind::TerminalCommand {
+        command: "cargo".to_owned(),
+        args: vec!["test".to_owned()],
+    };
+    let auth = manager.authorize_decision(GateRequest {
+        session_id: &session,
+        workspace_root: &root,
+        runtime_id: &runtime,
+        operation: &operation,
+        runtime_decision: PermissionDecision::Allow,
+        tool_call_id: None,
+    });
     tokio::pin!(auth);
     let req = tokio::select! {
         frame = out_rx.recv() => frame.ok_or("missing escalation request")?,
@@ -1890,16 +1936,17 @@ async fn dialog_level_65th_permission_denies_with_approval_failed_and_no_prompt(
     }
 
     let decision = manager
-        .authorize_operation(
-            session.clone(),
-            root.clone(),
-            runtime.clone(),
-            OperationKind::TerminalCommand {
+        .authorize_decision(GateRequest {
+            session_id: &session,
+            workspace_root: &root,
+            runtime_id: &runtime,
+            operation: &OperationKind::TerminalCommand {
                 command: "git".to_owned(),
                 args: vec!["push".to_owned()],
             },
-            PermissionDecision::Allow,
-        )
+            runtime_decision: PermissionDecision::Allow,
+            tool_call_id: None,
+        })
         .await?;
     assert_eq!(decision, PermissionDecision::Deny);
 
@@ -1952,16 +1999,18 @@ async fn client_rpc_error_sentinel_secret_never_leaks_to_notices_logs_or_sqlite(
 
     let _log_guard = crate::lock_log_capture().await;
     let (decision, answered) = async {
-        let auth = manager.authorize_operation(
-            session.clone(),
-            root.clone(),
-            runtime.clone(),
-            OperationKind::TerminalCommand {
-                command: "git".to_owned(),
-                args: vec!["push".to_owned()],
-            },
-            PermissionDecision::Allow,
-        );
+        let operation = OperationKind::TerminalCommand {
+            command: "git".to_owned(),
+            args: vec!["push".to_owned()],
+        };
+        let auth = manager.authorize_decision(GateRequest {
+            session_id: &session,
+            workspace_root: &root,
+            runtime_id: &runtime,
+            operation: &operation,
+            runtime_decision: PermissionDecision::Allow,
+            tool_call_id: None,
+        });
         let reply = async {
             let req = out_rx.recv().await.ok_or("missing request")?;
             manager.rpc.resolve_response(
@@ -2047,16 +2096,18 @@ async fn audit_unavailable_distinguishes_auto_allowed_writes_from_prompted_escal
     assert!(out_rx.try_recv().is_err());
 
     // 2. Prompted escalation (`git push`): must report "approval failed" and close card.
-    let auth = manager.authorize_operation(
-        session.clone(),
-        root.clone(),
-        runtime.clone(),
-        OperationKind::TerminalCommand {
-            command: "git".to_owned(),
-            args: vec!["push".to_owned()],
-        },
-        PermissionDecision::Allow,
-    );
+    let operation = OperationKind::TerminalCommand {
+        command: "git".to_owned(),
+        args: vec!["push".to_owned()],
+    };
+    let auth = manager.authorize_decision(GateRequest {
+        session_id: &session,
+        workspace_root: &root,
+        runtime_id: &runtime,
+        operation: &operation,
+        runtime_decision: PermissionDecision::Allow,
+        tool_call_id: None,
+    });
     let reply = async {
         let req = out_rx.recv().await.ok_or("missing escalation request")?;
         manager.rpc.resolve_response(

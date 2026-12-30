@@ -780,7 +780,6 @@ mod tests {
     async fn native_session_grant_on_the_broker_wrapper_never_skips_upstream_approval()
     -> Result<(), Box<dyn std::error::Error>> {
         use kat0_nexus_core::permissions::{OperationKind, PermissionDecision};
-        use kat0_nexus_core::runtime::RuntimeHostMediator;
 
         let GateHarness {
             server,
@@ -797,19 +796,21 @@ mod tests {
             .permission_manager()
             .ok_or("missing permission manager")?;
         let _attempt = rpc.permissions.begin_attempt(&session_id);
+        let operation = OperationKind::McpTool {
+            server_name: "kat0-nexus".to_owned(),
+            tool_name: kat0_nexus_mcp::PROGRESSIVE_CALL_TOOL.to_owned(),
+            sensitive: true,
+            external_resource: true,
+        };
         let wrapper = || {
-            manager.authorize_operation(
-                session_id.clone(),
-                root.clone(),
-                turn.runtime_id.clone(),
-                OperationKind::McpTool {
-                    server_name: "kat0-nexus".to_owned(),
-                    tool_name: kat0_nexus_mcp::PROGRESSIVE_CALL_TOOL.to_owned(),
-                    sensitive: true,
-                    external_resource: true,
-                },
-                PermissionDecision::Allow,
-            )
+            manager.authorize_decision(GateRequest {
+                session_id: &session_id,
+                workspace_root: &root,
+                runtime_id: &turn.runtime_id,
+                operation: &operation,
+                runtime_decision: PermissionDecision::Allow,
+                tool_call_id: None,
+            })
         };
         let reply = async {
             let frame = loop {

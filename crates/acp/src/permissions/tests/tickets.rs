@@ -198,13 +198,14 @@ async fn allow_once_rechecks_revocation_even_without_a_session_grant() -> TestRe
             args: vec!["test".into()],
         },
     ] {
-        let auth = manager.authorize_operation(
-            sid.clone(),
-            root.clone(),
-            runtime.clone(),
-            operation,
-            PermissionDecision::Ask,
-        );
+        let auth = manager.authorize_decision(GateRequest {
+            session_id: &sid,
+            workspace_root: &root,
+            runtime_id: &runtime,
+            operation: &operation,
+            runtime_decision: PermissionDecision::Ask,
+            tool_call_id: None,
+        });
         tokio::pin!(auth);
         let req = tokio::select! {
             frame = rx.recv() => frame.ok_or("missing escalation")?,
@@ -560,30 +561,33 @@ async fn attempt_prompted_is_set_after_pending_dialog_to_exclude_replay() -> Tes
 
     // Policy-allowed operation does not open Pending, so replay stays eligible.
     let allowed = manager
-        .authorize_operation(
-            sid.clone(),
-            root.clone(),
-            runtime.clone(),
-            OperationKind::FilesystemWrite {
+        .authorize_decision(GateRequest {
+            session_id: &sid,
+            workspace_root: &root,
+            runtime_id: &runtime,
+            operation: &OperationKind::FilesystemWrite {
                 path: "auto.txt".into(),
             },
-            PermissionDecision::Allow,
-        )
+            runtime_decision: PermissionDecision::Allow,
+            tool_call_id: None,
+        })
         .await?;
     assert_eq!(allowed, PermissionDecision::Allow);
     assert!(!attempt.prompted());
 
     // Escalated dialog enters Pending and marks attempt.prompted() == true (Rule 15).
-    let auth = manager.authorize_operation(
-        sid.clone(),
-        root,
-        runtime,
-        OperationKind::TerminalCommand {
-            command: "cargo".into(),
-            args: vec!["test".into()],
-        },
-        PermissionDecision::Ask,
-    );
+    let operation = OperationKind::TerminalCommand {
+        command: "cargo".into(),
+        args: vec!["test".into()],
+    };
+    let auth = manager.authorize_decision(GateRequest {
+        session_id: &sid,
+        workspace_root: &root,
+        runtime_id: &runtime,
+        operation: &operation,
+        runtime_decision: PermissionDecision::Ask,
+        tool_call_id: None,
+    });
     tokio::pin!(auth);
     let req = tokio::select! {
         frame = rx.recv() => frame.ok_or("missing permission request")?,

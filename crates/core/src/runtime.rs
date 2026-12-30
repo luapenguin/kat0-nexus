@@ -15,10 +15,7 @@ use crate::capabilities::TraceParent;
 use crate::error::CoreError;
 use crate::framing::{generate_framing_nonce, neutralize_closing_tags};
 use crate::mcp::McpServerInjection;
-use crate::permissions::{
-    CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationKind, PermissionDecision,
-    SessionPermissionMode,
-};
+use crate::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy, SessionPermissionMode};
 use crate::session::{RuntimeId, SessionId, TaskStatus, TurnId, TurnState};
 
 /// Boxed `Send` future alias keeping [`RuntimeAdapter`] dyn-compatible without
@@ -290,37 +287,6 @@ pub trait RuntimeHostMediator: Send + Sync {
         _path: String,
     ) -> BoxFuture<'_, Option<CanonicalWorkspaceRoot>> {
         Box::pin(async { None })
-    }
-
-    /// Authorizes `operation` within `workspace_root`, escalating to the user
-    /// when effective policy evaluates to `Ask` and never weakening `Deny`.
-    ///
-    /// Transitional: this returns a bare decision, never an execution permit,
-    /// so runtime adapters must not use it to answer native approvals; they go
-    /// through [`Self::permission_gate`]. The plan's cleanup PR (ADR-0015)
-    /// retires it once its remaining test callers migrate to the gate.
-    fn authorize_operation(
-        &self,
-        session_id: SessionId,
-        workspace_root: CanonicalWorkspaceRoot,
-        runtime_id: RuntimeId,
-        operation: OperationKind,
-        runtime_decision: PermissionDecision,
-    ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>> {
-        Box::pin(async move {
-            let Some(gate) = self.permission_gate() else {
-                return Ok(PermissionDecision::Deny);
-            };
-            gate.authorize_decision(crate::permissions::GateRequest {
-                session_id: &session_id,
-                workspace_root: &workspace_root,
-                runtime_id: &runtime_id,
-                operation: &operation,
-                runtime_decision,
-                tool_call_id: None,
-            })
-            .await
-        })
     }
 
     /// Reads a workspace file strictly through `cap-std` after authorization.

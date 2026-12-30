@@ -314,17 +314,6 @@ mod tests {
         fn permission_gate(&self) -> Option<&dyn PermissionGate> {
             self.has_gate.then_some(self)
         }
-        fn authorize_operation(
-            &self,
-            _: SessionId,
-            _: CanonicalWorkspaceRoot,
-            _: RuntimeId,
-            _: OperationKind,
-            _: PermissionDecision,
-        ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>> {
-            // This legacy entry point must never authorize a native response.
-            Box::pin(async { Ok(PermissionDecision::Allow) })
-        }
         fn read_file(
             &self,
             _: SessionId,

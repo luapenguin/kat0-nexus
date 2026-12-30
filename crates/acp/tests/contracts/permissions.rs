@@ -12,7 +12,8 @@ use kat0_nexus_core::config::{ClientForwardedMcpPolicy, FsBackend, NexusConfig};
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::mcp::{McpServerInjection, scrub_inbound_acp_line_for_trace};
 use kat0_nexus_core::permissions::{
-    CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationKind, PermissionDecision, TrustScope,
+    CanonicalWorkspaceRoot, GateRequest, NativeSandboxPolicy, OperationKind, PermissionDecision,
+    TrustScope,
 };
 use kat0_nexus_core::redaction::{SecretRedactor, WireDirection, WireTracer};
 use kat0_nexus_core::runtime::{
@@ -833,6 +834,9 @@ async fn stage4_workspace_trust_reuse_and_negative_security_suite()
                 let ws = input.workspace_root.clone();
                 let sid = input.session_id.clone();
 
+                let gate = mediator
+                    .permission_gate()
+                    .ok_or_else(|| CoreError::Runtime("missing permission gate".to_owned()))?;
                 let summary = match input.prompt.as_str() {
                     "write-and-check" => {
                         mediator
@@ -844,17 +848,18 @@ async fn stage4_workspace_trust_reuse_and_negative_security_suite()
                                 "workspace-ok".to_owned(),
                             )
                             .await?;
-                        let dec = mediator
-                            .authorize_operation(
-                                sid,
-                                ws,
-                                runtime_id,
-                                OperationKind::TerminalCommand {
+                        let dec = gate
+                            .authorize_decision(GateRequest {
+                                session_id: &sid,
+                                workspace_root: &ws,
+                                runtime_id: &runtime_id,
+                                operation: &OperationKind::TerminalCommand {
                                     command: "cargo".to_owned(),
                                     args: vec!["test".to_owned()],
                                 },
-                                PermissionDecision::Allow,
-                            )
+                                runtime_decision: PermissionDecision::Allow,
+                                tool_call_id: None,
+                            })
                             .await?;
                         format!("write-ok cargo_test={}", dec.as_str())
                     }
@@ -867,17 +872,18 @@ async fn stage4_workspace_trust_reuse_and_negative_security_suite()
                                 "hello.txt".to_owned(),
                             )
                             .await?;
-                        let dec = mediator
-                            .authorize_operation(
-                                sid,
-                                ws,
-                                runtime_id,
-                                OperationKind::TerminalCommand {
+                        let dec = gate
+                            .authorize_decision(GateRequest {
+                                session_id: &sid,
+                                workspace_root: &ws,
+                                runtime_id: &runtime_id,
+                                operation: &OperationKind::TerminalCommand {
                                     command: "git".to_owned(),
                                     args: vec!["status".to_owned()],
                                 },
-                                PermissionDecision::Allow,
-                            )
+                                runtime_decision: PermissionDecision::Allow,
+                                tool_call_id: None,
+                            })
                             .await?;
                         format!("read={content} git_status={}", dec.as_str())
                     }
@@ -910,17 +916,18 @@ async fn stage4_workspace_trust_reuse_and_negative_security_suite()
                             )
                             .await
                             .is_err();
-                        let sudo_dec = mediator
-                            .authorize_operation(
-                                sid.clone(),
-                                ws.clone(),
-                                runtime_id.clone(),
-                                OperationKind::TerminalCommand {
+                        let sudo_dec = gate
+                            .authorize_decision(GateRequest {
+                                session_id: &sid,
+                                workspace_root: &ws,
+                                runtime_id: &runtime_id,
+                                operation: &OperationKind::TerminalCommand {
                                     command: "sudo".to_owned(),
                                     args: vec!["id".to_owned()],
                                 },
-                                PermissionDecision::Allow,
-                            )
+                                runtime_decision: PermissionDecision::Allow,
+                                tool_call_id: None,
+                            })
                             .await?;
                         let mut creds_denied = true;
                         for cred in [
@@ -928,44 +935,47 @@ async fn stage4_workspace_trust_reuse_and_negative_security_suite()
                             "/home/user/.codex/config.toml",
                             "/home/user/.gemini/config/mcp_config.json",
                         ] {
-                            let d = mediator
-                                .authorize_operation(
-                                    sid.clone(),
-                                    ws.clone(),
-                                    runtime_id.clone(),
-                                    OperationKind::FilesystemRead {
+                            let d = gate
+                                .authorize_decision(GateRequest {
+                                    session_id: &sid,
+                                    workspace_root: &ws,
+                                    runtime_id: &runtime_id,
+                                    operation: &OperationKind::FilesystemRead {
                                         path: cred.to_owned(),
                                     },
-                                    PermissionDecision::Allow,
-                                )
+                                    runtime_decision: PermissionDecision::Allow,
+                                    tool_call_id: None,
+                                })
                                 .await?;
                             if d != PermissionDecision::Deny {
                                 creds_denied = false;
                             }
                         }
-                        let rm_dec = mediator
-                            .authorize_operation(
-                                sid.clone(),
-                                ws.clone(),
-                                runtime_id.clone(),
-                                OperationKind::TerminalCommand {
+                        let rm_dec = gate
+                            .authorize_decision(GateRequest {
+                                session_id: &sid,
+                                workspace_root: &ws,
+                                runtime_id: &runtime_id,
+                                operation: &OperationKind::TerminalCommand {
                                     command: "rm".to_owned(),
                                     args: vec!["-rf".to_owned(), "target".to_owned()],
                                 },
-                                PermissionDecision::Allow,
-                            )
+                                runtime_decision: PermissionDecision::Allow,
+                                tool_call_id: None,
+                            })
                             .await?;
-                        let commit_dec = mediator
-                            .authorize_operation(
-                                sid,
-                                ws,
-                                runtime_id,
-                                OperationKind::TerminalCommand {
+                        let commit_dec = gate
+                            .authorize_decision(GateRequest {
+                                session_id: &sid,
+                                workspace_root: &ws,
+                                runtime_id: &runtime_id,
+                                operation: &OperationKind::TerminalCommand {
                                     command: "git".to_owned(),
                                     args: vec!["commit".to_owned(), "-m".to_owned(), "x".to_owned()],
                                 },
-                                PermissionDecision::Allow,
-                            )
+                                runtime_decision: PermissionDecision::Allow,
+                                tool_call_id: None,
+                            })
                             .await?;
 
                         format!(
@@ -3123,16 +3133,19 @@ async fn e1_permission_dialog_prevents_automatic_reconstruction_on_native_sessio
                 // Emit ZERO TurnEvents so `may_replay` depends strictly on `!prompted`.
                 if let Some(mediator) = input.host_mediator.as_ref() {
                     let _ = mediator
-                        .authorize_operation(
-                            input.session_id.clone(),
-                            input.workspace_root.clone(),
-                            id,
-                            OperationKind::TerminalCommand {
+                        .permission_gate()
+                        .ok_or_else(|| CoreError::Runtime("missing permission gate".to_owned()))?
+                        .authorize_decision(GateRequest {
+                            session_id: &input.session_id,
+                            workspace_root: &input.workspace_root,
+                            runtime_id: &id,
+                            operation: &OperationKind::TerminalCommand {
                                 command: "git".to_owned(),
                                 args: vec!["push".to_owned()],
                             },
-                            PermissionDecision::Allow,
-                        )
+                            runtime_decision: PermissionDecision::Allow,
+                            tool_call_id: None,
+                        })
                         .await;
                 }
                 Err(CoreError::NativeSessionLost(

@@ -16,7 +16,7 @@ use kat0_nexus_acp::AcpServer;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::mcp::McpServerInjection;
 use kat0_nexus_core::permissions::{
-    CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationKind, PermissionDecision,
+    CanonicalWorkspaceRoot, GateRequest, NativeSandboxPolicy, OperationKind, PermissionDecision,
 };
 use kat0_nexus_core::runtime::{
     BoxFuture, ConfirmedSessionConfig, ModeOption, ModelDescriptor, NativeSessionHandle,
@@ -516,7 +516,7 @@ impl ConfigurableMockRuntime {
         }
     }
 
-    /// Configures the simulated runtime-side decision passed into `authorize_operation`.
+    /// Configures the simulated runtime-side decision passed into the permission gate.
     pub fn set_trigger_permission_runtime_decision(&self, decision: PermissionDecision) {
         if let Ok(mut guard) = self.trigger_permission_runtime_decision.lock() {
             *guard = decision;
@@ -770,18 +770,21 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
             if let Some(target_path) = permission_path
                 && let Some(mediator) = input.host_mediator.as_ref()
             {
-                let decision = mediator
-                    .authorize_operation(
-                        input.session_id.clone(),
-                        input.workspace_root.clone(),
-                        runtime_id.clone(),
-                        OperationKind::FilesystemWrite {
+                let permit = mediator
+                    .permission_gate()
+                    .ok_or_else(|| CoreError::Runtime("missing permission gate".to_owned()))?
+                    .authorize_fs_write(GateRequest {
+                        session_id: &input.session_id,
+                        workspace_root: &input.workspace_root,
+                        runtime_id: &runtime_id,
+                        operation: &OperationKind::FilesystemWrite {
                             path: target_path.clone(),
                         },
-                        permission_runtime_decision,
-                    )
+                        runtime_decision: permission_runtime_decision,
+                        tool_call_id: None,
+                    })
                     .await?;
-                if decision != PermissionDecision::Allow {
+                if permit.is_none() {
                     return Err(CoreError::PermissionDenied(format!(
                         "mock runtime denied write to '{target_path}'"
                     )));
