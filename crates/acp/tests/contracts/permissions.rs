@@ -1312,11 +1312,7 @@ async fn stage4_workspace_trust_reuse_and_negative_security_suite()
 
     let audit_entries = store.list_permission_audit(Some(ws_a_root), 50).await?;
     assert!(!audit_entries.is_empty());
-    assert!(
-        audit_entries
-            .iter()
-            .any(|e| e.action == "workspace_hot_revoke")
-    );
+    assert!(audit_entries.iter().any(|e| e.action == "revoke"));
     assert!(
         audit_entries
             .iter()
@@ -1689,10 +1685,7 @@ async fn stage1_underscore_revoke_extension_traceparent_and_current_mode_update(
     assert!(store.get_workspace_trust(canon.clone()).await?.is_none());
 
     let audits = store.list_permission_audit(Some(canon), 10).await?;
-    let revoke_count = audits
-        .iter()
-        .filter(|a| a.action == "workspace_hot_revoke")
-        .count();
+    let revoke_count = audits.iter().filter(|a| a.action == "revoke").count();
     assert!(revoke_count >= 2, "expected audit entries for both revokes");
 
     client.close_and_join().await?;

@@ -11,7 +11,8 @@ use std::time::Duration;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::mcp::McpToolGrant;
 use kat0_nexus_core::permissions::{
-    CanonicalWorkspaceRoot, PermissionAuditRecord, TrustScope, WorkspaceTrustRecord,
+    AdmissionCancellation, AdmissionRequest, AdmissionResult, CanonicalWorkspaceRoot,
+    PermissionAuditRecord, TrustScope, WorkspaceTrustRecord,
 };
 use kat0_nexus_core::runtime::{BoxFuture, CachedCatalogRecord, NativeSessionHandle, PlanStep};
 use kat0_nexus_core::session::files::SessionFileTouch;
@@ -25,7 +26,7 @@ use kat0_nexus_core::traits::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::sqlite::{AdmissionRequest, AdmissionResult, SqliteStore, StoreHealth, WorkspaceScope};
+use crate::sqlite::{SqliteStore, StoreHealth, WorkspaceScope};
 
 /// Upper bound on queued SQLite operations to provide explicit backpressure.
 const WORKER_QUEUE_CAPACITY: usize = 256;
@@ -428,6 +429,35 @@ impl AsyncSqliteStore {
             .await
     }
 
+    /// Runs conditional admission and observes cancellation on the worker after commit.
+    /// A stale result takes precedence over cancellation. A committed grant is retained.
+    pub async fn admit_permission_observing(
+        &self,
+        request: AdmissionRequest,
+        evaluation: Option<PermissionAuditRecord>,
+        cancelled: AdmissionCancellation,
+    ) -> Result<AdmissionResult, CoreError> {
+        self.run(move |store| {
+            if cancelled() {
+                return Ok(AdmissionResult::CancelledBeforeCommit);
+            }
+            let result = store.admit_permission_with_audit(&request, evaluation.as_ref())?;
+            if result != AdmissionResult::Committed || !cancelled() {
+                return Ok(result);
+            }
+            let audit = PermissionAuditRecord {
+                action: format!("cancelled_after_commit:{}", request.audit.action),
+                scope: "deny".to_owned(),
+                recorded_at_ms: kat0_nexus_core::time::now_epoch_ms(),
+                ..request.audit
+            };
+            // Best effort only. The original commit cannot be undone.
+            let _ = store.record_permission_audit(&audit);
+            Ok(AdmissionResult::CancelledAfterCommit)
+        })
+        .await
+    }
+
     /// Persists or updates workspace trust isolated from LLM context tables.
     pub async fn set_workspace_trust(
         &self,
@@ -828,6 +858,18 @@ impl CatalogCache for AsyncSqliteStore {
 }
 
 impl McpGrantStore for AsyncSqliteStore {
+    fn revocation_sequence(&self) -> BoxFuture<'_, Result<u64, CoreError>> {
+        Box::pin(Self::revocation_sequence(self))
+    }
+
+    fn admit_mcp_permission(
+        &self,
+        request: AdmissionRequest,
+        cancelled: AdmissionCancellation,
+    ) -> BoxFuture<'_, Result<AdmissionResult, CoreError>> {
+        Box::pin(self.admit_permission_observing(request, None, cancelled))
+    }
+
     fn get_mcp_tool_grant(
         &self,
         workspace_root: CanonicalWorkspaceRoot,
@@ -836,10 +878,6 @@ impl McpGrantStore for AsyncSqliteStore {
         Box::pin(async move {
             AsyncSqliteStore::get_mcp_tool_grant(self, workspace_root, tool_name).await
         })
-    }
-
-    fn set_mcp_tool_grant(&self, grant: McpToolGrant) -> BoxFuture<'_, Result<(), CoreError>> {
-        Box::pin(async move { AsyncSqliteStore::set_mcp_tool_grant(self, grant).await })
     }
 
     fn revoke_all_mcp_tool_grants(

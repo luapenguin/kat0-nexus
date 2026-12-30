@@ -8,6 +8,7 @@
 //! workspace trust, and authorizations never inherit across parent or sibling
 //! directories.
 
+mod admission;
 mod classifier;
 mod evaluator;
 mod gate;
@@ -35,6 +36,7 @@ pub fn targets_agent_control_files(path: &str) -> bool {
     paths::targets_agent_control_files(path)
 }
 
+pub use admission::{AdmissionCancellation, AdmissionRequest, AdmissionResult, AdmissionTarget};
 pub use evaluator::{PolicyEvaluation, WorkspacePolicyEvaluator};
 pub use gate::{GateRequest, PermissionGate};
 use paths::targets_personal_credentials;

@@ -15,7 +15,8 @@ mod migrations;
 mod sqlite;
 
 pub use async_store::{AsyncSqliteStore, EventPages};
-pub use sqlite::{AdmissionRequest, AdmissionResult, AdmissionTarget, StoreHealth};
+pub use kat0_nexus_core::permissions::{AdmissionRequest, AdmissionResult, AdmissionTarget};
+pub use sqlite::StoreHealth;
 
 /// Runs a synchronous callback against a fresh in-memory SQLite store
 /// (for offline retrieval benchmarks executed inside `spawn_blocking`).

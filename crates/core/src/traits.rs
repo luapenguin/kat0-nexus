@@ -413,15 +413,36 @@ pub trait CatalogCache: Send + Sync {
 /// Narrow asynchronous grant persistence role trait consumed by `kat0-nexus-mcp`
 /// without depending on concrete storage implementations.
 pub trait McpGrantStore: Send + Sync {
+    /// Reads the revocation sequence before evaluating or prompting for a tool.
+    fn revocation_sequence(&self) -> BoxFuture<'_, Result<u64, CoreError>> {
+        Box::pin(async {
+            Err(CoreError::PermissionDenied(
+                "conditional MCP admission unavailable".into(),
+            ))
+        })
+    }
+
+    /// Revalidates a tool approval and commits its audit and optional grant.
+    /// If the transaction commits and the probe observes cancellation, the store
+    /// retains the durable grant and records the cancellation separately.
+    fn admit_mcp_permission(
+        &self,
+        _request: crate::permissions::AdmissionRequest,
+        _cancelled: crate::permissions::AdmissionCancellation,
+    ) -> BoxFuture<'_, Result<crate::permissions::AdmissionResult, CoreError>> {
+        Box::pin(async {
+            Err(CoreError::PermissionDenied(
+                "conditional MCP admission unavailable".into(),
+            ))
+        })
+    }
+
     /// Fetches a persisted MCP tool grant for `(workspace_root, tool_name)`, if any.
     fn get_mcp_tool_grant(
         &self,
         workspace_root: CanonicalWorkspaceRoot,
         tool_name: String,
     ) -> BoxFuture<'_, Result<Option<McpToolGrant>, CoreError>>;
-
-    /// Persists or updates a workspace-scoped MCP tool authorization grant.
-    fn set_mcp_tool_grant(&self, grant: McpToolGrant) -> BoxFuture<'_, Result<(), CoreError>>;
 
     /// Revokes every persisted MCP tool grant for `workspace_root`, returning the count removed.
     fn revoke_all_mcp_tool_grants(

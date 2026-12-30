@@ -11,9 +11,10 @@ use kat0_nexus_core::config::FsBackend;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::mcp::validate_mcp_identifier;
 use kat0_nexus_core::permissions::{
-    ApprovalScope, CanonicalWorkspaceRoot, Command, ExecutionPermit, FsWrite, GateRequest, McpCall,
-    OperationCategory, OperationKind, PermissionAuditRecord, PermissionDecision, PermissionGate,
-    PolicyEvaluation, ProtectedCredentialRoots, SessionPermissionMode, StepOutputScope, TrustScope,
+    AdmissionRequest, AdmissionResult, AdmissionTarget, ApprovalScope, CanonicalWorkspaceRoot,
+    Command, ExecutionPermit, FsWrite, GateRequest, McpCall, OperationCategory, OperationKind,
+    PermissionAuditRecord, PermissionDecision, PermissionGate, PolicyEvaluation,
+    ProtectedCredentialRoots, SessionPermissionMode, StepOutputScope, TrustScope,
     targets_git_metadata,
 };
 use kat0_nexus_core::redaction::SecretRedactor;
@@ -465,13 +466,16 @@ impl WorkspacePermissionManager {
         runtime_decision: PermissionDecision,
         tool_call_id: Option<&str>,
     ) -> Result<(PermissionDecision, AuthorityTicket), CoreError> {
-        let mut ticket = self.authority.open_ticket(
-            session_id,
-            workspace_root,
-            runtime_id,
-            operation,
-            STEP_OUTPUT_RUNTIME,
-        )?;
+        let mut ticket = self
+            .authority
+            .open_ticket(
+                session_id,
+                workspace_root,
+                runtime_id,
+                operation,
+                STEP_OUTPUT_RUNTIME,
+            )
+            .await?;
         let decision = match self
             .resolve_authorization(&mut ticket, runtime_decision, tool_call_id)
             .await
@@ -693,10 +697,10 @@ impl WorkspacePermissionManager {
             .as_ref()
             .is_ok_and(|decision| decision.decision == PermissionDecision::Allow)
             && let (Some(approved), OperationKind::FilesystemWrite { path }) =
-                (external_alias, &operation)
+                (external_alias.as_ref(), &operation)
         {
             match self.check_write_preconditions(ticket, path).await {
-                Ok(Some(current)) if current == approved => {}
+                Ok(Some(current)) if current == *approved => {}
                 Ok(_) => {
                     if let Ok(mut decision) = outcome {
                         decision.close_card(false).await;
@@ -724,19 +728,33 @@ impl WorkspacePermissionManager {
                     outcome.decision
                 }
             });
-        let audited = self.record_eval_audit(&ctx, &eval, recorded).await;
+        let mandatory = requires_permission_audit(&operation, eval.category);
+        if recorded == PermissionDecision::Allow && (prompted || mandatory) {
+            let mut decision = outcome?;
+            ticket.grant = grant;
+            let confirmed = self
+                .confirm_operation_admission(
+                    ticket,
+                    &ctx,
+                    &eval,
+                    external_alias.as_deref(),
+                    &decision,
+                )
+                .await;
+            if let Err(denial) = confirmed {
+                decision.close_card(false).await;
+                return Err(denial.into());
+            }
+            return Ok(self.apply_operation_decision(ticket, decision).await);
+        }
 
+        let audited = self.record_eval_audit(&ctx, &eval, recorded).await;
         let mut decision = outcome?;
         if decision.is_cancelled() {
             decision.close_card(false).await;
             return Ok(PermissionDecision::Deny);
         }
-        if !audited
-            && (decision.for_session
-                || decision.decision == PermissionDecision::Allow
-                    && requires_permission_audit(&operation, eval.category))
-        {
-            let prompted = decision.was_prompted();
+        if !audited && decision.for_session {
             decision.close_card(false).await;
             return Err(PolicyDenial::audit_unavailable()
                 .after_dialog(prompted)
@@ -744,6 +762,127 @@ impl WorkspacePermissionManager {
         }
         ticket.grant = grant;
         Ok(self.apply_operation_decision(ticket, decision).await)
+    }
+
+    async fn confirm_operation_admission(
+        &self,
+        ticket: &mut AuthorityTicket,
+        ctx: &AuthContext<'_>,
+        eval: &PolicyEvaluation,
+        external_alias: Option<&Path>,
+        decision: &OperationDecision<'_>,
+    ) -> Result<(), PolicyDenial> {
+        let prompted = decision.was_prompted();
+        if decision.is_cancelled() {
+            return Err(PolicyDenial::cancelled());
+        }
+        let path_unresolved = || {
+            PolicyDenial::new("path_resolution_failed", "the path could not be resolved")
+                .after_dialog(prompted)
+        };
+        let target = match ctx.operation {
+            OperationKind::McpTool {
+                server_name,
+                tool_name,
+                ..
+            } => AdmissionTarget::Mcp {
+                qualified_tool: kat0_nexus_mcp::qualified_tool_key(server_name, tool_name),
+                legacy_tool: Some(tool_name.clone()),
+            },
+            OperationKind::FilesystemRead { path } | OperationKind::FilesystemWrite { path } => {
+                let resolved = if let Some(path) = external_alias {
+                    path.to_path_buf()
+                } else {
+                    let candidate = Path::new(ctx.effective_root.as_str()).join(path);
+                    crate::server::resolve_resource_path(&candidate)
+                        .await
+                        .map_err(|_| path_unresolved())?
+                };
+                let path = resolved
+                    .to_str()
+                    .and_then(|p| CanonicalWorkspaceRoot::new(p).ok())
+                    .ok_or_else(path_unresolved)?;
+                // A chain SQLite cannot check is a path failure, not an audit outage.
+                path.ancestors_bounded(CanonicalWorkspaceRoot::MAX_ANCESTOR_ENTRIES)
+                    .map_err(|_| path_unresolved())?;
+                AdmissionTarget::Workspace {
+                    operation_path: Some(path),
+                }
+            }
+            _ => AdmissionTarget::Workspace {
+                operation_path: None,
+            },
+        };
+        let scope = if decision.for_session {
+            ApprovalScope::Session
+        } else {
+            ApprovalScope::Once
+        };
+        let evaluation = PermissionAuditRecord {
+            audit_id: None,
+            workspace_root: ctx.effective_root.clone(),
+            action: self
+                .redactor
+                .redact(&self.format_eval_audit_action(ctx, eval)),
+            scope: PermissionDecision::Allow.as_str().to_owned(),
+            recorded_at_ms: now_epoch_ms(),
+        };
+        let (audit, extra) = if prompted {
+            let action = format!(
+                "escalation{}:{}:{}:ticket={}",
+                if decision.for_session { "_session" } else { "" },
+                ctx.runtime_id,
+                short_op_label(ctx.operation, &self.redactor),
+                ticket.id(),
+            );
+            (
+                PermissionAuditRecord {
+                    action: self.redactor.redact(&action),
+                    ..evaluation.clone()
+                },
+                Some(evaluation),
+            )
+        } else {
+            (evaluation, None)
+        };
+        let cancelled = ticket.cancellation_probe(decision.pending.as_ref(), None);
+        if cancelled() {
+            return Err(PolicyDenial::cancelled());
+        }
+        // Checked after the asynchronous path resolution, right before SQLite.
+        if !self.authority.is_ticket_grants_current(ticket) {
+            ticket.finish_failed_admission(Some(AdmissionResult::StaleRejected));
+            return Err(PolicyDenial::stale_rejected(STALE_TICKET_REASON).after_dialog(prompted));
+        }
+        let request = AdmissionRequest {
+            opened_seq: ticket.core.global_revocation_seq(),
+            scope,
+            target,
+            audit,
+        };
+        match self
+            .store
+            .admit_permission_observing(request, extra, cancelled)
+            .await
+        {
+            Ok(AdmissionResult::Committed) => Ok(()),
+            Ok(AdmissionResult::StaleRejected) => {
+                ticket.finish_failed_admission(Some(AdmissionResult::StaleRejected));
+                Err(PolicyDenial::stale_rejected(STALE_TICKET_REASON).after_dialog(prompted))
+            }
+            Ok(
+                cancelled @ (AdmissionResult::CancelledBeforeCommit
+                | AdmissionResult::CancelledAfterCommit),
+            ) => {
+                ticket.finish_failed_admission(Some(cancelled));
+                Err(PolicyDenial::cancelled())
+            }
+            Err(error) => {
+                ticket.finish_failed_admission(None);
+                tracing::warn!(error = %self.redactor.redact(&error.to_string()), "permission audit persistence failed");
+                Err(PolicyDenial::audit_unavailable().after_dialog(prompted))
+            }
+        }
     }
 
     async fn deny_unicode_confusable(

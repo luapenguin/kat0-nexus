@@ -176,7 +176,10 @@ pub struct AdmissionOutcome {
     pub stale_or_denied: bool,
     /// Whether mandatory audit persistence failed (fail-closed).
     pub mandatory_audit_failed: bool,
-    /// Whether cancellation was observed after the admission transaction committed.
+    /// Whether cancellation was observed during admission, typically after the
+    /// transaction committed (diagram 03). A cancellation seen before the
+    /// transaction started sets it too: both end the ticket as
+    /// [`TicketState::Cancelled`] without executing.
     pub cancelled_after_commit: bool,
 }
 

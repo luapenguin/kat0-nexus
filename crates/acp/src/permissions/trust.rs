@@ -104,7 +104,6 @@ impl WorkspacePermissionManager {
     /// persisted workspace trusts or other active sessions.
     pub(crate) async fn clear_session_trust(&self, session_id: &SessionId) {
         self.rpc.permissions.cancel_session(session_id);
-        let _writes = self.trust_writes.lock().await;
         self.authority.clear_session(session_id);
     }
 
@@ -113,31 +112,17 @@ impl WorkspacePermissionManager {
         &self,
         root: &CanonicalWorkspaceRoot,
     ) -> Result<bool, CoreError> {
-        // Cancel before acquiring `trust_writes`, again after acquiring it, and once more
-        // after SQLite completes so no prompt registered across an await can survive.
         self.rpc.permissions.cancel_root(root);
-        let _writes = self.trust_writes.lock().await;
-        self.rpc.permissions.cancel_root(root);
-        let mut removed_any = self.authority.revoke_workspace_memory(root);
-        let persisted_removed = self
+        let removed_any = self.authority.revoke_workspace_memory(root);
+        let persisted = self
             .store
             .revoke_workspace_trust(root.clone(), now_epoch_ms())
             .await;
+        // Invalidate any tickets opened while the revocation waited for SQLite.
         self.rpc.permissions.cancel_root(root);
-        let persisted_removed = persisted_removed?;
+        let persisted_removed = persisted?;
         self.authority.revoke_workspace_grants(root);
-        if persisted_removed {
-            removed_any = true;
-        }
-        self.record_audit(PermissionAuditRecord {
-            audit_id: None,
-            workspace_root: root.clone(),
-            action: "workspace_hot_revoke".to_owned(),
-            scope: "revoked".to_owned(),
-            recorded_at_ms: now_epoch_ms(),
-        })
-        .await;
-        Ok(removed_any)
+        Ok(removed_any || persisted_removed)
     }
 
     /// Performs lazy initial workspace trust prompting via ACP
@@ -148,6 +133,7 @@ impl WorkspacePermissionManager {
         root: &CanonicalWorkspaceRoot,
         runtime_id: &RuntimeId,
     ) -> Result<Option<TrustScope>, AuthorizationHalt> {
+        let opened_seq = self.store.revocation_sequence().await?;
         if let Some(existing) = self.effective_trust(session_id, root).await? {
             return Ok(Some(existing));
         }
@@ -199,55 +185,87 @@ impl WorkspacePermissionManager {
                 return Err(PolicyDenial::cancelled().into());
             }
         };
-        let writes = self.trust_writes.lock().await;
         if pending.is_cancelled() {
             card.finish(false).await;
             return Err(PolicyDenial::cancelled().into());
         }
-        match scope {
-            TrustScope::Session | TrustScope::Denied => {
-                let audited = self
-                    .record_audit(PermissionAuditRecord {
-                        audit_id: None,
-                        workspace_root: root.clone(),
-                        action: format!("workspace_trust:{}", runtime_id.as_str()),
-                        scope: scope.as_str().to_owned(),
-                        recorded_at_ms: now_epoch_ms(),
-                    })
-                    .await;
-                if !audited && scope == TrustScope::Session {
-                    card.finish(false).await;
-                    return Err(PolicyDenial::audit_unavailable().after_dialog(true).into());
-                }
-                let applied = self.authority.commit_session_trust(
-                    session_id.clone(),
-                    root.clone(),
-                    scope,
-                    &pending,
-                );
-                if !applied {
-                    card.finish(false).await;
-                    return Err(PolicyDenial::cancelled().into());
-                }
+        let audit = PermissionAuditRecord {
+            audit_id: None,
+            workspace_root: root.clone(),
+            action: format!("workspace_trust:{}", runtime_id.as_str()),
+            scope: scope.as_str().to_owned(),
+            recorded_at_ms: now_epoch_ms(),
+        };
+        if scope == TrustScope::Denied {
+            // Keep the local denial even if SQLite is unable to audit it.
+            if !self.authority.commit_session_trust(
+                session_id.clone(),
+                root.clone(),
+                scope,
+                &pending,
+            ) {
+                card.finish(false).await;
+                return Err(PolicyDenial::cancelled().into());
             }
-            TrustScope::Persistent => {
-                // Recheck after taking the write lock and before admitting the durable
-                // decision. A later session close cancels the turn, not a committed
-                // workspace decision. Workspace revocation deletes it under this lock.
-                if let Err(error) = self
-                    .store
-                    .set_workspace_trust(root.clone(), TrustScope::Persistent, now_epoch_ms())
-                    .await
-                {
-                    card.finish(false).await;
-                    return Err(AuthorizationHalt::ApprovalPersistenceFailed(error));
+            self.record_audit(audit).await;
+        } else {
+            use kat0_nexus_core::permissions::{
+                AdmissionRequest, AdmissionResult, AdmissionTarget, ApprovalScope,
+            };
+            let signal = pending.cancellation_signal();
+            let admission = self
+                .store
+                .admit_permission_observing(
+                    AdmissionRequest {
+                        opened_seq,
+                        scope: if scope == TrustScope::Persistent {
+                            ApprovalScope::Persistent
+                        } else {
+                            ApprovalScope::Session
+                        },
+                        target: AdmissionTarget::Workspace {
+                            operation_path: None,
+                        },
+                        audit,
+                    },
+                    None,
+                    std::sync::Arc::new(move || *signal.borrow()),
+                )
+                .await;
+            let rejection = match admission {
+                Ok(AdmissionResult::Committed) => None,
+                Ok(
+                    AdmissionResult::CancelledBeforeCommit | AdmissionResult::CancelledAfterCommit,
+                ) => Some(PolicyDenial::cancelled().into()),
+                Ok(AdmissionResult::StaleRejected) => Some(
+                    PolicyDenial::stale_rejected(super::mediation::STALE_TICKET_REASON)
+                        .after_dialog(true)
+                        .into(),
+                ),
+                Err(error) if scope == TrustScope::Persistent => {
+                    Some(AuthorizationHalt::ApprovalPersistenceFailed(error))
                 }
+                Err(error) => {
+                    tracing::warn!(error = %self.redactor.redact(&error.to_string()), "workspace trust audit failed");
+                    Some(PolicyDenial::audit_unavailable().after_dialog(true).into())
+                }
+            };
+            if let Some(rejection) = rejection {
+                card.finish(false).await;
+                return Err(rejection);
             }
-        }
-        drop(writes);
-        if pending.is_cancelled() {
-            card.finish(false).await;
-            return Err(PolicyDenial::cancelled().into());
+            if pending.is_cancelled()
+                || (scope == TrustScope::Session
+                    && !self.authority.commit_session_trust(
+                        session_id.clone(),
+                        root.clone(),
+                        scope,
+                        &pending,
+                    ))
+            {
+                card.finish(false).await;
+                return Err(PolicyDenial::cancelled().into());
+            }
         }
         card.finish(scope != TrustScope::Denied).await;
         if pending.is_cancelled() {

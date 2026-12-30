@@ -186,25 +186,26 @@ async fn broker_calls_are_audited_and_admitted_by_the_authority() -> TestResult 
         );
         assert_eq!(upstream.calls.load(Ordering::Relaxed), 2);
 
-        // A failed audit only blocks calls whose audit is mandatory.
+        // A failed admission rolls back the revocation check too: every call is denied.
         rusqlite::Connection::open(&path)?.execute_batch(
             "CREATE TRIGGER fail_audit BEFORE INSERT ON permission_audit
              WHEN NEW.action LIKE 'permission_evaluated:%'
              BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;",
         )?;
-        let body = call(&broker, &token, "inspect").await?;
-        assert!(body.contains("contract-result"), "{body}");
-        let body = call(&broker, &token, "modify").await?;
-        assert!(body.contains("audit record could not be stored"), "{body}");
-        assert_eq!(upstream.calls.load(Ordering::Relaxed), 3);
-        let rejected = audit_rows(
-            &store,
-            &root,
-            &format!("codex:mcp:{SERVER}/modify:audit_unavailable:ticket="),
-            PermissionDecision::Deny,
-        )
-        .await?;
-        assert_eq!(rejected.len(), 1, "{rejected:?}");
+        for tool in ["inspect", "modify"] {
+            let body = call(&broker, &token, tool).await?;
+            assert!(body.contains("audit record could not be stored"), "{body}");
+            assert!(!body.contains("audit unavailable"), "{body}");
+            let rejected = audit_rows(
+                &store,
+                &root,
+                &format!("codex:mcp:{SERVER}/{tool}:audit_unavailable:ticket="),
+                PermissionDecision::Deny,
+            )
+            .await?;
+            assert_eq!(rejected.len(), 1, "{rejected:?}");
+        }
+        assert_eq!(upstream.calls.load(Ordering::Relaxed), 2);
         Ok::<_, Box<dyn std::error::Error>>(())
     }
     .await;

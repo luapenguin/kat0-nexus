@@ -9,7 +9,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use kat0_nexus_core::config::{McpAccessMode, McpServerConfig, NexusConfig, ToolDiscoveryMode};
 use kat0_nexus_core::error::CoreError;
@@ -91,7 +90,6 @@ impl std::fmt::Debug for LocalMcpStartOptions<'_> {
 /// graceful shutdown.
 pub struct LocalMcpManager {
     brokers: Mutex<Vec<ManagedBroker>>,
-    workspace_generation: Arc<AtomicU64>,
     gate: Arc<dyn McpCallGate>,
     registries: Vec<ToolRegistry>,
     injections: Vec<McpServerInjection>,
@@ -138,14 +136,12 @@ impl LocalMcpManager {
             config_path,
             db_path,
         } = options;
-        let workspace_generation = Arc::new(AtomicU64::new(0));
         let mut report = LocalMcpStartupReport::default();
 
         if !config.mcp.enabled || !config.mcp.auto_inject {
             return Ok((
                 Self {
                     brokers: Mutex::new(Vec::new()),
-                    workspace_generation,
                     gate,
                     registries: Vec::new(),
                     injections: Vec::new(),
@@ -168,7 +164,6 @@ impl LocalMcpManager {
             return Ok((
                 Self {
                     brokers: Mutex::new(Vec::new()),
-                    workspace_generation,
                     gate,
                     registries: Vec::new(),
                     injections: Vec::new(),
@@ -270,8 +265,7 @@ impl LocalMcpManager {
                         None,
                         Arc::clone(&gate),
                         recorder,
-                    )
-                    .with_workspace_generation(Arc::clone(&workspace_generation));
+                    );
                     let broker = LocalHttpBroker::start_scoped(
                         BrokerBindTarget::ephemeral_loopback(),
                         config.mcp.broker.require_session_auth,
@@ -292,7 +286,6 @@ impl LocalMcpManager {
                 Ok((
                     Self {
                         brokers: Mutex::new(brokers),
-                        workspace_generation,
                         gate,
                         registries: vec![registry],
                         injections,
@@ -341,8 +334,7 @@ impl LocalMcpManager {
                             None,
                             Arc::clone(&gate),
                             Arc::clone(&recorder),
-                        )
-                        .with_workspace_generation(Arc::clone(&workspace_generation));
+                        );
                         let broker = LocalHttpBroker::start_scoped(
                             BrokerBindTarget::ephemeral_loopback(),
                             config.mcp.broker.require_session_auth,
@@ -389,7 +381,6 @@ impl LocalMcpManager {
                 Ok((
                     Self {
                         brokers: Mutex::new(brokers),
-                        workspace_generation,
                         gate,
                         registries,
                         injections,
@@ -499,7 +490,6 @@ impl LocalMcpManager {
     ) -> Result<(), CoreError> {
         {
             let brokers = self.brokers.lock().await;
-            self.workspace_generation.fetch_add(1, Ordering::AcqRel);
             for managed in brokers.iter() {
                 managed.broker.revoke_workspace_tokens(workspace_root);
             }
