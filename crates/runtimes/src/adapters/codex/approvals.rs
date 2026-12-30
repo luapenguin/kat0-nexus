@@ -5,12 +5,13 @@
 use std::sync::Arc;
 
 use kat0_nexus_core::jsonrpc::{ERR_METHOD_NOT_FOUND, JsonRpcError};
-use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, OperationKind, PermissionDecision};
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, OperationKind};
 use kat0_nexus_core::runtime::{BoxFuture, RuntimeHostMediator};
 use kat0_nexus_core::session::{RuntimeId, SessionId};
 use serde_json::{Value, json};
 
 use crate::adapters::common::extract_string_field;
+use crate::adapters::native_approval::NativeApproval;
 
 pub(super) fn handle_codex_server_request(
     session_id: SessionId,
@@ -64,35 +65,27 @@ pub(super) fn handle_codex_server_request(
             }
         }
 
-        if operations.is_empty() {
-            return Ok(json!({ "decision": "decline" }));
-        }
-
-        // Only fields in the approval payload can identify the item. The
-        // JSON-RPC envelope id identifies a response, never a tool.
+        // The envelope id identifies a response, never a tool.
         let call_id = tool_call_id(&params, &["itemId", "callId", "id"]);
-        let mut all_allowed = true;
-        for op in operations {
-            let decision = mediator
-                .authorize_operation_for_call(
-                    session_id.clone(),
-                    workspace_root.clone(),
-                    runtime_id.clone(),
-                    op,
-                    PermissionDecision::Allow,
-                    call_id.as_deref(),
-                )
-                .await
-                .unwrap_or(PermissionDecision::Deny);
-            if decision != PermissionDecision::Allow {
-                all_allowed = false;
-                break;
-            }
-        }
-
-        let decision_str = if all_allowed { "accept" } else { "decline" };
-        Ok(json!({ "decision": decision_str }))
+        let Some(approvals) = NativeApproval::authorize_all(
+            mediator.as_ref(),
+            &operations,
+            &session_id,
+            &workspace_root,
+            &runtime_id,
+            call_id.as_deref(),
+        )
+        .await
+        else {
+            return Ok(json!({ "decision": "decline" }));
+        };
+        Ok(accept(approvals))
     })
+}
+
+/// Builds Codex's acceptance, consuming the permits that authorize it.
+fn accept(_admitted: Vec<NativeApproval>) -> Value {
+    json!({ "decision": "accept" })
 }
 
 fn broker_elicitation_response(broker_alias: Option<&str>, params: &Value) -> Value {
@@ -183,6 +176,10 @@ fn extract_codex_file_operations(params: &Value) -> Vec<OperationKind> {
 
 #[cfg(test)]
 mod tests {
+    use kat0_nexus_core::error::CoreError;
+    use kat0_nexus_core::permissions::{GateRequest, PermissionDecision, PermissionGate};
+    use kat0_nexus_core::runtime::MediatedCommandOutput;
+
     use super::*;
 
     #[test]
@@ -294,62 +291,81 @@ mod tests {
         );
     }
 
+    struct StubMediator {
+        has_gate: bool,
+    }
+    impl StubMediator {
+        fn test_decision(
+            &self,
+            request: GateRequest<'_>,
+        ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>> {
+            let decision = if matches!(request.operation, OperationKind::FilesystemWrite { path } if path == "denied.md")
+            {
+                PermissionDecision::Deny
+            } else {
+                PermissionDecision::Allow
+            };
+            Box::pin(async move { Ok(decision) })
+        }
+    }
+    crate::test_permission_gate::test_permission_gate!(StubMediator);
+
+    impl RuntimeHostMediator for StubMediator {
+        fn permission_gate(&self) -> Option<&dyn PermissionGate> {
+            self.has_gate.then_some(self)
+        }
+        fn authorize_operation(
+            &self,
+            _: SessionId,
+            _: CanonicalWorkspaceRoot,
+            _: RuntimeId,
+            _: OperationKind,
+            _: PermissionDecision,
+        ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>> {
+            // This legacy entry point must never authorize a native response.
+            Box::pin(async { Ok(PermissionDecision::Allow) })
+        }
+        fn read_file(
+            &self,
+            _: SessionId,
+            _: CanonicalWorkspaceRoot,
+            _: RuntimeId,
+            _: String,
+        ) -> BoxFuture<'_, Result<String, CoreError>> {
+            Box::pin(async { Ok(String::new()) })
+        }
+        fn write_file(
+            &self,
+            _: SessionId,
+            _: CanonicalWorkspaceRoot,
+            _: RuntimeId,
+            _: String,
+            _: String,
+        ) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn run_command(
+            &self,
+            _: SessionId,
+            _: CanonicalWorkspaceRoot,
+            _: RuntimeId,
+            _: String,
+            _: Vec<String>,
+            _: Option<usize>,
+        ) -> BoxFuture<'_, Result<MediatedCommandOutput, CoreError>> {
+            Box::pin(async {
+                Ok(MediatedCommandOutput {
+                    output: String::new(),
+                    exit_code: Some(0),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
     #[tokio::test]
     async fn handle_codex_server_request_routes_broker_elicitation_and_declines_without_mediator()
     -> Result<(), Box<dyn std::error::Error>> {
-        use kat0_nexus_core::error::CoreError;
-        use kat0_nexus_core::runtime::MediatedCommandOutput;
-
-        struct StubMediator;
-        impl RuntimeHostMediator for StubMediator {
-            fn authorize_operation(
-                &self,
-                _: SessionId,
-                _: CanonicalWorkspaceRoot,
-                _: RuntimeId,
-                _: OperationKind,
-                _: PermissionDecision,
-            ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>> {
-                Box::pin(async { Ok(PermissionDecision::Allow) })
-            }
-            fn read_file(
-                &self,
-                _: SessionId,
-                _: CanonicalWorkspaceRoot,
-                _: RuntimeId,
-                _: String,
-            ) -> BoxFuture<'_, Result<String, CoreError>> {
-                Box::pin(async { Ok(String::new()) })
-            }
-            fn write_file(
-                &self,
-                _: SessionId,
-                _: CanonicalWorkspaceRoot,
-                _: RuntimeId,
-                _: String,
-                _: String,
-            ) -> BoxFuture<'_, Result<(), CoreError>> {
-                Box::pin(async { Ok(()) })
-            }
-            fn run_command(
-                &self,
-                _: SessionId,
-                _: CanonicalWorkspaceRoot,
-                _: RuntimeId,
-                _: String,
-                _: Vec<String>,
-                _: Option<usize>,
-            ) -> BoxFuture<'_, Result<MediatedCommandOutput, CoreError>> {
-                Box::pin(async {
-                    Ok(MediatedCommandOutput {
-                        output: String::new(),
-                        exit_code: Some(0),
-                        truncated: false,
-                    })
-                })
-            }
-        }
-
         let dir = tempfile::tempdir()?;
         let root = CanonicalWorkspaceRoot::new(dir.path().canonicalize()?.to_string_lossy())?;
         let session = SessionId::new("codex-elicitation")?;
@@ -363,7 +379,7 @@ mod tests {
             session.clone(),
             root.clone(),
             runtime.clone(),
-            Some(Arc::new(StubMediator)),
+            Some(Arc::new(StubMediator { has_gate: true })),
             Some(Arc::from("kat0-nexus")),
             "mcpServer/elicitation/request".to_owned(),
             valid_params.clone(),
@@ -390,7 +406,7 @@ mod tests {
             session,
             root,
             runtime,
-            Some(Arc::new(StubMediator)),
+            Some(Arc::new(StubMediator { has_gate: true })),
             Some(Arc::from("kat0-nexus")),
             "mcpServer/elicitation/request".to_owned(),
             json!({
@@ -402,6 +418,56 @@ mod tests {
         .await
         .map_err(|err| err.message)?;
         assert_eq!(declined_other_server, json!({ "action": "decline" }));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn native_approval_requires_a_gate_and_all_requested_permits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let session = SessionId::new("codex-permits")?;
+        let root = CanonicalWorkspaceRoot::new("/workspace")?;
+        let runtime = RuntimeId::new("codex")?;
+        let command = "item/commandExecution/requestApproval";
+        let patch = "item/fileChange/requestApproval";
+        for (has_gate, method, payload, expected) in [
+            (
+                true,
+                command,
+                json!({"command":["cargo","check"]}),
+                "accept",
+            ),
+            (
+                false,
+                command,
+                json!({"command":["cargo","check"]}),
+                "decline",
+            ),
+            (
+                true,
+                patch,
+                json!({"paths":["allowed.md","denied.md"]}),
+                "decline",
+            ),
+            (
+                true,
+                patch,
+                json!({"paths":["allowed.md","another.md"]}),
+                "accept",
+            ),
+            (true, patch, json!({"paths":[]}), "decline"),
+        ] {
+            let response = handle_codex_server_request(
+                session.clone(),
+                root.clone(),
+                runtime.clone(),
+                Some(Arc::new(StubMediator { has_gate })),
+                None,
+                method.to_owned(),
+                payload,
+            )
+            .await
+            .map_err(|err| err.message)?;
+            assert_eq!(response["decision"], expected);
+        }
         Ok(())
     }
 }

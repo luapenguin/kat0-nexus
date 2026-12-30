@@ -673,24 +673,26 @@ async fn bidirectional_proxy_approver_mediates_codex_and_antigravity_callbacks()
         evaluator: WorkspacePolicyEvaluator,
     }
 
-    impl RuntimeHostMediator for PolicySandboxMediator {
-        fn authorize_operation(
+    impl PolicySandboxMediator {
+        fn test_decision(
             &self,
-            _session_id: SessionId,
-            workspace_root: CanonicalWorkspaceRoot,
-            _runtime_id: RuntimeId,
-            operation: OperationKind,
-            runtime_decision: PermissionDecision,
+            request: kat0_nexus_core::permissions::GateRequest<'_>,
         ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>> {
             let eval = self.evaluator.evaluate(
-                &workspace_root,
+                request.workspace_root,
                 Some(TrustScope::Session),
-                &operation,
-                runtime_decision,
+                request.operation,
+                request.runtime_decision,
             );
             Box::pin(async move { Ok(eval.decision) })
         }
+    }
+    crate::test_permission_gate::test_permission_gate!(PolicySandboxMediator);
 
+    impl RuntimeHostMediator for PolicySandboxMediator {
+        fn permission_gate(&self) -> Option<&dyn kat0_nexus_core::permissions::PermissionGate> {
+            Some(self)
+        }
         fn read_file(
             &self,
             _session_id: SessionId,

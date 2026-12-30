@@ -256,7 +256,7 @@ pub trait HumanWaitObserver: Send + Sync {
 /// `kat0-nexus ∩ runtime` intersection.
 pub trait RuntimeHostMediator: Send + Sync {
     /// Returns the focused [`PermissionGate`](crate::permissions::PermissionGate)
-    /// view of this host mediator during the E2 transition, when available.
+    /// view of this host mediator. Native approvals require this gate.
     fn permission_gate(&self) -> Option<&dyn crate::permissions::PermissionGate> {
         None
     }
@@ -294,6 +294,11 @@ pub trait RuntimeHostMediator: Send + Sync {
 
     /// Authorizes `operation` within `workspace_root`, escalating to the user
     /// when effective policy evaluates to `Ask` and never weakening `Deny`.
+    ///
+    /// Transitional: this returns a bare decision, never an execution permit,
+    /// so runtime adapters must not use it to answer native approvals; they go
+    /// through [`Self::permission_gate`]. The plan's cleanup PR (ADR-0015)
+    /// retires it once its remaining test callers migrate to the gate.
     fn authorize_operation(
         &self,
         session_id: SessionId,
@@ -301,26 +306,21 @@ pub trait RuntimeHostMediator: Send + Sync {
         runtime_id: RuntimeId,
         operation: OperationKind,
         runtime_decision: PermissionDecision,
-    ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>>;
-
-    /// Authorizes an operation with an optional runtime tool identifier for display.
-    /// The identifier never establishes authority or changes the permission decision.
-    fn authorize_operation_for_call<'a>(
-        &'a self,
-        session_id: SessionId,
-        workspace_root: CanonicalWorkspaceRoot,
-        runtime_id: RuntimeId,
-        operation: OperationKind,
-        runtime_decision: PermissionDecision,
-        _tool_call_id: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<PermissionDecision, CoreError>> {
-        self.authorize_operation(
-            session_id,
-            workspace_root,
-            runtime_id,
-            operation,
-            runtime_decision,
-        )
+    ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>> {
+        Box::pin(async move {
+            let Some(gate) = self.permission_gate() else {
+                return Ok(PermissionDecision::Deny);
+            };
+            gate.authorize_decision(crate::permissions::GateRequest {
+                session_id: &session_id,
+                workspace_root: &workspace_root,
+                runtime_id: &runtime_id,
+                operation: &operation,
+                runtime_decision,
+                tool_call_id: None,
+            })
+            .await
+        })
     }
 
     /// Reads a workspace file strictly through `cap-std` after authorization.

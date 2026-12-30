@@ -5,9 +5,13 @@
 use std::path::Path;
 
 use kat0_nexus_core::mcp::is_broker_discovery_tool;
-use kat0_nexus_core::permissions::{OperationKind, PermissionDecision, is_public_network_url};
+use kat0_nexus_core::permissions::{
+    GateRequest, OperationKind, PermissionDecision, is_public_network_url,
+};
 use kat0_nexus_core::runtime::{PromptInput, RuntimeHostMediator, RuntimePermissionDenial};
 use serde_json::Value;
+
+use crate::adapters::native_approval::NativeApproval;
 
 use super::{ClaudeCodeAdapter, NativeSession, tools, wire};
 use tools::Access;
@@ -65,7 +69,7 @@ pub(super) async fn respond(
         if peer.session_broker
             && (native.sandbox.workspace_trusted || is_broker_discovery_tool(tool))
         {
-            return wire::allow(id, input);
+            return wire::allow_session_broker(id, input);
         }
         if read_only {
             notify(RuntimePermissionDenial::UnsupportedToolRequest).await;
@@ -113,24 +117,26 @@ pub(super) async fn respond(
     let tool_call_id = request["tool_use_id"]
         .as_str()
         .map(|id| adapter.tracer.redact(id));
-    let decision = mediator
-        .authorize_operation_for_call(
-            prompt.session_id.clone(),
-            prompt.workspace_root.clone(),
-            adapter.id.clone(),
-            operation.clone(),
+    let Some(approval) = NativeApproval::authorize(
+        mediator.as_ref(),
+        GateRequest {
+            session_id: &prompt.session_id,
+            workspace_root: &prompt.workspace_root,
+            runtime_id: &adapter.id,
+            operation: &operation,
             runtime_decision,
-            tool_call_id.as_deref(),
-        )
-        .await;
-    if !matches!(decision, Ok(PermissionDecision::Allow)) {
+            tool_call_id: tool_call_id.as_deref(),
+        },
+    )
+    .await
+    else {
         return deny();
-    }
+    };
     if !valid_native_path(native, prompt, mediator.as_ref(), &operation).await {
         notify(RuntimePermissionDenial::InvalidWorkspacePath).await;
         return deny();
     }
-    wire::allow(id, input)
+    wire::allow(id, input, approval)
 }
 
 fn literal_command(line: &str) -> bool {
@@ -337,17 +343,20 @@ mod tests {
         use kat0_nexus_core::session::{RuntimeId, SessionId, TurnId};
 
         struct CountingMediator(AtomicUsize);
-        impl RuntimeHostMediator for CountingMediator {
-            fn authorize_operation(
+        impl CountingMediator {
+            fn test_decision(
                 &self,
-                _: SessionId,
-                _: CanonicalWorkspaceRoot,
-                _: RuntimeId,
-                _: OperationKind,
-                _: PermissionDecision,
+                _request: kat0_nexus_core::permissions::GateRequest<'_>,
             ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>> {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async { Ok(PermissionDecision::Allow) })
+            }
+        }
+        crate::test_permission_gate::test_permission_gate!(CountingMediator);
+
+        impl RuntimeHostMediator for CountingMediator {
+            fn permission_gate(&self) -> Option<&dyn kat0_nexus_core::permissions::PermissionGate> {
+                Some(self)
             }
             fn read_file(
                 &self,
@@ -493,6 +502,7 @@ mod tests {
     #[tokio::test]
     async fn claude_compound_commands_additional_roots_missing_reads_and_denial_notices()
     -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex as StdMutex};
         use std::time::Duration;
 
@@ -508,10 +518,30 @@ mod tests {
         use kat0_nexus_core::session::{RuntimeId, SessionId, TurnId};
 
         struct RecordingMediator {
+            has_gate: AtomicBool,
             extra_root: CanonicalWorkspaceRoot,
             decisions: StdMutex<Vec<(OperationKind, PermissionDecision)>>,
             denials: StdMutex<Vec<RuntimePermissionDenial>>,
         }
+        impl RecordingMediator {
+            fn test_decision(
+                &self,
+                request: kat0_nexus_core::permissions::GateRequest<'_>,
+            ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>> {
+                if let Ok(mut guard) = self.decisions.lock() {
+                    guard.push((request.operation.clone(), request.runtime_decision));
+                }
+                let decision = if matches!(request.operation, OperationKind::FilesystemWrite { path } if path == "denied.md")
+                {
+                    PermissionDecision::Deny
+                } else {
+                    PermissionDecision::Allow
+                };
+                Box::pin(async move { Ok(decision) })
+            }
+        }
+        crate::test_permission_gate::test_permission_gate!(RecordingMediator);
+
         impl RuntimeHostMediator for RecordingMediator {
             fn notify_runtime_denial(
                 &self,
@@ -535,18 +565,8 @@ mod tests {
                         .then_some(extra)
                 })
             }
-            fn authorize_operation(
-                &self,
-                _: SessionId,
-                _: CanonicalWorkspaceRoot,
-                _: RuntimeId,
-                operation: OperationKind,
-                runtime_decision: PermissionDecision,
-            ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>> {
-                if let Ok(mut guard) = self.decisions.lock() {
-                    guard.push((operation, runtime_decision));
-                }
-                Box::pin(async { Ok(PermissionDecision::Allow) })
+            fn permission_gate(&self) -> Option<&dyn kat0_nexus_core::permissions::PermissionGate> {
+                self.has_gate.load(Ordering::Relaxed).then_some(self)
             }
             fn read_file(
                 &self,
@@ -616,6 +636,7 @@ mod tests {
             },
         );
         let mediator = Arc::new(RecordingMediator {
+            has_gate: AtomicBool::new(true),
             extra_root: extra.clone(),
             decisions: StdMutex::new(Vec::new()),
             denials: StdMutex::new(Vec::new()),
@@ -749,6 +770,22 @@ mod tests {
         )
         .await;
         assert_eq!(malformed["response"]["response"]["behavior"], "deny");
+
+        // Native approvals need a gate-issued permit: a gate denial or a
+        // missing gate both answer deny.
+        let write = |path: &str| tool_req("Write", json!({"file_path": path, "content": "x"}));
+        for (has_gate, path, expected) in [
+            (true, "allowed.md", "allow"),
+            (true, "denied.md", "deny"),
+            (false, "allowed.md", "deny"),
+        ] {
+            mediator.has_gate.store(has_gate, Ordering::Relaxed);
+            let reply = respond(&adapter, &native, &prompt, "gate", &write(path), true).await;
+            assert_eq!(
+                reply["response"]["response"]["behavior"], expected,
+                "{has_gate} {path}"
+            );
+        }
 
         let denials = mediator.denials.lock().map_err(|_| "poisoned denials")?;
         assert!(denials.contains(&RuntimePermissionDenial::CommandSandboxRequired));

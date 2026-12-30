@@ -5,6 +5,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::adapters::native_approval::NativeApproval;
+
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Frame {
@@ -106,7 +108,17 @@ pub(super) fn deny(id: &str, request: &Value) -> Value {
     json!({"type":"control_response", "response":response})
 }
 
-pub(super) fn allow(id: &str, input: &Value) -> Value {
+/// Allows a tool request, consuming the permit that authorizes it.
+pub(super) fn allow(id: &str, input: &Value, _admitted: NativeApproval) -> Value {
+    allow_input(id, input)
+}
+
+/// Allows a call to the session broker, which admits every tool call itself.
+pub(super) fn allow_session_broker(id: &str, input: &Value) -> Value {
+    allow_input(id, input)
+}
+
+fn allow_input(id: &str, input: &Value) -> Value {
     json!({"type":"control_response", "response":{"subtype":"success", "request_id":id,
         "response":{"behavior":"allow", "updatedInput":input}}})
 }

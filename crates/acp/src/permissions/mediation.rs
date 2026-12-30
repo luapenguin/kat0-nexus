@@ -175,46 +175,6 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
         Box::pin(async move { root })
     }
 
-    fn authorize_operation(
-        &self,
-        session_id: SessionId,
-        workspace_root: CanonicalWorkspaceRoot,
-        runtime_id: RuntimeId,
-        operation: OperationKind,
-        runtime_decision: PermissionDecision,
-    ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>> {
-        self.authorize_operation_for_call(
-            session_id,
-            workspace_root,
-            runtime_id,
-            operation,
-            runtime_decision,
-            None,
-        )
-    }
-
-    fn authorize_operation_for_call<'a>(
-        &'a self,
-        session_id: SessionId,
-        workspace_root: CanonicalWorkspaceRoot,
-        runtime_id: RuntimeId,
-        operation: OperationKind,
-        runtime_decision: PermissionDecision,
-        tool_call_id: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<PermissionDecision, CoreError>> {
-        Box::pin(async move {
-            self.authorize_decision(GateRequest {
-                session_id: &session_id,
-                workspace_root: &workspace_root,
-                runtime_id: &runtime_id,
-                operation: &operation,
-                runtime_decision,
-                tool_call_id,
-            })
-            .await
-        })
-    }
-
     fn read_file(
         &self,
         session_id: SessionId,

@@ -15,11 +15,13 @@ use kat0_nexus_core::jsonrpc::{
 };
 use kat0_nexus_core::mcp::{is_broker_discovery_tool, validate_mcp_identifier};
 use kat0_nexus_core::permissions::has_shell_metacharacters;
-use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, OperationKind, PermissionDecision};
+use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, OperationKind};
 use kat0_nexus_core::runtime::{BoxFuture, MediatedCommandOutput, RuntimeHostMediator};
 use kat0_nexus_core::session::{RuntimeId, SessionId};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+
+use crate::adapters::native_approval::NativeApproval;
 
 const MAX_CACHED_TERMINALS: usize = 64;
 
@@ -121,39 +123,26 @@ async fn handle_permission_callback(
     })?;
 
     let operations = classify_acp_permission_request(&req, ctx.broker_alias.as_deref());
-    let mut decision = if operations.is_empty() {
-        PermissionDecision::Deny
-    } else {
-        PermissionDecision::Allow
-    };
-    for operation in operations {
-        let next = mediator
-            .authorize_operation_for_call(
-                ctx.session_id.clone(),
-                ctx.workspace_root.clone(),
-                ctx.runtime_id.clone(),
-                operation,
-                PermissionDecision::Allow,
-                Some(&req.tool_call.tool_call_id.0),
-            )
-            .await
-            .unwrap_or(PermissionDecision::Deny);
-        decision = decision.intersect(next);
-        if decision == PermissionDecision::Deny {
-            break;
-        }
-    }
-
-    let outcome = select_permission_outcome(&req, decision);
+    let approvals = NativeApproval::authorize_all(
+        mediator,
+        &operations,
+        &ctx.session_id,
+        &ctx.workspace_root,
+        &ctx.runtime_id,
+        Some(&req.tool_call.tool_call_id.0),
+    )
+    .await;
+    let outcome = select_permission_outcome(&req, approvals);
     serde_json::to_value(RequestPermissionResponse::new(outcome))
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))
 }
 
+/// Selects the runtime's option, consuming the permits that authorize an allow.
 fn select_permission_outcome(
     req: &RequestPermissionRequest,
-    decision: PermissionDecision,
+    admitted: Option<Vec<NativeApproval>>,
 ) -> RequestPermissionOutcome {
-    if decision == PermissionDecision::Allow {
+    if admitted.is_some() {
         // Always pick `AllowOnce` so the child runtime never caches a permanent
         // `AllowAlways` bypass that skips future kat0-nexus mediation.
         req.options
@@ -454,6 +443,8 @@ mod tests {
         PermissionOption, PermissionOptionId, ToolCallId, ToolCallUpdate, ToolCallUpdateFields,
     };
 
+    use kat0_nexus_core::permissions::PermissionDecision;
+
     use super::*;
 
     #[test]
@@ -623,17 +614,31 @@ mod tests {
         }
     }
 
-    struct AllowAllMediator;
-    impl RuntimeHostMediator for AllowAllMediator {
-        fn authorize_operation(
+    /// Allows everything except writes to `denied.md`.
+    struct FixtureMediator {
+        has_gate: bool,
+    }
+    impl FixtureMediator {
+        const GATED: Self = Self { has_gate: true };
+
+        fn test_decision(
             &self,
-            _: SessionId,
-            _: CanonicalWorkspaceRoot,
-            _: RuntimeId,
-            _: OperationKind,
-            _: PermissionDecision,
+            request: kat0_nexus_core::permissions::GateRequest<'_>,
         ) -> BoxFuture<'_, Result<PermissionDecision, kat0_nexus_core::error::CoreError>> {
-            Box::pin(async { Ok(PermissionDecision::Allow) })
+            let decision = if matches!(request.operation, OperationKind::FilesystemWrite { path } if path == "denied.md")
+            {
+                PermissionDecision::Deny
+            } else {
+                PermissionDecision::Allow
+            };
+            Box::pin(async move { Ok(decision) })
+        }
+    }
+    crate::test_permission_gate::test_permission_gate!(FixtureMediator);
+
+    impl RuntimeHostMediator for FixtureMediator {
+        fn permission_gate(&self) -> Option<&dyn kat0_nexus_core::permissions::PermissionGate> {
+            self.has_gate.then_some(self)
         }
         fn read_file(
             &self,
@@ -720,7 +725,7 @@ mod tests {
             session_id: SessionId::new("s-1")?,
             workspace_root: CanonicalWorkspaceRoot::new("/workspace/app")?,
             runtime_id: RuntimeId::new("antigravity")?,
-            mediator: Some(Arc::new(AllowAllMediator)),
+            mediator: Some(Arc::new(FixtureMediator::GATED)),
             terminals: Arc::new(Mutex::new(TerminalCache::default())),
             broker_alias: None,
         };
@@ -743,9 +748,10 @@ mod tests {
                 false,
             ),
         ] {
-            let terminal = handle_terminal_create_callback(&context, &AllowAllMediator, &params)
-                .await
-                .map_err(|err| err.message)?;
+            let terminal =
+                handle_terminal_create_callback(&context, &FixtureMediator::GATED, &params)
+                    .await
+                    .map_err(|err| err.message)?;
             let output = handle_terminal_output_callback(&context, &terminal)
                 .await
                 .map_err(|err| err.message)?;
@@ -762,7 +768,7 @@ mod tests {
         ] {
             let result = handle_terminal_create_callback(
                 &context,
-                &AllowAllMediator,
+                &FixtureMediator::GATED,
                 &json!({ "command": "echo", "outputByteLimit": invalid }),
             )
             .await;
@@ -793,7 +799,7 @@ mod tests {
                 session_id: SessionId::new("s-1")?,
                 workspace_root: CanonicalWorkspaceRoot::new("/workspace/app")?,
                 runtime_id: RuntimeId::new("antigravity")?,
-                mediator: Some(Arc::new(AllowAllMediator)),
+                mediator: Some(Arc::new(FixtureMediator::GATED)),
                 terminals: Arc::new(Mutex::new(TerminalCache::default())),
                 broker_alias: None,
             },
@@ -834,7 +840,7 @@ mod tests {
                 session_id: SessionId::new("s-1")?,
                 workspace_root: CanonicalWorkspaceRoot::new("/workspace/app")?,
                 runtime_id: RuntimeId::new("antigravity")?,
-                mediator: Some(Arc::new(AllowAllMediator)),
+                mediator: Some(Arc::new(FixtureMediator::GATED)),
                 terminals: Arc::new(Mutex::new(TerminalCache::default())),
                 broker_alias: None,
             },
@@ -879,5 +885,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn permission_callback_requires_a_gate_and_every_permit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use agent_client_protocol::v1::schema::ToolCallLocation;
+
+        let options = || {
+            [
+                ("allow", PermissionOptionKind::AllowOnce),
+                ("always", PermissionOptionKind::AllowAlways),
+                ("reject", PermissionOptionKind::RejectOnce),
+            ]
+            .into_iter()
+            .map(|(id, kind)| PermissionOption::new(PermissionOptionId::new(id), id, kind))
+            .collect::<Vec<_>>()
+        };
+        for (has_gate, locations, expected) in [
+            (true, ["draft.md", "notes.md"], "allow"),
+            (false, ["draft.md", "notes.md"], "reject"),
+            (true, ["draft.md", "denied.md"], "reject"),
+            (true, ["denied.md", "draft.md"], "reject"),
+        ] {
+            let context = AcpCallbackContext {
+                session_id: SessionId::new("s-1")?,
+                workspace_root: CanonicalWorkspaceRoot::new("/workspace/app")?,
+                runtime_id: RuntimeId::new("antigravity")?,
+                mediator: None,
+                terminals: Arc::new(Mutex::new(TerminalCache::default())),
+                broker_alias: None,
+            };
+            let fields = ToolCallUpdateFields::new()
+                .kind(ToolKind::Move)
+                .locations(locations.map(ToolCallLocation::new).to_vec());
+            let request = RequestPermissionRequest::new(
+                agent_client_protocol::v1::schema::SessionId::new("s-1"),
+                ToolCallUpdate::new(ToolCallId::new("c-1"), fields),
+                options(),
+            );
+            let response = handle_permission_callback(
+                &context,
+                &FixtureMediator { has_gate },
+                serde_json::to_value(request)?,
+            )
+            .await
+            .map_err(|err| err.message)?;
+            assert_eq!(
+                response["outcome"]["optionId"], expected,
+                "{has_gate} {locations:?}"
+            );
+        }
+        Ok(())
     }
 }

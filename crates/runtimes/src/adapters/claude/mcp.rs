@@ -262,25 +262,26 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use kat0_nexus_core::permissions::{
-            CanonicalWorkspaceRoot, OperationKind, PermissionDecision,
-        };
+        use kat0_nexus_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision};
         use kat0_nexus_core::runtime::{
             BoxFuture, MediatedCommandOutput, NativeSessionHandle, PromptInput, RuntimeHostMediator,
         };
         use kat0_nexus_core::session::{RuntimeId, SessionId, TurnId};
 
         struct StubBrokerMediator(AtomicUsize);
-        impl RuntimeHostMediator for StubBrokerMediator {
-            fn authorize_operation(
+        impl StubBrokerMediator {
+            fn test_decision(
                 &self,
-                _: SessionId,
-                _: CanonicalWorkspaceRoot,
-                _: RuntimeId,
-                _: OperationKind,
-                _: PermissionDecision,
+                _request: kat0_nexus_core::permissions::GateRequest<'_>,
             ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>> {
                 Box::pin(async { Ok(PermissionDecision::Allow) })
+            }
+        }
+        crate::test_permission_gate::test_permission_gate!(StubBrokerMediator);
+
+        impl RuntimeHostMediator for StubBrokerMediator {
+            fn permission_gate(&self) -> Option<&dyn kat0_nexus_core::permissions::PermissionGate> {
+                Some(self)
             }
             fn read_file(
                 &self,
