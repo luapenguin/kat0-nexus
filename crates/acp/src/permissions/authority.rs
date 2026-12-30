@@ -19,7 +19,7 @@ use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, Command, ExecutionPermit, FsWrite, GateRequest, McpCall,
     OperationFingerprint, OperationKind, PermissionAuditRecord, PermissionDecision, PermitClass,
     PolicyCore, SessionPermissionMode, StepOutputScope, TicketState, TransitionError, TrustScope,
-    WorkspaceRootSet,
+    WorkspaceRootSet, WorkspaceTrustRecord,
 };
 use kat0_nexus_core::redaction::{REDACT_BLOCKING_THRESHOLD_BYTES, SharedRedactor};
 use kat0_nexus_core::runtime::BoxFuture;
@@ -29,16 +29,21 @@ use kat0_nexus_core::traits::{McpSessionIdentity, McpTurnContext, NewSessionEven
 use kat0_nexus_mcp::{
     MAX_MCP_INLINE_BYTES, MAX_MCP_PREVIEW_BYTES, McpCallAdmission, ToolEventRecorder,
 };
-use kat0_nexus_store::AsyncSqliteStore;
+use kat0_nexus_store::{AsyncSqliteStore, RevocationDelta};
 use tokio::time::Instant;
 
 use super::denial::{AUDIT_UNAVAILABLE_CATEGORY, AUDIT_UNAVAILABLE_REASON, STALE_TICKET_CATEGORY};
 use super::mediation::STALE_TICKET_REASON;
 use super::pending::{Attempt, PendingPermission};
+use super::revocation::RevocationCache;
 use super::session_grants::{GrantKey, SessionGrants};
 use crate::outbound_rpc::OutboundClientRpc;
 use crate::payload_spill::spill_output;
 use crate::server::{ServerState, TurnLifecycle};
+
+/// Maximum bounded delta pages applied by one revocation refresh; a larger
+/// backlog fails closed (ADR-0016).
+const MAX_REVOCATION_PAGES: usize = 16;
 
 /// Synchronous in-memory state owned by [`PermissionAuthority`].
 #[derive(Default)]
@@ -155,6 +160,16 @@ impl AuthorityTicket {
         self.core.fingerprint().operation()
     }
 
+    /// Filesystem path targeted by the operation, if any.
+    fn operation_path(&self) -> Option<&str> {
+        match self.operation() {
+            OperationKind::FilesystemRead { path } | OperationKind::FilesystemWrite { path } => {
+                Some(path)
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn cancellation_probe(
         &self,
         pending: Option<&PendingPermission<'_>>,
@@ -249,6 +264,9 @@ fn log_transition(
 /// [`ToolEventRecorder`].
 pub(crate) struct PermissionAuthority {
     state: Mutex<AuthorityState>,
+    revocations: RevocationCache,
+    /// Serializes SQLite revocation refreshes so one delta is applied once.
+    revocation_gate: tokio::sync::Mutex<()>,
     origin: Instant,
     store: AsyncSqliteStore,
     redactor: SharedRedactor,
@@ -266,12 +284,165 @@ impl PermissionAuthority {
     ) -> Self {
         Self {
             state: Mutex::new(AuthorityState::default()),
+            revocations: RevocationCache::default(),
+            revocation_gate: tokio::sync::Mutex::new(()),
             origin: Instant::now(),
             store,
             redactor,
             rpc,
             server_state: OnceLock::new(),
         }
+    }
+
+    pub(super) fn pending_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.rpc.permissions.pending_notify()
+    }
+
+    pub(super) fn total_pending_count(&self) -> usize {
+        self.rpc.permissions.total_pending_count()
+    }
+
+    /// Redacts `text` with the connection redactor before logging it.
+    pub(super) fn redact(&self, text: &str) -> String {
+        self.redactor.redact(text)
+    }
+
+    /// Records the connection baseline on first use so SQLite history older
+    /// than this connection is never replayed. Callers hold the refresh gate.
+    async fn bootstrap_revocations(&self) -> Result<(), CoreError> {
+        if self.revocations.is_bootstrapped() {
+            return Ok(());
+        }
+        let started_at = Instant::now();
+        let seq = self.store.revocation_sequence().await?;
+        self.revocations.bootstrap(seq, started_at);
+        Ok(())
+    }
+
+    /// Processes a revocation snapshot read from SQLite, applying newly revoked
+    /// roots to memory and pending dialogs **before** publishing the new
+    /// sequence watermark (ADR-0016). Roots other than `local_root` were
+    /// revoked by another process and audit their cancelled dialogs.
+    async fn apply_revocation_delta(
+        &self,
+        delta: &RevocationDelta,
+        started_at: Option<Instant>,
+        local_root: Option<&CanonicalWorkspaceRoot>,
+    ) {
+        let changes = self.revocations.pending_changes(delta);
+        if changes.mcp_changed {
+            self.lock().session_grants.revoke_mcp_allow_grants();
+        }
+        for (root, _) in &changes.roots {
+            self.revoke_workspace_memory(root);
+            let cancelled = self.rpc.permissions.cancel_root(root);
+            if cancelled == 0 || local_root == Some(root) {
+                continue;
+            }
+            let record = PermissionAuditRecord {
+                audit_id: None,
+                workspace_root: root.clone(),
+                action: self
+                    .redactor
+                    .redact(&format!("revoked_remote:pending={cancelled}")),
+                scope: "revoked".to_owned(),
+                recorded_at_ms: now_epoch_ms(),
+            };
+            if let Err(error) = self.store.record_permission_audit(record).await {
+                tracing::warn!(
+                    error = %self.redactor.redact(&error.to_string()),
+                    "failed to audit a remote revocation"
+                );
+            }
+        }
+        self.revocations
+            .publish(delta.seq, &changes.roots, started_at);
+    }
+
+    /// Applies `first` (if any) and further bounded delta pages until SQLite
+    /// reports no truncation. Callers hold the refresh gate.
+    async fn drain_revocations(
+        &self,
+        mut first: Option<(RevocationDelta, Instant)>,
+        local_root: Option<&CanonicalWorkspaceRoot>,
+    ) -> Result<(), CoreError> {
+        for _ in 0..MAX_REVOCATION_PAGES {
+            let (delta, started_at) = match first.take() {
+                Some(page) => page,
+                None => {
+                    let started_at = Instant::now();
+                    let since = self.revocations.applied_seq();
+                    (self.store.revocation_delta(since).await?, started_at)
+                }
+            };
+            // A partial page must not mark the cache fresh.
+            let fresh_at = (!delta.truncated).then_some(started_at);
+            self.apply_revocation_delta(&delta, fresh_at, local_root)
+                .await;
+            if !delta.truncated {
+                return Ok(());
+            }
+        }
+        Err(CoreError::Storage(
+            "revocation backlog exceeds the refresh bound".to_owned(),
+        ))
+    }
+
+    /// Refreshes [`RevocationCache`] from SQLite, propagating revocations into
+    /// authority memory and pending dialogs. `local_root` names a root this
+    /// process has just revoked itself, so it is not audited as remote.
+    pub(super) async fn refresh_revocations(
+        &self,
+        local_root: Option<&CanonicalWorkspaceRoot>,
+    ) -> Result<(), CoreError> {
+        let _gate = self.revocation_gate.lock().await;
+        self.bootstrap_revocations().await?;
+        self.drain_revocations(None, local_root).await
+    }
+
+    /// Reads the persisted trust of `root` and the newer revocations in one
+    /// SQLite worker call, applying them before returning (ADR-0016).
+    pub(super) async fn workspace_trust_with_revocations(
+        &self,
+        root: &CanonicalWorkspaceRoot,
+    ) -> Result<Option<WorkspaceTrustRecord>, CoreError> {
+        let _gate = self.revocation_gate.lock().await;
+        self.bootstrap_revocations().await?;
+        let started_at = Instant::now();
+        let (record, delta) = self
+            .store
+            .get_workspace_trust_with_revocations(root.clone(), self.revocations.applied_seq())
+            .await?;
+        self.drain_revocations(Some((delta, started_at)), None)
+            .await?;
+        Ok(record)
+    }
+
+    /// Ensures the in-memory revocation cache is within the 1 s freshness cap
+    /// for policy-allowed operations without mandatory audit. Fails closed on
+    /// SQLite error (ADR-0016).
+    pub(super) async fn ensure_revocations_fresh(&self) -> Result<(), CoreError> {
+        if self.revocations.is_fresh(Instant::now()) {
+            return Ok(());
+        }
+        self.refresh_revocations(None).await
+    }
+
+    /// Returns whether `ticket`'s root, path, or an ancestor was revoked after
+    /// the ticket opened, failing closed on an invalid ancestor chain.
+    fn revoked_since_open(&self, ticket: &AuthorityTicket) -> bool {
+        self.revocations
+            .was_revoked_since(
+                ticket.effective_root(),
+                ticket.operation_path(),
+                ticket.core.global_revocation_seq(),
+            )
+            .unwrap_or(true)
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire_revocation_cache_for_test(&self) {
+        self.revocations.expire_for_test();
     }
 
     /// Binds the owning [`ServerState`] so [`ToolEventRecorder::resolve_turn`]
@@ -299,7 +470,9 @@ impl PermissionAuthority {
         operation: &OperationKind,
         step_output_runtime: &str,
     ) -> Result<AuthorityTicket, CoreError> {
+        let started_at = Instant::now();
         let opened_seq = self.store.revocation_sequence().await?;
+        self.revocations.bootstrap(opened_seq, started_at);
         self.open_ticket_at_sequence(
             session_id,
             workspace_root,
@@ -355,7 +528,9 @@ impl PermissionAuthority {
     }
 
     /// Returns whether `ticket` matches the expected operation identity and its
-    /// epochs remain current under the synchronous lock.
+    /// epochs (including root, path, and ancestor revocations observed in
+    /// [`RevocationCache`])
+    /// remain current under the synchronous lock.
     pub(super) fn is_ticket_current(
         &self,
         ticket: &AuthorityTicket,
@@ -364,8 +539,10 @@ impl PermissionAuthority {
         runtime: &RuntimeId,
         operation: &OperationKind,
     ) -> bool {
-        ticket.matches(session, root, runtime, operation)
-            && ticket.is_current(&self.lock().session_grants)
+        if !ticket.matches(session, root, runtime, operation) {
+            return false;
+        }
+        !self.revoked_since_open(ticket) && ticket.is_current(&self.lock().session_grants)
     }
 
     /// Starts admission of `ticket`, recording whether it still matches the
@@ -455,15 +632,15 @@ impl PermissionAuthority {
     }
 
     /// Closes a `Pending` ticket whose dialog ended without an answer. A local
-    /// revocation observed meanwhile prevails (`Revoked`), then the 8 h
-    /// interactive cap (`Expired`), otherwise it is a plain cancellation.
-    /// Remote revocations are not tracked until E3 (`remote_revoked = false`).
+    /// or remote revocation observed meanwhile prevails (`Revoked`), then the
+    /// 8 h interactive cap (`Expired`), otherwise it is a plain cancellation.
     pub(super) fn close_unanswered(&self, ticket: &mut AuthorityTicket) {
+        let remote_revoked = self.revoked_since_open(ticket);
         let revocation = {
             let state = self.lock();
             ticket
                 .core
-                .check_pending_revocation(state.session_grants.revocations(), false)
+                .check_pending_revocation(state.session_grants.revocations(), remote_revoked)
         };
         let result = match revocation {
             Ok(TicketState::Pending) => match ticket.core.expire(self.now_offset()) {
@@ -596,13 +773,16 @@ impl PermissionAuthority {
         state.step_outputs.remove(session_id);
     }
 
-    /// Revokes workspace grants and ephemeral session trusts for `root`.
+    /// Revokes workspace grants and ephemeral session trusts for `root` and any
+    /// descendant workspace roots (O-8).
     /// Returns `true` if at least one ephemeral session trust entry was removed.
     pub(super) fn revoke_workspace_memory(&self, root: &CanonicalWorkspaceRoot) -> bool {
         let mut state = self.lock();
         state.session_grants.revoke_workspace(root);
         let before = state.session_trusts.len();
-        state.session_trusts.retain(|(_, ws), _| ws != root);
+        state
+            .session_trusts
+            .retain(|(_, ws), _| ws != root && !root.strictly_contains_lexical(ws.as_str()));
         state.session_trusts.len() < before
     }
 

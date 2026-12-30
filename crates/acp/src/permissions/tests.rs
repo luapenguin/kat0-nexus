@@ -4,6 +4,7 @@
 
 mod cards;
 mod mcp;
+mod revocation;
 mod tickets;
 
 use std::io::{self, Write};
@@ -1923,6 +1924,9 @@ async fn sqlite_only_revocation_rejects_prompted_once_and_session_operations()
         args: vec!["test".to_owned()],
     };
     for choice in ["allow_once", "allow_session"] {
+        // Observe any prior SQLite-only revocation before re-trusting the
+        // workspace for the next scenario, matching a fresh trust grant.
+        manager.authority.refresh_revocations(None).await?;
         manager
             .authority
             .insert_session_trust(session.clone(), root.clone(), TrustScope::Session);

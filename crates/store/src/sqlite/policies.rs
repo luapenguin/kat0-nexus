@@ -8,7 +8,7 @@ use kat0_nexus_core::permissions::{
     CanonicalWorkspaceRoot, PermissionAuditRecord, PermissionDecision, TrustScope,
     WorkspaceTrustRecord,
 };
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::SqliteStore;
 
@@ -64,6 +64,32 @@ pub(super) fn upsert_mcp_tool_grant(
     )
     .map_err(|err| CoreError::storage("failed to upsert mcp_tool_grant", err))?;
     Ok(())
+}
+
+/// Reads the persisted trust record of `workspace_root` on `conn`.
+pub(super) fn read_workspace_trust(
+    conn: &Connection,
+    workspace_root: &CanonicalWorkspaceRoot,
+) -> Result<Option<WorkspaceTrustRecord>, CoreError> {
+    let row: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT scope, updated_at_ms
+             FROM workspace_policies
+             WHERE workspace_root = ?1",
+            params![workspace_root.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|err| CoreError::Storage(err.to_string()))?;
+
+    match row {
+        None => Ok(None),
+        Some((raw_scope, updated_at_ms)) => Ok(Some(WorkspaceTrustRecord {
+            workspace_root: workspace_root.clone(),
+            scope: TrustScope::parse(&raw_scope)?,
+            updated_at_ms,
+        })),
+    }
 }
 
 fn advance_revocation_sequence(tx: &Transaction<'_>) -> Result<i64, CoreError> {
@@ -124,25 +150,7 @@ impl SqliteStore {
         workspace_root: &CanonicalWorkspaceRoot,
     ) -> Result<Option<WorkspaceTrustRecord>, CoreError> {
         let conn = self.lock_conn()?;
-        let row: Option<(String, i64)> = conn
-            .query_row(
-                "SELECT scope, updated_at_ms
-                 FROM workspace_policies
-                 WHERE workspace_root = ?1",
-                params![workspace_root.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(|err| CoreError::Storage(err.to_string()))?;
-
-        match row {
-            None => Ok(None),
-            Some((raw_scope, updated_at_ms)) => Ok(Some(WorkspaceTrustRecord {
-                workspace_root: workspace_root.clone(),
-                scope: TrustScope::parse(&raw_scope)?,
-                updated_at_ms,
-            })),
-        }
+        read_workspace_trust(&conn, workspace_root)
     }
 
     pub(super) fn list_workspace_trusts(&self) -> Result<Vec<WorkspaceTrustRecord>, CoreError> {

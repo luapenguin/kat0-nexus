@@ -16,6 +16,7 @@ mod sqlite;
 
 pub use async_store::{AsyncSqliteStore, EventPages};
 pub use kat0_nexus_core::permissions::{AdmissionRequest, AdmissionResult, AdmissionTarget};
+pub use sqlite::RevocationDelta;
 pub use sqlite::StoreHealth;
 
 /// Runs a synchronous callback against a fresh in-memory SQLite store

@@ -26,6 +26,7 @@ use tokio::sync::{Mutex, RwLock, oneshot};
 use crate::config_options::SessionSelection;
 use crate::elicitation::ElicitationBroker;
 use crate::permissions::WorkspacePermissionManager;
+use crate::permissions::revocation::RevocationWatcher;
 use crate::subagents::SubagentManager;
 
 use super::catalog::CatalogCoordinator;
@@ -40,6 +41,7 @@ pub(crate) struct Services {
     pub(crate) mcp_manager: Option<Arc<LocalMcpManager>>,
     pub(crate) permission_manager: Arc<WorkspacePermissionManager>,
     pub(crate) elicitation_broker: Arc<ElicitationBroker>,
+    pub(crate) revocation_watcher: RevocationWatcher,
 }
 
 #[derive(Debug)]

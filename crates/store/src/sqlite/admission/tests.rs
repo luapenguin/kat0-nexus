@@ -313,3 +313,47 @@ fn invalid_paths_fail_closed_even_without_sequence_change() -> TestResult {
     assert!(store.list_permission_audit(Some(&root), 10)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn revocation_delta_pages_large_backlogs_without_skipping_rows() -> TestResult {
+    let store = SqliteStore::open_in_memory()?;
+    let total = MAX_REVOCATION_DELTA_ROWS + 3;
+    for index in 0..total {
+        let root = CanonicalWorkspaceRoot::new(format!("/work/p{index}"))?;
+        store.revoke_workspace_trust(&root, 1)?;
+    }
+    let first = store.revocation_delta(0)?;
+    assert!(first.truncated);
+    assert_eq!(first.revoked_roots.len(), MAX_REVOCATION_DELTA_ROWS);
+    assert_eq!(
+        Some(first.seq),
+        first.revoked_roots.last().map(|(_, seq)| *seq)
+    );
+
+    let second = store.revocation_delta(first.seq)?;
+    assert!(!second.truncated);
+    assert_eq!(second.revoked_roots.len(), 3);
+    assert_eq!(second.seq, store.revocation_sequence()?);
+    assert!(second.revoked_roots.iter().all(|(_, seq)| *seq > first.seq));
+    Ok(())
+}
+
+#[test]
+fn trust_snapshot_returns_record_and_only_newer_revocations() -> TestResult {
+    let store = SqliteStore::open_in_memory()?;
+    let trusted = CanonicalWorkspaceRoot::new("/work/trusted")?;
+    let revoked = CanonicalWorkspaceRoot::new("/work/revoked")?;
+    store.set_workspace_trust(&trusted, TrustScope::Persistent, 3)?;
+    store.revoke_workspace_trust(&revoked, 4)?;
+    let baseline = store.revocation_sequence()?;
+
+    let (record, delta) = store.get_workspace_trust_with_revocations(&trusted, 0)?;
+    assert_eq!(record.map(|r| r.scope), Some(TrustScope::Persistent));
+    assert_eq!(delta.revoked_roots, vec![(revoked.clone(), baseline)]);
+    assert!(!delta.truncated);
+
+    let (_, delta) = store.get_workspace_trust_with_revocations(&trusted, baseline)?;
+    assert!(delta.revoked_roots.is_empty());
+    assert_eq!(delta.seq, baseline);
+    Ok(())
+}

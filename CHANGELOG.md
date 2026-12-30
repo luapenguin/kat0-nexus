@@ -16,9 +16,11 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 - Report a mediated file access or terminal command blocked by a revocation after approval as `permission rejected as stale` instead of a generic `permission denied`. The JSON-RPC error code is unchanged. Client `fs/*` delegation now runs only after the operation is admitted, and the sandbox fallback after a client decline still rechecks revocations.
 - Record a hot workspace revocation in the permission audit only as the store's `revoke` row, replacing the separate `workspace_hot_revoke` row. Audit queries that filter by action must match `revoke`.
 - Audit every admitted MCP call, through ACP or the standalone `kat0-nexus mcp` broker, as `permission_evaluated:{runtime}:mcp:{server}/{tool}:ticket={id}`, redacted before it is stored.
+- Audit pending permission dialogs cancelled by a revocation from another process as `revoked_remote:pending={count}`, redacted before it is stored.
 
 ### Security
 
+- Propagate workspace revocations from other processes, such as `kat0-nexus workspace revoke` or another Zed window, to open sessions. Session trust and grants for the revoked root and its descendant roots are evicted, and pending permission dialogs inside it are cancelled within about 250 ms. Operations allowed by policy without a trust lookup reuse revocation state at most 1 s old. If that state cannot be refreshed, they are denied with the `revocation_state_unavailable` category. MCP grant revocations or denials from another process evict session MCP approvals in open windows, while session denials are kept.
 - Revalidate ACP and broker approvals against SQLite revocations and persisted denials when committing permission audits and durable grants. Cancellation observed after commit blocks execution and preserves the durable grant. If SQLite cannot complete a broker admission, the call is denied, and the MCP client gets a generic message without storage details.
 - Persist and audit restrictive policy writes atomically with the SQLite revocation sequence, including explicit revocations that find no stored policy or grant.
 - Require typed execution permits before accepting native file writes, commands, and MCP tool approvals in Codex, Antigravity, and Claude.

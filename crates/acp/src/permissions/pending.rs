@@ -167,11 +167,19 @@ impl Attempt {
 
 /// Tracks dialog decisions until their caller has finished applying them.
 #[derive(Debug, Default)]
-pub(crate) struct PendingPermissionRegistry(Mutex<HashMap<SessionId, SessionPermissions>>);
+pub(crate) struct PendingPermissionRegistry {
+    sessions: Mutex<HashMap<SessionId, SessionPermissions>>,
+    pending_added: Arc<tokio::sync::Notify>,
+}
 
 impl PendingPermissionRegistry {
     fn lock(&self) -> MutexGuard<'_, HashMap<SessionId, SessionPermissions>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns a notification handle signaled whenever a pending dialog is registered.
+    pub(super) fn pending_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.pending_added)
     }
 
     /// Begins a runtime attempt and records whether it asks for a permission.
@@ -260,6 +268,7 @@ impl PendingPermissionRegistry {
             root: root.clone(),
             cancelled: Arc::clone(&cancelled),
         });
+        self.pending_added.notify_one();
         Ok(PendingPermission {
             registry: self,
             session: session.clone(),
@@ -277,14 +286,18 @@ impl PendingPermissionRegistry {
     }
 
     /// Invalidates decisions for the revoked root, including descendant roots.
-    pub(crate) fn cancel_root(&self, root: &CanonicalWorkspaceRoot) {
+    /// Returns the number of pending dialogs cancelled.
+    pub(crate) fn cancel_root(&self, root: &CanonicalWorkspaceRoot) -> usize {
+        let mut cancelled_entries = 0usize;
         for state in self.lock().values_mut() {
             if state.entries.iter().any(|entry| {
                 &entry.root == root || root.strictly_contains_lexical(entry.root.as_str())
             }) {
+                cancelled_entries += state.entries.len();
                 Self::cancel(state);
             }
         }
+        cancelled_entries
     }
 
     /// Invalidates all permissions when the client disconnects.
@@ -301,7 +314,7 @@ impl PendingPermissionRegistry {
             .map_or(0, |state| state.entries.len())
     }
 
-    #[cfg(test)]
+    /// Returns the total number of pending permission dialogs across all sessions.
     pub(crate) fn total_pending_count(&self) -> usize {
         self.lock().values().map(|state| state.entries.len()).sum()
     }

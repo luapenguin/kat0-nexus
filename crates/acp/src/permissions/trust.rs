@@ -66,11 +66,12 @@ impl WorkspacePermissionManager {
         root: &CanonicalWorkspaceRoot,
     ) -> Result<Option<TrustScope>, CoreError> {
         let persisted = if self.workspace_cfg.persist_trust {
-            self.store
-                .get_workspace_trust(root.clone())
+            self.authority
+                .workspace_trust_with_revocations(root)
                 .await?
                 .map(|r| r.scope)
         } else {
+            self.authority.ensure_revocations_fresh().await?;
             None
         };
         if matches!(persisted, Some(TrustScope::Denied)) {
@@ -122,6 +123,13 @@ impl WorkspacePermissionManager {
         self.rpc.permissions.cancel_root(root);
         let persisted_removed = persisted?;
         self.authority.revoke_workspace_grants(root);
+        if let Err(error) = self.authority.refresh_revocations(Some(root)).await {
+            // Memory is already revoked; only the cache watermark lags.
+            tracing::warn!(
+                error = %self.authority.redact(&error.to_string()),
+                "revocation cache refresh after a local revoke failed"
+            );
+        }
         Ok(removed_any || persisted_removed)
     }
 

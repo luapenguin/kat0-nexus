@@ -23,6 +23,11 @@ pub(super) const AUDIT_UNAVAILABLE_CATEGORY: &str = "audit_unavailable";
 /// Reason of a denial caused by a missing mandatory permission audit.
 pub(super) const AUDIT_UNAVAILABLE_REASON: &str =
     "the required permission audit record could not be stored";
+/// Category of a denial caused by revocation state that could not be refreshed.
+pub(super) const REVOCATION_UNAVAILABLE_CATEGORY: &str = "revocation_state_unavailable";
+/// Reason of a denial caused by revocation state that could not be refreshed.
+pub(super) const REVOCATION_UNAVAILABLE_REASON: &str =
+    "the permission revocation state could not be refreshed";
 /// Category of a denial caused by a stale permission ticket.
 pub(super) const STALE_TICKET_CATEGORY: &str = "stale_permission_ticket";
 
@@ -65,6 +70,15 @@ impl PolicyDenial {
     /// The mandatory audit record of an otherwise allowed operation was not stored.
     pub(super) fn audit_unavailable() -> Self {
         Self::new(AUDIT_UNAVAILABLE_CATEGORY, AUDIT_UNAVAILABLE_REASON)
+    }
+
+    /// SQLite revocations could not be refreshed within the freshness cap, so
+    /// a policy-allowed operation fails closed (ADR-0016).
+    pub(super) fn revocation_unavailable() -> Self {
+        Self::new(
+            REVOCATION_UNAVAILABLE_CATEGORY,
+            REVOCATION_UNAVAILABLE_REASON,
+        )
     }
 
     /// The ticket was revoked, cancelled or no longer matches the operation

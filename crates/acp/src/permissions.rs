@@ -13,6 +13,7 @@ pub(crate) mod denial;
 mod mediation;
 pub(crate) mod pending;
 mod prompts;
+pub(crate) mod revocation;
 mod session_grants;
 mod step_outputs;
 #[cfg(test)]
