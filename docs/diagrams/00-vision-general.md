@@ -11,7 +11,7 @@ El grafo es acíclico (ADR-0001). `core` no depende de ningún otro crate del wo
 ```mermaid
 flowchart BT
   CORE["core<br/>tipos · configuración · reglas de permisos<br/>redacción · traits · sin E/S"]
-  STORE["store<br/>SQLite WAL + FTS5 · migraciones v13<br/>hilo worker dedicado"]
+  STORE["store<br/>SQLite WAL + FTS5 · migraciones v14<br/>hilo worker dedicado"]
   CTX["context<br/>handoffs · deduplicación · presupuesto<br/>compresión noop / lexical"]
   MCP["mcp<br/>gestor MCP local · broker loopback<br/>credenciales aisladas"]
   RT["runtimes<br/>adaptadores Codex · Agy · Claude<br/>supervisor · sandbox cap-std · drift Git"]

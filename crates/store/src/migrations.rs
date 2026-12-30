@@ -7,7 +7,7 @@ use kat0_nexus_core::time::now_epoch_ms;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 /// Latest SQLite schema version supported by this build.
-pub(crate) const LATEST_SCHEMA_VERSION: u32 = 13;
+pub(crate) const LATEST_SCHEMA_VERSION: u32 = 14;
 
 /// DDL creating the `schema_migrations` ledger table.
 const SCHEMA_MIGRATIONS_DDL: &str = r#"
@@ -368,6 +368,20 @@ CREATE INDEX idx_workspace_cooccurrence_weight
 CREATE INDEX idx_workspace_pair_b ON workspace_file_cooccurrence(workspace_root,path_b,weight DESC);
 "#;
 
+// Start tracking new revocations without deriving them from historical policies.
+const MIGRATION_V14: &str = r#"
+CREATE TABLE revocation_counter (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    seq INTEGER NOT NULL CHECK (seq >= 0)
+) STRICT;
+INSERT INTO revocation_counter (id, seq) VALUES (1, 0);
+
+CREATE TABLE workspace_revocations (
+    workspace_root TEXT PRIMARY KEY,
+    last_revocation_seq INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+"#;
+
 const MIGRATIONS: &[(u32, &str)] = &[
     (1, MIGRATION_V1),
     (2, MIGRATION_V2),
@@ -382,6 +396,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (11, MIGRATION_V11),
     (12, MIGRATION_V12),
     (13, MIGRATION_V13),
+    (14, MIGRATION_V14),
 ];
 
 /// Applies pending SQLite schema migrations atomically up to [`LATEST_SCHEMA_VERSION`]
@@ -457,6 +472,152 @@ mod tests {
         Ok(())
     }
 
+    fn assert_initial_revocation_state(conn: &Connection) -> TestResult {
+        let (count, id, seq, roots): (i64, i64, i64, i64) = conn.query_row(
+            "SELECT count(*), min(id), min(seq), (SELECT count(*) FROM workspace_revocations)
+             FROM revocation_counter",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        assert_eq!((count, id, seq, roots), (1, 1, 0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn v13_to_v14_preserves_policies_without_backfilling_revocations() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("legacy.db");
+        let conn = Connection::open(&path)?;
+        initialize_fixture(&conn, 13)?;
+        conn.execute_batch(
+            "INSERT INTO workspace_policies VALUES ('/project', 'denied', 100);
+             INSERT INTO mcp_tool_grants VALUES ('/project', 'fixture/tool', 'deny', 101);
+             INSERT INTO permission_audit (workspace_root, action, scope, recorded_at_ms)
+             VALUES ('/project', 'fixture_action', 'deny', 102);",
+        )?;
+        drop(conn);
+
+        let store = crate::sqlite::SqliteStore::open(&path)?;
+        assert_eq!(store.health_check()?.schema_version, 14);
+        let conn = Connection::open(&path)?;
+        assert_initial_revocation_state(&conn)?;
+        let policy: (String, i64) = conn.query_row(
+            "SELECT scope, updated_at_ms FROM workspace_policies WHERE workspace_root = '/project'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(policy, ("denied".to_owned(), 100));
+        let grant: (String, i64) = conn.query_row(
+            "SELECT decision, updated_at_ms FROM mcp_tool_grants
+             WHERE workspace_root = '/project' AND tool_name = 'fixture/tool'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(grant, ("deny".to_owned(), 101));
+        let audit: (String, String, i64) = conn.query_row(
+            "SELECT workspace_root, scope, recorded_at_ms FROM permission_audit
+             WHERE action = 'fixture_action'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(audit, ("/project".to_owned(), "deny".to_owned(), 102));
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_v14_database_initializes_revocation_tables_with_constraints() -> TestResult {
+        let mut conn = Connection::open_in_memory()?;
+        apply_migrations(&mut conn)?;
+        let version: u32 =
+            conn.query_row("SELECT max(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(version, 14);
+        assert_initial_revocation_state(&conn)?;
+
+        let tables = conn
+            .prepare(
+                "SELECT name, strict, wr FROM pragma_table_list
+                 WHERE schema = 'main' AND name IN ('revocation_counter', 'workspace_revocations')
+                 ORDER BY name",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<(String, i64, i64)>>>()?;
+        assert_eq!(
+            tables,
+            [
+                ("revocation_counter".to_owned(), 1, 0),
+                ("workspace_revocations".to_owned(), 1, 1),
+            ]
+        );
+        for statement in [
+            "INSERT INTO revocation_counter (id, seq) VALUES (2, 0)",
+            "INSERT INTO revocation_counter (id, seq) VALUES (1, 0)",
+            "UPDATE revocation_counter SET seq = -1 WHERE id = 1",
+            "INSERT INTO workspace_revocations VALUES (NULL, 1)",
+            "INSERT INTO workspace_revocations VALUES ('/project', NULL)",
+            "INSERT INTO workspace_revocations VALUES ('/project', 'invalid')",
+        ] {
+            assert!(
+                conn.execute(statement, []).is_err_and(|error| {
+                    error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+                }),
+                "{statement}"
+            );
+        }
+        assert_initial_revocation_state(&conn)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reapplying_v14_preserves_the_counter_and_root_sequences() -> TestResult {
+        let mut conn = database_at(13)?;
+        apply_migrations(&mut conn)?;
+        conn.execute_batch(
+            "UPDATE revocation_counter SET seq = 9 WHERE id = 1;
+             INSERT INTO workspace_revocations VALUES ('/', 9);
+             UPDATE schema_migrations SET applied_at_ms = 123 WHERE version = 14;",
+        )?;
+        apply_migrations(&mut conn)?;
+        let state: (i64, i64, i64) = conn.query_row(
+            "SELECT (SELECT seq FROM revocation_counter WHERE id = 1),
+                    (SELECT last_revocation_seq FROM workspace_revocations WHERE workspace_root = '/'),
+                    (SELECT applied_at_ms FROM schema_migrations WHERE version = 14)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(state, (9, 9, 123));
+        Ok(())
+    }
+
+    #[test]
+    fn v14_rolls_back_if_the_ledger_write_fails() -> TestResult {
+        let mut conn = database_at(13)?;
+        conn.execute_batch(
+            "CREATE TRIGGER reject_v14 BEFORE INSERT ON schema_migrations
+             WHEN NEW.version = 14 BEGIN
+                 SELECT RAISE(ABORT, 'fixture migration error');
+             END;",
+        )?;
+        assert!(
+            apply_migrations(&mut conn).is_err_and(|error| {
+                error.to_string().contains("failed to record migration v14")
+            })
+        );
+        let (version, tables): (u32, i64) = conn.query_row(
+            "SELECT (SELECT max(version) FROM schema_migrations),
+                    count(*) FROM sqlite_schema
+                    WHERE name IN ('revocation_counter', 'workspace_revocations')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!((version, tables), (13, 0));
+        conn.execute_batch("DROP TRIGGER reject_v14")?;
+        apply_migrations(&mut conn)?;
+        assert_initial_revocation_state(&conn)?;
+        Ok(())
+    }
+
     fn insert_event(conn: &Connection, session: &str, content: &str) -> rusqlite::Result<i64> {
         conn.execute(
             "INSERT INTO session_events
@@ -468,7 +629,7 @@ mod tests {
     }
 
     #[test]
-    fn file_backed_v9_through_v12_upgrade_to_v13_and_preserve_metrics() -> TestResult {
+    fn file_backed_v9_through_v12_upgrade_to_latest_and_preserve_metrics() -> TestResult {
         use crate::sqlite::SqliteStore;
         use kat0_nexus_core::session::{CacheTokenUsage, SessionId};
         use kat0_nexus_core::traits::SessionStore;
@@ -537,7 +698,7 @@ mod tests {
             assert_eq!(signals[0].path.as_str(), "src/main.rs");
             drop(reopened);
 
-            // Idempotency: running apply_migrations again on v13 is a no-op and STRICT/CHECK/FK reject bad data.
+            // Reapplying migrations is a no-op and STRICT/CHECK/FK reject bad data.
             let mut verify_conn = Connection::open(&path)?;
             verify_conn.pragma_update(None, "foreign_keys", "ON")?;
             apply_migrations(&mut verify_conn)?;
