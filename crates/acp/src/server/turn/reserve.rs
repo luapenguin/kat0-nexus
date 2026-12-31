@@ -148,19 +148,15 @@ pub(super) async fn reserve_turn_slot(
     registered: oneshot::Sender<()>,
     cancelled: Arc<CancellationToken>,
 ) -> Result<Option<ReservedTurnPlan>, JsonRpcError> {
-    let (wait, deadline) = {
-        let mut sessions = state.sessions.lock().await;
-        // Claim the slot only if the queued token is still live, under the
-        // same lock as the cancellation handlers.
+    let mut claimed = None;
+    let queued = state.session_registry.with_session(session_id, |session| {
         if cancelled.is_cancelled() {
             return Ok(None);
         }
-        let session = sessions
-            .get_mut(session_id)
-            .ok_or_else(|| unknown_session(session_id))?;
         if is_idle(session) && session.queued_prompts.is_empty() {
+            claimed = Some(claim_slot(session, turn_id, &cancelled)?);
             let _ = registered.send(());
-            return claim_slot(session, turn_id, &cancelled).map(Some);
+            return Ok(None);
         }
         let queued = enqueue_prompt(
             session,
@@ -169,7 +165,17 @@ pub(super) async fn reserve_turn_slot(
             Duration::from_secs(state.config.orchestrator.turn_max_timeout_secs),
         )?;
         let _ = registered.send(());
-        queued
+        Ok::<_, JsonRpcError>(Some(queued))
+    });
+    let Some(queued) = queued else {
+        return if cancelled.is_cancelled() {
+            Ok(None)
+        } else {
+            Err(unknown_session(session_id))
+        };
+    };
+    let Some((wait, deadline)) = queued? else {
+        return Ok(claimed);
     };
 
     let ready = tokio::select! {
@@ -177,67 +183,69 @@ pub(super) async fn reserve_turn_slot(
         () = cancelled.cancelled() => None,
         ready = tokio::time::timeout_at(deadline, wait) => Some(ready),
     };
-    let mut sessions = state.sessions.lock().await;
-    if cancelled.is_cancelled() {
-        if let Some(session) = sessions.get_mut(session_id) {
+    let result = state.session_registry.with_session(session_id, |session| {
+        if cancelled.is_cancelled() {
             session
                 .queued_prompts
                 .retain(|prompt| &prompt.turn_id != turn_id);
             if is_idle(session) {
                 wake_next_prompt(session);
             }
+            return Ok(None);
         }
-        return Ok(None);
-    }
-    let session = sessions
-        .get_mut(session_id)
-        .ok_or_else(|| unknown_session(session_id))?;
-    match ready {
-        Some(Ok(Ok(())))
-            if session
-                .queued_prompts
-                .front()
-                .is_some_and(|head| &head.turn_id == turn_id) =>
-        {
-            session.queued_prompts.pop_front();
-            claim_slot(session, turn_id, &cancelled).map(Some)
-        }
-        Some(Ok(_)) => Err(unknown_session(session_id)),
-        Some(Err(_)) | None => {
-            session
-                .queued_prompts
-                .retain(|prompt| &prompt.turn_id != turn_id);
-            if is_idle(session) {
-                wake_next_prompt(session);
+        match ready {
+            Some(Ok(Ok(())))
+                if session
+                    .queued_prompts
+                    .front()
+                    .is_some_and(|head| &head.turn_id == turn_id) =>
+            {
+                session.queued_prompts.pop_front();
+                claim_slot(session, turn_id, &cancelled).map(Some)
             }
-            Err(JsonRpcError::new(
-                ERR_INVALID_PARAMS,
-                "previous turn did not finish draining before timeout; please retry",
-            ))
+            Some(Ok(_)) => Err(unknown_session(session_id)),
+            Some(Err(_)) | None => {
+                session
+                    .queued_prompts
+                    .retain(|prompt| &prompt.turn_id != turn_id);
+                if is_idle(session) {
+                    wake_next_prompt(session);
+                }
+                Err(JsonRpcError::new(
+                    ERR_INVALID_PARAMS,
+                    "previous turn did not finish draining before timeout; please retry",
+                ))
+            }
         }
-    }
+    });
+    result.unwrap_or_else(|| {
+        if cancelled.is_cancelled() {
+            Ok(None)
+        } else {
+            Err(unknown_session(session_id))
+        }
+    })
 }
 
 /// Releases the per-session turn lock and wakes the head of the prompt queue.
-pub(super) async fn release_turn_slot(
+pub(super) fn release_turn_slot(
     state: &Arc<ServerState>,
     session_id: &SessionId,
     finished_turn: &TurnId,
 ) {
-    let mut sessions = state.sessions.lock().await;
-    if let Some(session) = sessions.get_mut(session_id)
-        && matches!(&session.lifecycle,
+    state.session_registry.with_session(session_id, |session| {
+        if matches!(&session.lifecycle,
             TurnLifecycle::Running { turn_id } | TurnLifecycle::Cancelling { turn_id }
             if turn_id == finished_turn
-        )
-    {
-        session.lifecycle = TurnLifecycle::Idle;
-        if let Some(active) = session.active_turn.take() {
-            active.cancelled.cancel();
+        ) {
+            session.lifecycle = TurnLifecycle::Idle;
+            if let Some(active) = session.active_turn.take() {
+                active.cancelled.cancel();
+            }
+            session.reserved_cancellation = None;
+            wake_next_prompt(session);
         }
-        session.reserved_cancellation = None;
-        wake_next_prompt(session);
-    }
+    });
 }
 
 #[cfg(test)]
@@ -299,10 +307,9 @@ mod tests {
             turn_id: TurnId::new("initial")?,
         };
         state
-            .sessions
-            .lock()
+            .register_test_session(session_id.clone(), session)
             .await
-            .insert(session_id.clone(), session);
+            .map_err(|err| err.message)?;
 
         let (claimed, mut order) = mpsc::channel(3);
         let mut tasks = Vec::new();
@@ -326,12 +333,12 @@ mod tests {
                 );
                 assert!(claimed.send(position).await.is_ok());
                 assert!(released.await.is_ok());
-                release_turn_slot(&state, &session_id, &turn_id).await;
+                release_turn_slot(&state, &session_id, &turn_id);
             });
             registration.await?;
             tasks.push((advance, task));
         }
-        release_turn_slot(state, &session_id, &TurnId::new("initial")?).await;
+        release_turn_slot(state, &session_id, &TurnId::new("initial")?);
         for (position, (advance, task)) in tasks.into_iter().enumerate() {
             assert_eq!(
                 tokio::time::timeout(Duration::from_secs(2), order.recv()).await?,
@@ -382,34 +389,39 @@ mod tests {
             cancelled: turn.clone(),
         });
         state
-            .sessions
-            .lock()
+            .register_test_session(session_id.clone(), session)
             .await
-            .insert(session_id.clone(), session);
+            .map_err(|err| err.message)?;
 
         // A stale turn from a closed and reopened id must not release the current one.
-        release_turn_slot(state, &session_id, &TurnId::new("stale-turn")?).await;
+        release_turn_slot(state, &session_id, &TurnId::new("stale-turn")?);
         assert!(!turn.is_cancelled());
         {
-            let sessions = state.sessions.lock().await;
-            let session = sessions.get(&session_id).ok_or("missing session")?;
-            assert!(session.active_turn.is_some());
-            assert!(matches!(
-                &session.lifecycle,
-                TurnLifecycle::Running { turn_id } if turn_id.as_str() == "turn-1"
-            ));
+            state
+                .session_registry
+                .with_session(&session_id, |session| {
+                    assert!(session.active_turn.is_some());
+                    assert!(matches!(
+                        &session.lifecycle,
+                        TurnLifecycle::Running { turn_id } if turn_id.as_str() == "turn-1"
+                    ));
+                })
+                .ok_or("missing session")?;
         }
 
-        release_turn_slot(state, &session_id, &TurnId::new("turn-1")?).await;
+        release_turn_slot(state, &session_id, &TurnId::new("turn-1")?);
 
         assert!(turn.is_cancelled());
         assert!(mcp_call.is_cancelled());
         assert!(!binding.is_cancelled());
-        let sessions = state.sessions.lock().await;
-        let session = sessions.get(&session_id).ok_or("missing session")?;
-        assert!(session.active_turn.is_none());
-        assert!(!session.cancellation.is_cancelled());
-        assert!(matches!(session.lifecycle, TurnLifecycle::Idle));
+        state
+            .session_registry
+            .with_session(&session_id, |session| {
+                assert!(session.active_turn.is_none());
+                assert!(!session.cancellation.is_cancelled());
+                assert!(matches!(session.lifecycle, TurnLifecycle::Idle));
+            })
+            .ok_or("missing session")?;
         Ok(())
     }
 }

@@ -321,9 +321,11 @@ async fn run_call(case: Interleaving) -> TestResult {
         case.discovery_mode(),
     )
     .await?;
-    let parent = server.state().sessions.lock().await[&session_id]
-        .cancellation
-        .clone();
+    let parent = server
+        .state()
+        .session_registry
+        .with_session(&session_id, |session| session.cancellation.clone())
+        .ok_or("missing session")?;
     let token = broker.issue_session_token(session_id.clone(), root.clone(), &parent)?;
     let client = reqwest::Client::builder().no_proxy().build()?;
     let send = |id, name, arguments| {
@@ -403,14 +405,18 @@ async fn run_call(case: Interleaving) -> TestResult {
                 server.cancel_session_for_test(&session_id).await;
                 assert!(!parent.is_cancelled());
                 recall.resume.notify_one();
-                {
-                    let sessions = server.state().sessions.lock().await;
-                    let active = sessions[&session_id]
-                        .active_turn
-                        .as_ref()
-                        .ok_or("missing turn")?;
-                    assert!(active.cancelled.is_cancelled());
-                }
+                let cancelled = server
+                    .state()
+                    .session_registry
+                    .with_session(&session_id, |session| {
+                        session
+                            .active_turn
+                            .as_ref()
+                            .map(|active| active.cancelled.is_cancelled())
+                    })
+                    .flatten()
+                    .ok_or("missing turn")?;
+                assert!(cancelled);
                 // The turn branch drops the upstream call before it finishes.
                 upstream.abandoned.notified().await;
                 // Internal tools are bounded by the binding, not by the turn.
@@ -567,13 +573,19 @@ async fn late_elicitation_after_cancel_or_close_is_never_sent() -> TestResult {
             )
             .await
             .map_err(|e| e.message)?;
-            assert!(!state.sessions.lock().await.contains_key(&session_id));
+            assert!(
+                state
+                    .session_registry
+                    .with_session(&session_id, |_| ())
+                    .is_none()
+            );
         } else {
             server.cancel_session_for_test(&session_id).await;
             assert!(
-                state.sessions.lock().await[&session_id]
-                    .lifecycle
-                    .is_cancelling()
+                state
+                    .session_registry
+                    .with_session(&session_id, |session| session.lifecycle.is_cancelling())
+                    .unwrap_or(false)
             );
         }
         let late = manager.request_elicitation(
@@ -641,15 +653,14 @@ async fn approval_completing_after_turn_change_fails_as_expired() -> TestResult 
     let control = async {
         let request = out_rx.recv().await.ok_or("missing permission request")?;
         assert_eq!(request["method"], "session/request_permission");
-        {
-            let mut sessions = server.state().sessions.lock().await;
-            let session = sessions
-                .get_mut(&session_id)
-                .ok_or("missing logical session")?;
-            session.lifecycle = TurnLifecycle::Running {
-                turn_id: TurnId::new("turn-2")?,
-            };
-        }
+        let turn_id = TurnId::new("turn-2")?;
+        server
+            .state()
+            .session_registry
+            .with_session(&session_id, |session| {
+                session.lifecycle = TurnLifecycle::Running { turn_id };
+            })
+            .ok_or("missing logical session")?;
         rpc.resolve_response(
             request["id"].clone(),
             Some(json!({"outcome":{"outcome":"selected","optionId":"allow_once"}})),
@@ -707,9 +718,10 @@ async fn session_cancel_keeps_the_mcp_bearer_and_close_revokes_it() -> TestResul
     });
     let mut broker = start_broker(&server, gate, writer, Arc::new(Upstream::default())).await?;
     let state = server.state();
-    let parent = state.sessions.lock().await[&session_id]
-        .cancellation
-        .clone();
+    let parent = state
+        .session_registry
+        .with_session(&session_id, |session| session.cancellation.clone())
+        .ok_or("missing session")?;
     let token = broker.issue_session_token(session_id.clone(), root.clone(), &parent)?;
     let result = async {
         assert_eq!(ping(&broker, &token).await?, reqwest::StatusCode::OK);
@@ -767,30 +779,35 @@ async fn runtime_switch_keeps_the_mcp_binding_operational() -> TestResult {
     let upstream = Arc::new(Upstream::default());
     let mut broker = start_broker(&server, gate, writer, upstream.clone()).await?;
     let state = server.state();
-    let parent = state.sessions.lock().await[&session_id]
-        .cancellation
-        .clone();
+    let parent = state
+        .session_registry
+        .with_session(&session_id, |session| session.cancellation.clone())
+        .ok_or("missing session")?;
     let token = broker.issue_session_token(session_id.clone(), root.clone(), &parent)?;
-    let previous = {
-        let mut sessions = state.sessions.lock().await;
-        let session = sessions.get_mut(&session_id).ok_or("missing session")?;
-        let previous = session.active_turn.take().ok_or("missing turn")?;
-        previous.cancelled.cancel();
-        let runtime_id = RuntimeId::new("agy")?;
-        session.lifecycle = TurnLifecycle::Running {
-            turn_id: TurnId::new("turn-2")?,
-        };
-        session.active_turn = Some(ActiveTurn {
-            model_id: "gemini-test".to_owned(),
-            runtime_id: runtime_id.clone(),
-            native_session: NativeSessionHandle {
-                runtime_id,
-                native_session_id: "native-2".to_owned(),
+    let previous = state
+        .session_registry
+        .with_session(
+            &session_id,
+            |session| -> Result<_, Box<dyn std::error::Error>> {
+                let previous = session.active_turn.take().ok_or("missing turn")?;
+                previous.cancelled.cancel();
+                let runtime_id = RuntimeId::new("agy")?;
+                session.lifecycle = TurnLifecycle::Running {
+                    turn_id: TurnId::new("turn-2")?,
+                };
+                session.active_turn = Some(ActiveTurn {
+                    model_id: "gemini-test".to_owned(),
+                    runtime_id: runtime_id.clone(),
+                    native_session: NativeSessionHandle {
+                        runtime_id,
+                        native_session_id: "native-2".to_owned(),
+                    },
+                    cancelled: tokio_util::sync::CancellationToken::new(),
+                });
+                Ok(previous.cancelled)
             },
-            cancelled: tokio_util::sync::CancellationToken::new(),
-        });
-        previous.cancelled
-    };
+        )
+        .ok_or("missing session")??;
     // The new runtime start issues its credentials again.
     let switched = broker.issue_session_token(session_id.clone(), root.clone(), &parent)?;
     assert!(switched.expose_secret() == token.expose_secret());
@@ -854,9 +871,10 @@ async fn cancelling_an_mcp_call_keeps_its_turn() -> TestResult {
     let upstream = Arc::new(Upstream::default());
     let mut broker = start_broker(&server, gate, writer, upstream.clone()).await?;
     let state = server.state();
-    let parent = state.sessions.lock().await[&session_id]
-        .cancellation
-        .clone();
+    let parent = state
+        .session_registry
+        .with_session(&session_id, |session| session.cancellation.clone())
+        .ok_or("missing session")?;
     let token = broker.issue_session_token(session_id.clone(), root.clone(), &parent)?;
     let client = reqwest::Client::builder().no_proxy().build()?;
     let post = |body: Value| {
@@ -903,11 +921,15 @@ async fn cancelling_an_mcp_call_keeps_its_turn() -> TestResult {
     assert_eq!(upstream.calls.load(Ordering::Relaxed), 1);
     assert_eq!(bearer?, reqwest::StatusCode::OK);
     assert!(!parent.is_cancelled());
-    let sessions = state.sessions.lock().await;
-    let session = sessions.get(&session_id).ok_or("missing session")?;
-    let active = session.active_turn.as_ref().ok_or("missing turn")?;
-    assert!(!active.cancelled.is_cancelled());
-    assert!(matches!(session.lifecycle, TurnLifecycle::Running { .. }));
+    state
+        .session_registry
+        .with_session(&session_id, |session| -> TestResult {
+            let active = session.active_turn.as_ref().ok_or("missing turn")?;
+            assert!(!active.cancelled.is_cancelled());
+            assert!(matches!(session.lifecycle, TurnLifecycle::Running { .. }));
+            Ok(())
+        })
+        .ok_or("missing session")??;
     Ok(())
 }
 
@@ -927,10 +949,13 @@ async fn elicitation_outside_the_running_turn_is_never_sent() -> TestResult {
         let state = server.state();
         state.client_capabilities.write().await.elicitation_form = true;
         let runtime_id = if idle {
-            let mut sessions = state.sessions.lock().await;
-            let session = sessions.get_mut(&session_id).ok_or("missing session")?;
-            session.lifecycle = TurnLifecycle::Idle;
-            session.active_turn = None;
+            state
+                .session_registry
+                .with_session(&session_id, |session| {
+                    session.lifecycle = TurnLifecycle::Idle;
+                    session.active_turn = None;
+                })
+                .ok_or("missing session")?;
             turn.runtime_id
         } else {
             RuntimeId::new("agy")?

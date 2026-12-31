@@ -85,17 +85,18 @@ async fn execute_session_prompt(
     let session_id = SessionId::new(req.session_id.0.as_ref())
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
 
-    let workspace_roots = {
-        let sessions = state.sessions.lock().await;
-        let Some(session) = sessions.get(&session_id) else {
-            return Err(JsonRpcError::new(
+    let workspace_roots = state
+        .session_registry
+        .with_session(&session_id, |session| {
+            WorkspaceRootSet::new(session.cwd.clone(), session.additional_roots.clone())
+        })
+        .ok_or_else(|| {
+            JsonRpcError::new(
                 ERR_INVALID_PARAMS,
                 format!("unknown sessionId '{session_id}'"),
-            ));
-        };
-        WorkspaceRootSet::new(session.cwd.clone(), session.additional_roots.clone())
-            .map_err(|err| core_to_rpc(&err, &state.redactor))?
-    };
+            )
+        })?
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
     let prompt_redactor = state.redactor.snapshot();
     let (prompt_text, prompt_images, prompt_resources) = extract_prompt_content(
@@ -173,7 +174,7 @@ async fn execute_session_prompt(
     )
     .await;
 
-    release_turn_slot(state, &session_id, &turn_id).await;
+    release_turn_slot(state, &session_id, &turn_id);
     emit_state_update(negotiated_caps, out_tx, &session_id, "idle").await;
     result
 }
@@ -276,12 +277,11 @@ async fn execute_reserved_prompt(
         )
         .await
         {
-            let mut sessions = state.sessions.lock().await;
-            if let Some(session) = sessions.get_mut(&session_id) {
+            state.session_registry.with_session(&session_id, |session| {
                 session
                     .fork_cursors
                     .insert(cursor_id, user_prompt_event.event_id);
-            }
+            });
         }
     }
 
@@ -302,7 +302,7 @@ async fn execute_reserved_prompt(
     )
     .await?;
 
-    if set_active_turn(state, &session_id, &plan.model, &prepared.native_session).await {
+    if set_active_turn(state, &session_id, &plan.model, &prepared.native_session) {
         let _ = adapter
             .cancel_turn(&session_id, &prepared.native_session)
             .await;
@@ -673,7 +673,10 @@ mod tests {
             let mut session =
                 LogicalSessionState::new(cwd.clone(), selection, false, &state.cancellation);
             session.reserved_cancellation = Some(session.cancellation.child_token());
-            state.sessions.lock().await.insert(sid.clone(), session);
+            state
+                .register_test_session(sid.clone(), session)
+                .await
+                .map_err(|err| err.message)
         };
         let activate = async |runtime: &str, native_session: &str| {
             let runtime_id = RuntimeId::new(runtime)?;
@@ -692,14 +695,14 @@ mod tests {
                 runtime_id,
                 native_session_id: native_session.to_owned(),
             };
-            Ok::<_, CoreError>(set_active_turn(state, &sid, &model, &native_session).await)
+            Ok::<_, CoreError>(set_active_turn(state, &sid, &model, &native_session))
         };
         let directory = async || {
             let scope = permissions.step_output_scope(&sid, &agy).await;
             scope.map(|scope| scope.directory().to_owned())
         };
 
-        open_session().await;
+        open_session().await?;
         for native_session in ["first", "second"] {
             assert!(!activate("antigravity", native_session).await?);
             let active = directory().await.ok_or("missing scope")?;
@@ -712,7 +715,13 @@ mod tests {
         crate::server::revoke_workspace_hot(state, &cwd).await?;
         assert_eq!(directory().await, None);
 
-        open_session().await;
+        state
+            .session_registry
+            .with_session(&sid, |session| {
+                session.lifecycle = crate::server::TurnLifecycle::Idle;
+                session.reserved_cancellation = Some(session.cancellation.child_token());
+            })
+            .ok_or("missing session")?;
         activate("antigravity", "third").await?;
         assert!(directory().await.is_some());
         handle_session_close(state, serde_json::json!({"sessionId": sid.as_str()}), None)

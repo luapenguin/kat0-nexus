@@ -178,18 +178,14 @@ impl McpCallGate for AcpMcpGate {
             let Some(state) = self.state.upgrade() else {
                 return Ok((McpApprovalOutcome::Deny, None));
             };
-            let (can_grant_session, pending) = {
-                let sessions = state.sessions.lock().await;
-                let Some(session) = sessions.get(&turn.session.session_id) else {
-                    return Ok((McpApprovalOutcome::Deny, None));
-                };
+            let approval = state.session_registry.with_session(&turn.session.session_id, |session| {
                 if !matches!(&session.lifecycle, TurnLifecycle::Running { turn_id } if turn_id == &turn.turn_id)
                     || !session.active_turn.as_ref().is_some_and(|active| {
                         active.runtime_id == turn.runtime_id && !active.cancelled.is_cancelled()
                     })
                     || session.selection.permission_mode == SessionPermissionMode::DontAsk
                 {
-                    return Ok((McpApprovalOutcome::Deny, None));
+                    return None;
                 }
                 let can_grant = session.parent_session_id.is_none()
                     && turn.workspace_trusted
@@ -201,7 +197,10 @@ impl McpCallGate for AcpMcpGate {
                         .as_ref()
                         .unwrap_or(&turn.session.workspace_root),
                 );
-                (can_grant, pending)
+                Some((can_grant, pending))
+            }).flatten();
+            let Some((can_grant_session, pending)) = approval else {
+                return Ok((McpApprovalOutcome::Deny, None));
             };
 
             let seq = self.call_seq.fetch_add(1, Ordering::Relaxed);
@@ -403,10 +402,9 @@ mod tests {
         });
         server
             .state()
-            .sessions
-            .lock()
+            .register_test_session(session_id.clone(), logical)
             .await
-            .insert(session_id.clone(), logical);
+            .map_err(|err| err.message)?;
         if let Some(mgr) = server.state().permission_manager() {
             mgr.record_session_trust_for_test(
                 session_id.clone(),

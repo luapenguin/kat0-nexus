@@ -174,22 +174,6 @@ pub(crate) async fn handle_session_list(
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
     let redactor = state.redactor.snapshot();
-    let active_additional: std::collections::HashMap<SessionId, Vec<String>> = {
-        let sessions_guard = state.sessions.lock().await;
-        sessions_guard
-            .iter()
-            .filter(|(_, s)| !s.additional_roots.is_empty())
-            .map(|(sid, s)| {
-                (
-                    sid.clone(),
-                    s.additional_roots
-                        .iter()
-                        .map(|r| r.as_str().to_owned())
-                        .collect(),
-                )
-            })
-            .collect()
-    };
     let mut sessions = Vec::with_capacity(page.sessions.len());
     for summary in page.sessions {
         let Some(ws) = summary.workspace_root else {
@@ -205,13 +189,19 @@ pub(crate) async fn handle_session_list(
         {
             obj.insert("title".to_owned(), Value::String(redactor.redact(&title)));
         }
-        if let Some(extra) = active_additional.get(&summary.session_id)
+        if let Some(extra) = state
+            .session_registry
+            .with_session(&summary.session_id, |session| {
+                session
+                    .additional_roots
+                    .iter()
+                    .map(|root| Value::String(root.as_str().to_owned()))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|extra| !extra.is_empty())
             && let Some(obj) = entry.as_object_mut()
         {
-            obj.insert(
-                "additionalDirectories".to_owned(),
-                Value::Array(extra.iter().cloned().map(Value::String).collect()),
-            );
+            obj.insert("additionalDirectories".to_owned(), Value::Array(extra));
         }
         sessions.push(entry);
     }
@@ -267,12 +257,9 @@ pub(crate) async fn handle_session_set_title(
         ));
     }
 
-    {
-        let mut sessions = state.sessions.lock().await;
-        if let Some(session) = sessions.get_mut(&session_id) {
-            session.title_set_by_client = true;
-        }
-    }
+    state.session_registry.with_session(&session_id, |session| {
+        session.title_set_by_client = true;
+    });
 
     let redactor = state.redactor.snapshot();
     emit_session_info_update(
@@ -356,34 +343,36 @@ pub(crate) async fn handle_session_resume(
 
     let negotiated_caps = *state.client_capabilities.read().await;
     let (config_options, active_model) = {
-        let mut sessions = state.sessions.lock().await;
-        let entry = sessions.entry(session_id.clone()).or_insert_with(|| {
-            LogicalSessionState::new(
-                cwd.clone(),
-                SessionSelection::initial(
-                    &catalog,
-                    &state.config.orchestrator.default_agent,
-                    state.config.context.compression.is_active(),
-                ),
-                summary.title.is_some(),
-                &state.cancellation,
-            )
-        });
-        entry.cwd = cwd;
-        entry.additional_roots = root_set.additional().to_vec();
-        reservation.publish(&entry.cancellation);
-        for (handle, status) in persisted_runtime_sessions {
-            if status == RuntimeSessionStatus::Active {
-                entry
-                    .native_sessions
-                    .entry(handle.runtime_id.clone())
-                    .or_insert(handle);
-            }
-        }
-        (
-            build_config_options_json(&catalog, &entry.selection, negotiated_caps),
-            entry.selection.model.clone(),
-        )
+        reservation.publish(
+            || {
+                LogicalSessionState::new(
+                    cwd.clone(),
+                    SessionSelection::initial(
+                        &catalog,
+                        &state.config.orchestrator.default_agent,
+                        state.config.context.compression.is_active(),
+                    ),
+                    summary.title.is_some(),
+                    &state.cancellation,
+                )
+            },
+            |entry| {
+                entry.cwd = cwd.clone();
+                entry.additional_roots = root_set.additional().to_vec();
+                for (handle, status) in persisted_runtime_sessions {
+                    if status == RuntimeSessionStatus::Active {
+                        entry
+                            .native_sessions
+                            .entry(handle.runtime_id.clone())
+                            .or_insert(handle);
+                    }
+                }
+                (
+                    build_config_options_json(&catalog, &entry.selection, negotiated_caps),
+                    entry.selection.model.clone(),
+                )
+            },
+        )?
     };
 
     emit_latest_real_usage_if_known(state, out_tx, &session_id, active_model.as_ref()).await;
@@ -432,21 +421,15 @@ pub(crate) async fn handle_session_close(
 
     // Hold the retired slots until runtime and broker cleanup have finished.
     let mut closing = Vec::with_capacity(to_close.len());
+    let mut active_turns = Vec::new();
     for id in &to_close {
-        closing.extend(state.session_registry.begin_close(id).await);
-    }
-
-    let removed_sessions: Vec<(&SessionId, LogicalSessionState)> = {
-        let mut sessions = state.sessions.lock().await;
-        let mut out = Vec::new();
-        for sid in &to_close {
-            if let Some(s) = sessions.remove(sid) {
-                s.cancellation.cancel();
-                out.push((sid, s));
+        if let Some((reservation, active)) = state.session_registry.begin_close(id).await {
+            closing.push(reservation);
+            if let Some(active) = active {
+                active_turns.push((id, active));
             }
         }
-        out
-    };
+    }
 
     for sid in &to_close {
         state.subagents.release_slot(sid);
@@ -458,14 +441,9 @@ pub(crate) async fn handle_session_close(
             manager.cancel_session_permissions(sid);
         }
     }
-    for (sid, mut closed) in removed_sessions {
-        closed.lifecycle.mark_cancelling();
-        closed.queued_prompts.clear();
-        if let Some(active) = closed.active_turn {
-            active.cancelled.cancel();
-            if let Some(adapter) = state.registry.adapter(&active.runtime_id) {
-                let _ = adapter.cancel_turn(sid, &active.native_session).await;
-            }
+    for (sid, active) in active_turns {
+        if let Some(adapter) = state.registry.adapter(&active.runtime_id) {
+            let _ = adapter.cancel_turn(sid, &active.native_session).await;
         }
     }
 
@@ -563,13 +541,14 @@ pub(crate) async fn handle_session_fork(
 
     #[cfg(feature = "acp-unstable-v2")]
     let cursor_cutoff = {
-        let sessions = state.sessions.lock().await;
-        let empty = std::collections::HashMap::new();
-        let known = sessions
-            .get(&source_id)
-            .map(|s| &s.fork_cursors)
-            .unwrap_or(&empty);
-        crate::unstable_v2::resolve_fork_cursor_event_id(&params, known)?
+        state
+            .session_registry
+            .with_session(&source_id, |session| {
+                crate::unstable_v2::resolve_fork_cursor_event_id(&params, &session.fork_cursors)
+            })
+            .unwrap_or_else(|| {
+                crate::unstable_v2::resolve_fork_cursor_event_id(&params, &Default::default())
+            })?
     };
     #[cfg(not(feature = "acp-unstable-v2"))]
     let cursor_cutoff: Option<EventId> = None;
@@ -605,10 +584,9 @@ pub(crate) async fn handle_session_fork(
 
     let negotiated_caps = *state.client_capabilities.read().await;
     let initial_selection = {
-        let sessions = state.sessions.lock().await;
-        sessions
-            .get(&source_id)
-            .map(|s| {
+        state
+            .session_registry
+            .with_session(&source_id, |s| {
                 let mut sel = s.selection.clone();
                 sel.permission_mode = Default::default();
                 sel.fast_mode = false;
@@ -633,7 +611,6 @@ pub(crate) async fn handle_session_fork(
     }
 
     {
-        let mut sessions = state.sessions.lock().await;
         let mut forked_state = LogicalSessionState::new(
             target_cwd.clone(),
             initial_selection,
@@ -641,8 +618,7 @@ pub(crate) async fn handle_session_fork(
             &state.cancellation,
         );
         forked_state.additional_roots = fork_root_set.additional().to_vec();
-        reservation.publish(&forked_state.cancellation);
-        sessions.insert(new_session_id.clone(), forked_state);
+        reservation.publish(|| forked_state, |_| ())?;
     }
 
     let mut post_notifications = vec![build_available_commands_notification(&new_session_id)];
@@ -702,12 +678,10 @@ pub(crate) async fn maybe_auto_title_session(
     session_id: &SessionId,
     prompt_text: &str,
 ) {
-    let already_owned = {
-        let sessions = state.sessions.lock().await;
-        sessions
-            .get(session_id)
-            .is_some_and(|s| s.title_set_by_client)
-    };
+    let already_owned = state
+        .session_registry
+        .with_session(session_id, |session| session.title_set_by_client)
+        .unwrap_or(false);
     if already_owned {
         return;
     }

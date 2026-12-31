@@ -98,9 +98,11 @@ async fn cancel_is_processed_while_catalog_request_is_blocked() -> TestResult<()
     .await?;
     tokio::time::timeout(Duration::from_millis(99), async {
         loop {
-            if server.state.sessions.lock().await[&session_id]
-                .lifecycle
-                .is_cancelling()
+            if server
+                .state
+                .session_registry
+                .with_session(&session_id, |session| session.lifecycle.is_cancelling())
+                .unwrap_or(false)
             {
                 break;
             }
@@ -174,9 +176,11 @@ async fn workspace_revocation_cancels_existing_prompts_but_keeps_session_open() 
 
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if server.state.sessions.lock().await[&session_id]
-                .native_sessions
-                .is_empty()
+            if server
+                .state
+                .session_registry
+                .with_session(&session_id, |session| session.native_sessions.is_empty())
+                .unwrap_or(false)
             {
                 break;
             }
@@ -232,7 +236,7 @@ async fn eof_bounds_dispatch_and_writer_drain() -> TestResult<()> {
     client.shutdown().await?;
     tokio::time::timeout(Duration::from_secs(3), serving).await???;
     drop(catalog);
-    assert!(server.state.sessions.lock().await.is_empty());
+    assert!(server.state.session_registry.ids().is_empty());
     Ok(())
 }
 
@@ -632,41 +636,50 @@ async fn cancel_and_revoke_keep_the_session_while_close_cancels_it() -> TestResu
         .map_err(|err| err.message)?;
     // Turns parent to the connection root, as for a prompt read before its
     // session existed, so only the explicit control paths can cancel them.
-    let start_turn = async || -> TestResult<CancellationToken> {
+    let start_turn = || -> TestResult<CancellationToken> {
         let turn = server.state.cancellation.child_token();
-        let mut sessions = server.state.sessions.lock().await;
-        let session = sessions.get_mut(&session_id).ok_or("session closed")?;
-        session.lifecycle = TurnLifecycle::Running {
-            turn_id: TurnId::new("active")?,
-        };
-        session.reserved_cancellation = Some(turn.clone());
-        session.active_turn = Some(ActiveTurn {
-            model_id: "model".to_owned(),
-            runtime_id: RuntimeId::new("codex")?,
-            native_session: NativeSessionHandle {
-                runtime_id: RuntimeId::new("codex")?,
-                native_session_id: "native".to_owned(),
-            },
-            cancelled: turn.clone(),
-        });
+        server
+            .state
+            .session_registry
+            .with_session(&session_id, |session| -> TestResult<()> {
+                session.lifecycle = TurnLifecycle::Running {
+                    turn_id: TurnId::new("active")?,
+                };
+                session.reserved_cancellation = Some(turn.clone());
+                session.active_turn = Some(ActiveTurn {
+                    model_id: "model".to_owned(),
+                    runtime_id: RuntimeId::new("codex")?,
+                    native_session: NativeSessionHandle {
+                        runtime_id: RuntimeId::new("codex")?,
+                        native_session_id: "native".to_owned(),
+                    },
+                    cancelled: turn.clone(),
+                });
+                Ok(())
+            })
+            .ok_or("session closed")??;
         Ok(turn)
     };
-    let still_open = async || {
-        server.state.sessions.lock().await.contains_key(&session_id)
+    let still_open = || {
+        server
+            .state
+            .session_registry
+            .with_session(&session_id, |_| ())
+            .is_some()
             && !session_token.is_cancelled()
     };
 
-    let turn = start_turn().await?;
+    let turn = start_turn()?;
     server.cancel_session_for_test(&session_id).await;
     assert!(turn.is_cancelled());
-    assert!(still_open().await);
+    assert!(still_open());
 
-    let turn = start_turn().await?;
+    let turn = start_turn()?;
     server.revoke_workspace_hot(&cwd).await?;
     assert!(turn.is_cancelled());
-    assert!(still_open().await);
+    assert!(still_open());
 
-    let turn = start_turn().await?;
+    let turn = start_turn()?;
     crate::session_lifecycle::handle_session_close(
         &server.state,
         json!({"sessionId": session_id.as_str()}),
@@ -676,7 +689,13 @@ async fn cancel_and_revoke_keep_the_session_while_close_cancels_it() -> TestResu
     .map_err(|err| err.message)?;
     assert!(turn.is_cancelled());
     assert!(session_token.is_cancelled());
-    assert!(!server.state.sessions.lock().await.contains_key(&session_id));
+    assert!(
+        !server
+            .state
+            .session_registry
+            .with_session(&session_id, |_| ())
+            .is_some()
+    );
     assert!(!server.state.cancellation.is_cancelled());
     Ok(())
 }
@@ -782,7 +801,10 @@ async fn prompt_budget_is_shared_across_session_consumers() -> TestResult<()> {
 
     let (mut client, reader) = tokio::io::duplex(32 * 1024);
     let (out, mut responses) = mpsc::channel(256);
-    let rpc = OutboundClientRpc::new(out.clone());
+    let rpc = Arc::new(OutboundClientRpc::new(out.clone()));
+    let services = server
+        .start_connection_services(&out, Arc::clone(&rpc))
+        .await;
     let dispatching = Arc::clone(&server);
     let dispatch = tokio::spawn(async move {
         dispatching
@@ -800,13 +822,15 @@ async fn prompt_budget_is_shared_across_session_consumers() -> TestResult<()> {
     }
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let started = server
-                .state
-                .sessions
-                .lock()
-                .await
-                .values()
-                .filter(|s| !s.queued_prompts.is_empty())
+            let started = ids
+                .iter()
+                .filter(|id| {
+                    server
+                        .state
+                        .session_registry
+                        .with_session(id, |session| !session.queued_prompts.is_empty())
+                        .unwrap_or(false)
+                })
                 .count();
             if started == MAX_PROMPT_TASKS {
                 break;
@@ -822,7 +846,19 @@ async fn prompt_budget_is_shared_across_session_consumers() -> TestResult<()> {
     assert_eq!(busy["id"], MAX_PROMPT_TASKS);
     assert_eq!(busy["error"]["message"], "too many outstanding ACP prompts");
     client.shutdown().await?;
-    tokio::time::timeout(Duration::from_secs(3), dispatch).await??;
+    tokio::time::timeout(Duration::from_secs(2), dispatch).await??;
+    assert!(server.state.cancellation.is_cancelled());
+    assert_eq!(server.state.session_registry.slot_count(), 0);
+    tokio::time::timeout(DISPATCH_DRAIN_TIMEOUT, async {
+        while !services.revocation_watcher.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    services
+        .revocation_watcher
+        .shutdown(DISPATCH_DRAIN_TIMEOUT)
+        .await;
     Ok(())
 }
 
@@ -1007,9 +1043,11 @@ async fn session_close_follows_prompt_registration_after_revocation_barrier() ->
     })
     .await?;
     assert!(
-        server.state.sessions.lock().await[&session_id]
-            .queued_prompts
-            .is_empty()
+        server
+            .state
+            .session_registry
+            .with_session(&session_id, |session| session.queued_prompts.is_empty())
+            .unwrap_or(false)
     );
     assert!(responses.try_recv().is_err());
     drop(revoking);
@@ -1196,11 +1234,22 @@ async fn cancel_and_revoke_apply_while_session_queues_are_full() -> TestResult<(
         assert!(!receiver.cancellation.is_cancelled());
     }
     assert_eq!(queued, 2 * SESSION_QUEUE_CAPACITY);
-    let sessions = server.state.sessions.lock().await;
-    assert!(sessions[&cancelled].lifecycle.is_cancelling());
-    assert!(!sessions[&cancelled].native_sessions.is_empty());
-    assert!(sessions[&revoked].lifecycle.is_cancelling());
-    assert!(sessions[&revoked].native_sessions.is_empty());
+    server
+        .state
+        .session_registry
+        .with_session(&cancelled, |session| {
+            assert!(session.lifecycle.is_cancelling());
+            assert!(!session.native_sessions.is_empty());
+        })
+        .ok_or("missing cancelled session")?;
+    server
+        .state
+        .session_registry
+        .with_session(&revoked, |session| {
+            assert!(session.lifecycle.is_cancelling());
+            assert!(session.native_sessions.is_empty());
+        })
+        .ok_or("missing revoked session")?;
     Ok(())
 }
 
@@ -1307,5 +1356,198 @@ async fn fork_and_subagent_queues_serve_requests_until_parent_close_reaps_them()
     drop(request);
     client.shutdown().await?;
     tokio::time::timeout(Duration::from_secs(3), dispatch).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn holding_one_session_state_does_not_block_another() -> TestResult<()> {
+    let server = make_server().await?;
+    let root = CanonicalWorkspaceRoot::new("/workspace")?;
+    let first = SessionId::new("locked-state")?;
+    let second = SessionId::new("independent-state")?;
+    for id in [&first, &second] {
+        let session = LogicalSessionState::new(
+            root.clone(),
+            SessionSelection::initial(&Default::default(), "test", false),
+            false,
+            &server.state.cancellation,
+        );
+        server
+            .state
+            .register_test_session(id.clone(), session)
+            .await
+            .map_err(|err| err.message)?;
+    }
+    let (entered, locked) = tokio::sync::oneshot::channel();
+    let (release, leave) = tokio::sync::oneshot::channel::<()>();
+    let other = Arc::clone(&server);
+    let holder = tokio::task::spawn_blocking(move || {
+        other.state.session_registry.with_session(&first, |_| {
+            let _ = entered.send(());
+            let _ = leave.blocking_recv();
+        })
+    });
+    tokio::time::timeout(Duration::from_secs(2), locked).await??;
+    let access = tokio::task::spawn_blocking(move || {
+        server
+            .state
+            .session_registry
+            .with_session(&second, |session| session.cwd.clone())
+    });
+    let result = tokio::time::timeout(Duration::from_secs(2), access).await;
+    drop(release);
+    assert!(holder.await?.is_some());
+    assert_eq!(result??, Some(root));
+    Ok(())
+}
+
+#[tokio::test]
+async fn eof_aborts_a_blocked_prompt_task_within_the_drain_deadline() -> TestResult<()> {
+    let server = make_server().await?;
+    let temp = tempfile::tempdir()?;
+    let session_id = SessionId::new("stuck-prompt")?;
+    let session = LogicalSessionState::new(
+        CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?,
+        SessionSelection::initial(&Default::default(), "test", false),
+        false,
+        &server.state.cancellation,
+    );
+    server
+        .state
+        .register_test_session(session_id.clone(), session)
+        .await
+        .map_err(|err| err.message)?;
+    let baseline = Arc::strong_count(&server.state);
+    let (mut client, reader) = tokio::io::duplex(8192);
+    // Stdout stays full, so the prompt blocks on its reply and ignores the
+    // connection token until the drain deadline aborts its consumer.
+    let (out, _unread) = mpsc::channel(1);
+    out.try_send(Value::Null)?;
+    let rpc = OutboundClientRpc::new(out.clone());
+    let dispatching = Arc::clone(&server);
+    let dispatch = tokio::spawn(async move {
+        dispatching
+            .dispatch_connection(BufReader::new(reader), &out, &rpc)
+            .await;
+        // No other task runs on this runtime before the count is read.
+        Arc::strong_count(&dispatching.state)
+    });
+    send(&mut client, json!({"jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+        "params": {"sessionId": session_id.as_str(), "prompt": [{"type": "text", "text": "/nexus-unknown"}]}})).await?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while server.state.prompt_task_peak.load(Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    client.shutdown().await?;
+    // One deadline for the consumers and one for aborted prompt tasks.
+    let remaining = tokio::time::timeout(3 * DISPATCH_DRAIN_TIMEOUT, dispatch).await??;
+    assert_eq!(remaining, baseline);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_gate_and_recorder_read_the_session_while_its_queue_is_full() -> TestResult<()> {
+    use crate::mcp_bridge::AcpMcpGate;
+    use kat0_nexus_core::traits::McpSessionIdentity;
+    use kat0_nexus_mcp::{McpApprovalOutcome, McpApprovalRequest, McpCallGate, ToolEventRecorder};
+
+    let server = make_server().await?;
+    let temp = tempfile::tempdir()?;
+    let root = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let (out, mut out_rx) = mpsc::channel(8);
+    let rpc = Arc::new(OutboundClientRpc::new(out.clone()));
+    let services = server
+        .start_connection_services(&out, Arc::clone(&rpc))
+        .await;
+    server.state.set_services(services);
+    let session_id = SessionId::new("gate-full-queue")?;
+    let turn_id = TurnId::new("turn-1")?;
+    let runtime_id = RuntimeId::new("codex")?;
+    let mut session = LogicalSessionState::new(
+        root.clone(),
+        SessionSelection::initial(&Default::default(), "codex", false),
+        false,
+        &server.state.cancellation,
+    );
+    session.lifecycle = TurnLifecycle::Running {
+        turn_id: turn_id.clone(),
+    };
+    session.active_turn = Some(ActiveTurn {
+        model_id: "model".to_owned(),
+        runtime_id: runtime_id.clone(),
+        native_session: NativeSessionHandle {
+            runtime_id,
+            native_session_id: "native".to_owned(),
+        },
+        cancelled: CancellationToken::new(),
+    });
+    server
+        .state
+        .register_test_session(session_id.clone(), session)
+        .await
+        .map_err(|err| err.message)?;
+
+    // No consumer drains this session queue.
+    let (global, _global_rx) = mpsc::channel(1);
+    let config = |n: usize| {
+        (
+            json!(n),
+            "session/set_config_option".to_owned(),
+            json!({"sessionId": session_id.as_str()}),
+        )
+    };
+    for n in 0..SESSION_QUEUE_CAPACITY {
+        let (id, method, params) = config(n);
+        assert!(server.route_request(&global, &out, id, method, params));
+    }
+    assert!(out_rx.try_recv().is_err());
+    let (id, method, params) = config(SESSION_QUEUE_CAPACITY);
+    assert!(server.route_request(&global, &out, id, method, params));
+    assert_eq!(out_rx.try_recv()?["error"]["code"], ERR_SERVER_BUSY);
+
+    let authority = server
+        .state
+        .permission_manager()
+        .ok_or("missing permission manager")?
+        .authority();
+    let identity = McpSessionIdentity {
+        session_id: session_id.clone(),
+        workspace_root: root.clone(),
+    };
+    let resolved = tokio::time::timeout(
+        Duration::from_secs(2),
+        authority.resolve_turn(Some(&identity)),
+    )
+    .await??
+    .ok_or("missing active turn")?;
+    assert_eq!(resolved.context.turn_id, turn_id);
+
+    let gate = AcpMcpGate::new(Arc::clone(&rpc), Arc::downgrade(&server.state), authority);
+    let _attempt = rpc.permissions.begin_attempt(&session_id);
+    let prepare = gate.prepare_approval(McpApprovalRequest {
+        server_name: "local-srv".to_owned(),
+        tool_name: "inspect".to_owned(),
+        description: None,
+        redacted_arguments: "{}".to_owned(),
+        workspace_root: Some(root),
+        turn: Some(resolved.context),
+    });
+    let reply = async {
+        let frame = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await?
+            .ok_or("missing permission request")?;
+        assert_eq!(frame["method"], "session/request_permission");
+        rpc.resolve_response(
+            frame["id"].clone(),
+            Some(json!({"outcome": {"outcome": "cancelled"}})),
+            None,
+        );
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (prepared, replied) = tokio::join!(prepare, reply);
+    replied?;
+    assert_eq!(prepared?.0, McpApprovalOutcome::Deny);
     Ok(())
 }

@@ -384,12 +384,10 @@ pub(super) async fn handle_session_new(
     let notice_cwd = cwd.clone();
 
     {
-        let mut sessions = state.sessions.lock().await;
         let mut session_state =
             LogicalSessionState::new(cwd, selection, false, &state.cancellation);
         session_state.additional_roots = root_set.additional().to_vec();
-        reservation.publish(&session_state.cancellation);
-        sessions.insert(session_id.clone(), session_state);
+        reservation.publish(|| session_state, |_| ())?;
     }
 
     let mut post_notifs =
@@ -541,36 +539,38 @@ pub(super) async fn handle_session_load(
 
     let negotiated_caps = *state.client_capabilities.read().await;
     let (config_options, active_model, notice_cwd) = {
-        let mut sessions = state.sessions.lock().await;
-        let entry = sessions.entry(session_id.clone()).or_insert_with(|| {
-            LogicalSessionState::new(
-                cwd.clone(),
-                SessionSelection::initial(
-                    &catalog,
-                    &state.config.orchestrator.default_agent,
-                    state.config.context.compression.is_active(),
-                ),
-                has_existing_title,
-                &state.cancellation,
-            )
-        });
-        let notice_cwd = cwd.clone();
-        entry.cwd = cwd;
-        entry.additional_roots = root_set.additional().to_vec();
-        reservation.publish(&entry.cancellation);
-        for (handle, status) in persisted_runtime_sessions {
-            if status == RuntimeSessionStatus::Active {
-                entry
-                    .native_sessions
-                    .entry(handle.runtime_id.clone())
-                    .or_insert(handle);
-            }
-        }
-        (
-            build_config_options_json(&catalog, &entry.selection, negotiated_caps),
-            entry.selection.model.clone(),
-            notice_cwd,
-        )
+        reservation.publish(
+            || {
+                LogicalSessionState::new(
+                    cwd.clone(),
+                    SessionSelection::initial(
+                        &catalog,
+                        &state.config.orchestrator.default_agent,
+                        state.config.context.compression.is_active(),
+                    ),
+                    has_existing_title,
+                    &state.cancellation,
+                )
+            },
+            |entry| {
+                let notice_cwd = cwd.clone();
+                entry.cwd = cwd.clone();
+                entry.additional_roots = root_set.additional().to_vec();
+                for (handle, status) in persisted_runtime_sessions {
+                    if status == RuntimeSessionStatus::Active {
+                        entry
+                            .native_sessions
+                            .entry(handle.runtime_id.clone())
+                            .or_insert(handle);
+                    }
+                }
+                (
+                    build_config_options_json(&catalog, &entry.selection, negotiated_caps),
+                    entry.selection.model.clone(),
+                    notice_cwd,
+                )
+            },
+        )?
     };
 
     emit_latest_real_usage_if_known(state, out_tx, &session_id, active_model.as_ref()).await;

@@ -13,9 +13,9 @@ use std::time::Duration;
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
 use kat0_nexus_store::RevocationDelta;
-use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::authority::PermissionAuthority;
 
@@ -245,51 +245,62 @@ fn lexical_target(
 /// background task retains a store handle or queries a closing worker (O-16).
 /// Dropping the handle without [`Self::shutdown`] aborts the task.
 pub(crate) struct RevocationWatcher {
-    stop_tx: watch::Sender<bool>,
+    cancellation: CancellationToken,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl RevocationWatcher {
     /// Spawns the connection-scoped revocation watcher for `authority`.
     #[must_use]
-    pub(crate) fn spawn(authority: Arc<PermissionAuthority>) -> Self {
-        let (stop_tx, mut stop_rx) = watch::channel(false);
+    pub(crate) fn spawn(
+        authority: Arc<PermissionAuthority>,
+        connection: &CancellationToken,
+    ) -> Self {
+        let cancellation = connection.child_token();
+        let stop = cancellation.clone();
         let notify = authority.pending_notify();
         let handle = tokio::spawn(async move {
-            let mut last_warning: Option<Instant> = None;
-            while !*stop_rx.borrow() {
-                if authority.total_pending_count() == 0 {
-                    tokio::select! {
-                        biased;
-                        _ = stop_rx.changed() => break,
-                        () = notify.notified() => {}
+            let poll = async {
+                let mut last_warning: Option<Instant> = None;
+                loop {
+                    if authority.total_pending_count() == 0 {
+                        notify.notified().await;
+                        continue;
                     }
-                    continue;
-                }
-                tokio::select! {
-                    biased;
-                    _ = stop_rx.changed() => break,
-                    () = tokio::time::sleep(PENDING_REVOCATION_POLL_INTERVAL) => {
-                        if let Err(error) = authority.refresh_revocations(None).await {
-                            let now = Instant::now();
-                            if last_warning.is_none_or(|at| {
-                                now.saturating_duration_since(at) >= WATCHER_WARN_INTERVAL
-                            }) {
-                                last_warning = Some(now);
-                                tracing::warn!(
-                                    error = %authority.redact(&error.to_string()),
-                                    "pending-ticket revocation refresh failed"
-                                );
-                            }
+                    tokio::time::sleep(PENDING_REVOCATION_POLL_INTERVAL).await;
+                    if let Err(error) = authority.refresh_revocations(None).await {
+                        let now = Instant::now();
+                        if last_warning.is_none_or(|at| {
+                            now.saturating_duration_since(at) >= WATCHER_WARN_INTERVAL
+                        }) {
+                            last_warning = Some(now);
+                            tracing::warn!(
+                                error = %authority.redact(&error.to_string()),
+                                "pending-ticket revocation refresh failed"
+                            );
                         }
                     }
                 }
+            };
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => {}
+                () = poll => {}
             }
         });
         Self {
-            stop_tx,
+            cancellation,
             handle: Mutex::new(Some(handle)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_finished(&self) -> bool {
+        self.handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished)
     }
 
     fn take_handle(&self) -> Option<JoinHandle<()>> {
@@ -302,7 +313,7 @@ impl RevocationWatcher {
     /// Signals the watcher to stop and waits up to `timeout` for clean exit,
     /// aborting it on timeout.
     pub(crate) async fn shutdown(&self, timeout: Duration) {
-        let _ = self.stop_tx.send_replace(true);
+        self.cancellation.cancel();
         let Some(mut handle) = self.take_handle() else {
             return;
         };
@@ -315,7 +326,7 @@ impl RevocationWatcher {
 
 impl Drop for RevocationWatcher {
     fn drop(&mut self) {
-        let _ = self.stop_tx.send_replace(true);
+        self.cancellation.cancel();
         if let Some(handle) = self.take_handle() {
             handle.abort();
         }

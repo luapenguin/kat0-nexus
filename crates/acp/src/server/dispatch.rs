@@ -37,7 +37,8 @@ use session_queue::{SessionDispatcher, send_response};
 
 const REQUEST_QUEUE_CAPACITY: usize = 32;
 const SESSION_QUEUE_CAPACITY: usize = 8;
-const MAX_PROMPT_TASKS: usize = 128;
+const MAX_PROMPT_PERMITS: u32 = 128;
+const MAX_PROMPT_TASKS: usize = MAX_PROMPT_PERMITS as usize;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 const DISPATCH_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const ERR_SERVER_BUSY: i64 = -32000;
@@ -90,6 +91,19 @@ impl AcpServer {
             tracing::debug!("ACP dispatch drain exceeded its deadline");
         }
         queues.shutdown().await;
+        // An aborted consumer drops its prompt JoinSet and requests abort of all
+        // its turns. Wait, within a bound, for those futures to be dropped
+        // before store shutdown.
+        if tokio::time::timeout(
+            DISPATCH_DRAIN_TIMEOUT,
+            dispatcher.prompt_slots.acquire_many(MAX_PROMPT_PERMITS),
+        )
+        .await
+        .is_err()
+        {
+            tracing::debug!("ACP prompt tasks exceeded their drain deadline");
+        }
+        self.state.session_registry.clear();
     }
 
     async fn read_requests<R: AsyncBufRead + Unpin>(

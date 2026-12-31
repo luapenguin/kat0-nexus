@@ -164,7 +164,6 @@ pub(crate) struct ServerState {
     pub(crate) redactor: SharedRedactor,
     pub(super) catalog: CatalogCoordinator,
     pub(crate) cancellation: CancellationToken,
-    pub(crate) sessions: Mutex<HashMap<SessionId, LogicalSessionState>>,
     pub(crate) session_registry: super::SessionRegistry,
     pub(super) revocation: Mutex<()>,
     #[cfg(test)]
@@ -211,7 +210,6 @@ impl ServerState {
             redactor,
             catalog: CatalogCoordinator::default(),
             cancellation: CancellationToken::new(),
-            sessions: Mutex::new(HashMap::new()),
             session_registry: super::SessionRegistry::default(),
             revocation: Mutex::new(()),
             #[cfg(test)]
@@ -230,15 +228,13 @@ impl ServerState {
     }
 
     #[cfg(test)]
-    pub(super) async fn register_test_session(
+    pub(crate) async fn register_test_session(
         &self,
         id: SessionId,
         session: LogicalSessionState,
     ) -> Result<(), kat0_nexus_core::jsonrpc::JsonRpcError> {
         let mut reservation = self.session_registry.reserve(&id).await?;
-        reservation.publish(&session.cancellation);
-        self.sessions.lock().await.insert(id, session);
-        Ok(())
+        reservation.publish(|| session, |_| ())
     }
 
     pub(crate) fn set_services(&self, services: Arc<Services>) {

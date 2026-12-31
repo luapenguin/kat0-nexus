@@ -362,21 +362,20 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                 .authority
                 .server_state()
                 .ok_or_else(elicitation_cancelled)?;
-            let cancellation = {
-                let sessions = state.sessions.lock().await;
-                let session = sessions
-                    .get(&session_id)
-                    .ok_or_else(elicitation_cancelled)?;
-                let active = session
-                    .active_turn
-                    .as_ref()
-                    .filter(|active| {
-                        matches!(session.lifecycle, TurnLifecycle::Running { .. })
-                            && active.runtime_id == runtime_id
-                    })
-                    .ok_or_else(elicitation_cancelled)?;
-                active.cancelled.child_token()
-            };
+            let cancellation = state
+                .session_registry
+                .with_session(&session_id, |session| {
+                    session
+                        .active_turn
+                        .as_ref()
+                        .filter(|active| {
+                            matches!(session.lifecycle, TurnLifecycle::Running { .. })
+                                && active.runtime_id == runtime_id
+                        })
+                        .map(|active| active.cancelled.child_token())
+                })
+                .flatten()
+                .ok_or_else(elicitation_cancelled)?;
             self.elicitation_broker
                 .create_elicitation(&session_id, params, cancellation)
                 .await
