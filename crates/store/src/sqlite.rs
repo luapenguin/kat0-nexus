@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::session::PayloadBlob;
 use kat0_nexus_core::traits::NewSessionEvent;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 
 use crate::migrations::apply_migrations;
 
@@ -41,6 +41,9 @@ pub struct StoreHealth {
     pub schema_version: u32,
     /// Whether on-disk permissions are restricted to the owner (always `true` in memory).
     pub permissions_restricted: bool,
+    /// Read-only WAL connections serving FTS5 searches. `0` means searches run
+    /// on the writer connection.
+    pub fts_readers: usize,
 }
 
 /// Thread-safe handle to the local SQLite database (internal to `kat0-nexus-store`;
@@ -106,6 +109,36 @@ impl SqliteStore {
         let store = Self::initialize(conn, Some(path.to_path_buf()), true)?;
         restrict_db_files(path)?;
         Ok(store)
+    }
+
+    /// Opens a read-only WAL connection without applying migrations or writing pragmas to disk.
+    pub(crate) fn open_read_only_wal(path: &Path) -> Result<Self, CoreError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|err| CoreError::storage("failed to open read-only sqlite db", err))?;
+        conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
+            .map_err(|err| CoreError::storage("failed to set reader busy_timeout", err))?;
+        conn.execute_batch(
+            "PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY;",
+        )
+        .map_err(|err| CoreError::storage("failed to configure read-only sqlite db", err))?;
+        let journal: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .map_err(|err| CoreError::storage("failed to verify reader WAL mode", err))?;
+        if journal != "wal" {
+            return Err(CoreError::Storage(
+                "read-only sqlite db is not in WAL mode".into(),
+            ));
+        }
+        Ok(Self {
+            conn: Mutex::new(conn),
+            retrieval_boosts: true,
+            path: Some(path.to_path_buf()),
+        })
     }
 
     /// Opens an in-memory SQLite database for deterministic unit tests.
@@ -213,6 +246,7 @@ impl SqliteStore {
             fts5_ready,
             schema_version,
             permissions_restricted,
+            fts_readers: 0,
         })
     }
 }
@@ -301,6 +335,82 @@ fn is_file_owner_only(_path: &Path) -> Result<bool, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wal_reader_refuses_writes_and_releases_its_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rusqlite::ErrorCode;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("wal-reader.db");
+        let writer = SqliteStore::open(&path)?;
+        let reader = SqliteStore::open_read_only_wal(&path)?;
+        {
+            let conn = reader.lock_conn()?;
+            let query_only: bool = conn.pragma_query_value(None, "query_only", |row| row.get(0))?;
+            assert!(query_only);
+            assert!(conn.is_readonly("main")?);
+            let error = conn.execute("CREATE TABLE forbidden_write (id INTEGER)", []);
+            assert_eq!(
+                error.err().and_then(|err| err.sqlite_error_code()),
+                Some(ErrorCode::ReadOnly)
+            );
+        }
+
+        reader.search_events_fts_snapshot(
+            &kat0_nexus_core::session::SessionId::new("checkpoint-probe")?,
+            "event",
+            5,
+            None,
+        )?;
+        let busy: u32 =
+            writer
+                .lock_conn()?
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        assert_eq!(busy, 0);
+        assert!(writer.health_check()?.permissions_restricted);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in ["wal-reader.db", "wal-reader.db-wal", "wal-reader.db-shm"] {
+                let file = dir.path().join(name);
+                assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o600);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wal_reader_rejects_databases_outside_wal_mode() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("rollback.db");
+        {
+            let conn = Connection::open(&path)?;
+            let mode: String =
+                conn.pragma_update_and_check(None, "journal_mode", "DELETE", |row| row.get(0))?;
+            assert_eq!(mode, "delete");
+            conn.execute_batch("CREATE TABLE probe (id INTEGER);")?;
+        }
+        assert!(matches!(
+            SqliteStore::open_read_only_wal(&path),
+            Err(CoreError::Storage(message)) if message.contains("WAL")
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wal_reader_refuses_symlinked_paths() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let target = root.join("target.db");
+        let link = root.join("link.db");
+        let _writer = SqliteStore::open(&target)?;
+        std::os::unix::fs::symlink(&target, &link)?;
+        assert!(SqliteStore::open_read_only_wal(&target).is_ok());
+        assert!(SqliteStore::open_read_only_wal(&link).is_err());
+        Ok(())
+    }
 
     #[test]
     fn file_backed_connections_apply_wal_and_safety_pragmas()

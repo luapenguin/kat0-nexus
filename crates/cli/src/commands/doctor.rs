@@ -212,10 +212,11 @@ fn print_store_health(db_path: &Path, health: &StoreHealth) {
         "unrestricted-warn"
     };
     println!(
-        "[ok]   store:  {} (journal={}, fts5={}, schema=v{}, perms={perms})",
+        "[ok]   store:  {} (journal={}, fts5={}, fts_readers={}, schema=v{}, perms={perms})",
         db_path.display(),
         health.journal_mode,
         health.fts5_ready,
+        health.fts_readers,
         health.schema_version,
     );
 }

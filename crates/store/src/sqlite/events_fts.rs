@@ -75,6 +75,35 @@ impl SqliteStore {
         limit: usize,
         max_event_id: Option<EventId>,
     ) -> Result<Vec<SessionEvent>, CoreError> {
+        self.search_events_on(&*self.lock_conn()?, session_id, query, limit, max_event_id)
+    }
+
+    /// Keeps the FTS candidate queries on one snapshot on a read-only worker.
+    pub(crate) fn search_events_fts_snapshot(
+        &self,
+        session_id: &SessionId,
+        query: &str,
+        limit: usize,
+        max_event_id: Option<EventId>,
+    ) -> Result<Vec<SessionEvent>, CoreError> {
+        let mut conn = self.lock_conn()?;
+        let read = conn
+            .transaction()
+            .map_err(|err| CoreError::storage("failed to begin FTS read snapshot", err))?;
+        let matches = self.search_events_on(&read, session_id, query, limit, max_event_id)?;
+        read.commit()
+            .map_err(|err| CoreError::storage("failed to close FTS read snapshot", err))?;
+        Ok(matches)
+    }
+
+    fn search_events_on(
+        &self,
+        conn: &Connection,
+        session_id: &SessionId,
+        query: &str,
+        limit: usize,
+        max_event_id: Option<EventId>,
+    ) -> Result<Vec<SessionEvent>, CoreError> {
         let Some((strict_query, broad_query)) = build_fts5_queries(query) else {
             return Ok(Vec::new());
         };
@@ -82,7 +111,6 @@ impl SqliteStore {
             return Ok(Vec::new());
         }
 
-        let conn = self.lock_conn()?;
         let candidate_cap = i64::try_from(limit.saturating_mul(4).clamp(10, 40))
             .map_err(|_| CoreError::Storage("search limit overflow".to_owned()))?;
         let max_id_bound = match max_event_id {
@@ -112,7 +140,7 @@ impl SqliteStore {
 
         if let Some(strict) = &strict_query {
             collect_fts5_candidates(
-                &conn,
+                conn,
                 &Fts5CandidateQuery {
                     session_id,
                     fts_match: strict,
@@ -126,7 +154,7 @@ impl SqliteStore {
         }
 
         collect_fts5_candidates(
-            &conn,
+            conn,
             &Fts5CandidateQuery {
                 session_id,
                 fts_match: &broad_query,

@@ -4,6 +4,11 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+### Changed
+
+- File-backed SQLite stores serve FTS5 searches through up to four read-only WAL connections with bounded queues, sending each search to the least busy connection. This reduces the time search bursts hold up event writes. Stores that cannot open a reader, such as a database reached through a symlink, keep searching on the writer connection.
+- `kat0-nexus doctor` reports how many FTS5 readers are active (`fts_readers`), and `StoreHealth` gains the matching public field.
+
 ## [0.7.0] - 2026-12-30
 
 ### Changed

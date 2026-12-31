@@ -1,0 +1,117 @@
+--- a/crates/acp/tests/e5_measure.rs
++++ b/crates/acp/tests/e5_measure.rs
+@@ -14,7 +14,7 @@ use kat0_nexus_core::config::NexusConfig;
+ use kat0_nexus_core::redaction::SecretRedactor;
+ use kat0_nexus_core::session::{Criticality, EventKind, RuntimeId, SessionId, TurnId};
+ use kat0_nexus_core::traits::NewSessionEvent;
+-use kat0_nexus_store::{AsyncSqliteStore, take_e5_worker_wait};
++use kat0_nexus_store::{AsyncSqliteStore, take_e5_worker_wait, take_e5_reader_wait};
+ use serde_json::{Value, json};
+ use support::fake_acp_client::TestResult;
+ use support::mock_runtime::{MockRuntimeAdapter, build_test_server};
+@@ -142,6 +142,7 @@ async fn measure_e5() -> TestResult<()> {
+         }
+     }
+     take_e5_worker_wait();
++    take_e5_reader_wait();
+     samples.lock().unwrap_or_else(PoisonError::into_inner).clear();
+     let start = Instant::now();
+     let mut interval = tokio::time::interval(Duration::from_secs(1));
+@@ -213,13 +214,15 @@ async fn measure_e5() -> TestResult<()> {
+     // Include the quiet tail of the last wave in the measurement window.
+     tokio::time::sleep_until(start+Duration::from_secs(seconds)).await;
+     let worker = take_e5_worker_wait();
++    let readers = take_e5_reader_wait();
++    assert!(!readers.is_empty());
+     let samples = samples.lock().unwrap_or_else(PoisonError::into_inner);
+     let cpu = samples.values().flatten().copied().collect::<Vec<_>>();
+     assert!(!worker.is_empty());
+     assert!(!cpu.is_empty());
+     assert_eq!(turns, seconds as usize * SESSIONS);
+     println!("E5_RESULT {}",json!({"capacity":cache,"turns":turns,"seconds":start.elapsed().as_secs_f64(),
+-        "queue":percentiles(&worker),"cpu":percentiles(&cpu),"prompts":percentiles(&prompts),
++        "queue":percentiles(&worker),"reader_queue":percentiles(&readers),"cpu":percentiles(&cpu),"prompts":percentiles(&prompts),
+         "cpu_sites":samples.iter().map(|(k,v)|(k,percentiles(v))).collect::<BTreeMap<_,_>>(),
+         "reads":read.iter().map(|(k,v)|(k,percentiles(v))).collect::<BTreeMap<_,_>>()
+     }));
+--- a/crates/store/src/async_store.rs
++++ b/crates/store/src/async_store.rs
+@@ -1192,3 +1192,6 @@ mod tests {
+         Ok(())
+     }
+ }
++
++#[doc(hidden)]
++pub use worker::{take_e5_worker_wait, take_e5_reader_wait};
+--- a/crates/store/src/async_store/worker.rs
++++ b/crates/store/src/async_store/worker.rs
+@@ -10,6 +10,19 @@ use tokio::sync::{mpsc, oneshot, watch};
+ 
+ use crate::sqlite::SqliteStore;
+ 
++static E5_WRITER_WAIT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
++static E5_READER_WAIT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
++
++/// Takes writer queue times for the temporary E5 experiment.
++pub fn take_e5_worker_wait() -> Vec<u64> {
++    std::mem::take(&mut *E5_WRITER_WAIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
++}
++
++/// Takes reader queue times for the temporary E5 experiment.
++pub fn take_e5_reader_wait() -> Vec<u64> {
++    std::mem::take(&mut *E5_READER_WAIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
++}
++
+ type StoreJob = Box<dyn FnOnce(&SqliteStore) + Send + 'static>;
+ 
+ enum WorkerMessage {
+@@ -37,7 +50,7 @@ pub(super) enum Source {
+ #[derive(Clone)]
+ pub(super) struct SqliteWorker {
+     tx: mpsc::Sender<WorkerMessage>,
+-    shutdown: Arc<WorkerShutdown>,
++    shutdown: Arc<WorkerShutdown>,    read_only: bool,
+ }
+ 
+ impl SqliteWorker {
+@@ -101,6 +114,7 @@ impl SqliteWorker {
+ 
+         Ok(Self {
+             tx,
++            read_only,
+             shutdown: Arc::new(WorkerShutdown {
+                 permit: Mutex::new(Some(shutdown_permit)),
+                 completed,
+@@ -155,9 +169,6 @@ impl SqliteWorker {
+         }
+         let permit = self.tx.reserve().await.map_err(|_| closed())?;
+         let (reply_tx, reply_rx) = oneshot::channel();
+-        let job: StoreJob = Box::new(move |store| {
+-            let _ = reply_tx.send(op(store));
+-        });
+         {
+             // Serialize enqueueing with the shutdown marker. Reserving space
+             // above does not count as accepting the operation.
+@@ -165,6 +176,13 @@ impl SqliteWorker {
+             if admission.is_none() {
+                 return Err(closed());
+             }
++            let queued = std::time::Instant::now();
++            let recorder = if self.read_only { &E5_READER_WAIT } else { &E5_WRITER_WAIT };
++            let job: StoreJob = Box::new(move |store| {
++                let wait = queued.elapsed().as_nanos() as u64;
++                recorder.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(wait);
++                let _ = reply_tx.send(op(store));
++            });
+             permit.send(WorkerMessage::Run(job));
+         }
+         reply_rx
+--- a/crates/store/src/lib.rs
++++ b/crates/store/src/lib.rs
+@@ -40,3 +40,6 @@ pub fn with_bm25_benchmark_store<T>(
+     let store = sqlite::SqliteStore::open_bm25_benchmark()?;
+     f(&store)
+ }
++
++#[doc(hidden)]
++pub use async_store::{take_e5_worker_wait, take_e5_reader_wait};
