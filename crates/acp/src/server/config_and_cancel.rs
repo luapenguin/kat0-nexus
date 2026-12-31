@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::{
     CurrentModeUpdate, SessionId as AcpSessionId, SessionNotification, SessionUpdate,
@@ -341,31 +341,10 @@ async fn cancel_native_handles(
     }
 }
 
-/// Cancels prompts read for `targets` but not yet registered in their session.
-///
-/// Callers hold the sessions lock, so a prompt read concurrently is either
-/// already listed here or will observe the post-cancellation session state.
-fn cancel_pending_prompts(state: &ServerState, targets: &[SessionId]) {
-    let mut pending = state
-        .pending_prompts
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    pending.retain(|(id, token)| {
-        let Some(token) = token.upgrade() else {
-            return false;
-        };
-        if targets.contains(id) {
-            token.cancel();
-            return false;
-        }
-        true
-    });
-}
-
 pub(super) async fn cancel_session(state: &ServerState, target_ids: &[SessionId]) {
     let active_handles: Vec<(SessionId, RuntimeId, NativeSessionHandle)> = {
         let mut sessions = state.sessions.lock().await;
-        cancel_pending_prompts(state, target_ids);
+        state.session_registry.cancel_pending(target_ids);
         let mut handles = Vec::new();
         for sid in target_ids {
             if let Some(manager) = state.permission_manager() {
@@ -439,7 +418,7 @@ pub(super) async fn revoke_workspace_hot(
             })
             .collect();
         let sids: Vec<_> = affected_ids.into_iter().collect();
-        cancel_pending_prompts(state, &sids);
+        state.session_registry.cancel_pending(&sids);
         let mut handles = Vec::new();
         for sid in &sids {
             if let Some(session) = sessions.get_mut(sid) {

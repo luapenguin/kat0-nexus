@@ -809,6 +809,20 @@ impl AsyncSqliteStore {
         .await
     }
 
+    /// Creates a subagent and its parent link in one SQLite statement.
+    pub async fn create_subagent_session(
+        &self,
+        session_id: SessionId,
+        parent_id: SessionId,
+        workspace_root: CanonicalWorkspaceRoot,
+        created_at_ms: i64,
+    ) -> Result<(), CoreError> {
+        self.run(move |store| {
+            store.create_subagent_session(&session_id, &parent_id, &workspace_root, created_at_ms)
+        })
+        .await
+    }
+
     /// Links `child_session_id` to `parent_session_id` via `sessions.parent_session_id`.
     pub async fn set_session_parent(
         &self,

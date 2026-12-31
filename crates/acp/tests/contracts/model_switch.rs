@@ -30,7 +30,7 @@ use crate::support::fake_acp_client::{
 use crate::support::mock_runtime::{
     build_multi_runtime_adapters, build_test_server, extract_config_value,
 };
-use crate::support::wire::{read_until_response_id, send_json};
+use crate::support::wire::{read_json, read_until_response_id, send_json};
 
 #[tokio::test]
 async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_model_id_and_fails_closed()
@@ -1173,7 +1173,7 @@ async fn native_mode_selector_syncs_switches_across_runtimes_supports_set_mode_a
         "permissive native `auto` mode must never weaken WorkspacePermissionManager"
     );
 
-    // Pipelined session creation and mode change must finish before the next prompt.
+    // Global session creation can respond independently of the mode change and prompt.
     send_json(
         &mut client_to_srv,
         &json!({"jsonrpc": "2.0", "id": 40, "method": "session/new",
@@ -1197,12 +1197,31 @@ async fn native_mode_selector_syncs_switches_across_runtimes_supports_set_mode_a
                 "prompt": [{"type": "text", "text": "Run turn under plan mode"}] }}),
     )
     .await?;
-    let (new_session, before_new) = read_until_response_id(&mut client_reader, 40).await?;
-    assert!(new_session["result"]["sessionId"].is_string());
-    assert!(before_new.iter().all(|frame| frame.get("id").is_none()));
-    let (set_mode_resp, set_mode_notifs) = read_until_response_id(&mut client_reader, 4).await?;
-    assert!(set_mode_resp.get("error").is_none());
-    assert!(set_mode_notifs.iter().any(|n| {
+    let mut new_session = None;
+    let mut set_mode_resp = None;
+    let mut plan_reply = None;
+    let mut updates = Vec::new();
+    while new_session.is_none() || set_mode_resp.is_none() || plan_reply.is_none() {
+        let frame = read_json(&mut client_reader).await?;
+        match frame["id"].as_i64() {
+            Some(40) if new_session.is_none() => new_session = Some(frame),
+            Some(4) if set_mode_resp.is_none() => set_mode_resp = Some(frame),
+            Some(41) if plan_reply.is_none() => {
+                assert!(set_mode_resp.is_some(), "prompt overtook the mode change");
+                plan_reply = Some(frame);
+            }
+            None if frame.get("method").is_some() => updates.push(frame),
+            _ => return Err(format!("unexpected response: {frame}").into()),
+        }
+    }
+    assert!(new_session.ok_or("missing session/new response")?["result"]["sessionId"].is_string());
+    assert!(
+        set_mode_resp
+            .ok_or("missing session/set_mode response")?
+            .get("error")
+            .is_none()
+    );
+    assert!(updates.iter().any(|n| {
         n["params"]["update"]["sessionUpdate"] == "config_option_update"
             && n["params"]["update"]["configOptions"]
                 .as_array()
@@ -1218,9 +1237,9 @@ async fn native_mode_selector_syncs_switches_across_runtimes_supports_set_mode_a
             .unwrap_or(false)
     );
 
-    let (plan_reply, plan_updates) = read_until_response_id(&mut client_reader, 41).await?;
+    let plan_reply = plan_reply.ok_or("missing session/prompt response")?;
     assert_eq!(plan_reply["result"]["stopReason"], "end_turn");
-    assert!(plan_updates.iter().any(|update| {
+    assert!(updates.iter().any(|update| {
         update["params"]["update"]["content"]["text"]
             .as_str()
             .is_some_and(|text| text.contains("mode: plan"))

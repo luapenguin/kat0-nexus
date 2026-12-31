@@ -20,6 +20,40 @@ use rusqlite::{OptionalExtension, params};
 
 use super::{SqliteStore, events, fork, tasks};
 
+impl SqliteStore {
+    pub(crate) fn create_subagent_session(
+        &self,
+        session_id: &SessionId,
+        parent_id: &SessionId,
+        workspace_root: &CanonicalWorkspaceRoot,
+        created_at_ms: i64,
+    ) -> Result<(), CoreError> {
+        let inserted = self
+            .lock_conn()?
+            .execute(
+                "INSERT INTO sessions (
+                session_id, workspace_root, created_at_ms, updated_at_ms, parent_session_id
+             )
+             SELECT ?1, ?2, ?3, ?3, session_id FROM sessions WHERE session_id = ?4",
+                params![
+                    session_id.as_str(),
+                    workspace_root.as_str(),
+                    created_at_ms,
+                    parent_id.as_str()
+                ],
+            )
+            .map_err(|err| {
+                CoreError::Storage(format!("failed to create subagent session: {err}"))
+            })?;
+        if inserted == 0 {
+            return Err(CoreError::Storage(
+                "subagent parent session does not exist".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 macro_rules! select_token_metrics {
     ($order:literal) => {
         concat!(
@@ -1148,6 +1182,41 @@ fn parse_token_metric_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subagent_session_is_created_only_under_an_existing_parent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = SqliteStore::open_in_memory()?;
+        let root = CanonicalWorkspaceRoot::new("/workspace")?;
+        let parent = SessionId::new("parent")?;
+        let child = SessionId::new("child")?;
+        store.ensure_session(&parent, Some(&root), 1)?;
+
+        store.create_subagent_session(&child, &parent, &root, 2)?;
+        assert_eq!(
+            store.list_child_sessions(&parent)?,
+            std::slice::from_ref(&child)
+        );
+        let summary = store.get_session_summary(&child)?.ok_or("missing child")?;
+        assert_eq!(summary.workspace_root, Some(root.clone()));
+        assert_eq!((summary.created_at_ms, summary.updated_at_ms), (2, 2));
+
+        let orphan = SessionId::new("orphan")?;
+        let missing = SessionId::new("missing-parent")?;
+        assert!(matches!(
+            store.create_subagent_session(&orphan, &missing, &root, 3),
+            Err(CoreError::Storage(_))
+        ));
+        assert!(store.get_session_summary(&orphan)?.is_none());
+        assert!(store.list_child_sessions(&missing)?.is_empty());
+        assert!(
+            store
+                .create_subagent_session(&child, &parent, &root, 4)
+                .is_err()
+        );
+        assert_eq!(store.list_sessions()?.len(), 2);
+        Ok(())
+    }
 
     #[test]
     fn session_summary_queries_use_indexes_without_temporary_sorting()

@@ -10,6 +10,9 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 - Cancelling or finishing an ACP turn now stops its in-flight broker tool calls and elicitations. Late elicitations, and elicitations that arrive outside the requesting runtime's running turn, are refused before reaching the client. Cancelling a single MCP call (`notifications/cancelled`) does not cancel its turn. The MCP bearer stays valid for the next turn and across runtime switches. Closing the session, disconnecting ACP, or revoking workspace access invalidates its MCP binding.
 
+- ACP queues session requests independently. A full queue returns JSON-RPC error `-32000` for that session while other sessions can continue. A session close follows earlier requests in that session's queue. Requests stay ordered within each session, but session creation and requests for different sessions are no longer ordered relative to each other.
+- Each ACP connection is limited to 512 open logical sessions, including subagents. Loading or resuming an already open session uses its existing slot. Opening another session at the limit returns `-32000`.
+
 ## [0.6.0] - 2026-12-30
 
 ### Added

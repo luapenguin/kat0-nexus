@@ -563,6 +563,7 @@ async fn late_elicitation_after_cancel_or_close_is_never_sent() -> TestResult {
             crate::session_lifecycle::handle_session_close(
                 state,
                 json!({"sessionId":session_id.as_str()}),
+                None,
             )
             .await
             .map_err(|e| e.message)?;
@@ -721,6 +722,7 @@ async fn session_cancel_keeps_the_mcp_bearer_and_close_revokes_it() -> TestResul
         crate::session_lifecycle::handle_session_close(
             state,
             json!({"sessionId":session_id.as_str()}),
+            None,
         )
         .await
         .map_err(|e| e.message)?;

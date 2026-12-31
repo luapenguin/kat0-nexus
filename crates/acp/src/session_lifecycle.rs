@@ -327,6 +327,7 @@ pub(crate) async fn handle_session_resume(
         );
     }
 
+    let mut reservation = state.session_registry.reserve(&session_id).await?;
     let Some(summary) = state
         .store
         .get_session_summary(session_id.clone())
@@ -370,6 +371,7 @@ pub(crate) async fn handle_session_resume(
         });
         entry.cwd = cwd;
         entry.additional_roots = root_set.additional().to_vec();
+        reservation.publish(&entry.cancellation);
         for (handle, status) in persisted_runtime_sessions {
             if status == RuntimeSessionStatus::Active {
                 entry
@@ -409,6 +411,7 @@ pub(crate) async fn handle_session_resume(
 pub(crate) async fn handle_session_close(
     state: &Arc<ServerState>,
     params: Value,
+    requested_by: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<Value, JsonRpcError> {
     let Some(raw_session_id) = params.get("sessionId").and_then(Value::as_str) else {
         return Err(JsonRpcError::new(
@@ -419,9 +422,19 @@ pub(crate) async fn handle_session_close(
     let session_id = SessionId::new(raw_session_id)
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
 
+    let tree = state.session_registry.subagent_lifecycle.lock().await;
+    if requested_by.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+        return Ok(json!({}));
+    }
     // Cascade close cleanly to any active descendant subagents first, then close `session_id`.
     let mut to_close = state.subagents.descendants_of(&session_id);
     to_close.push(session_id);
+
+    // Hold the retired slots until runtime and broker cleanup have finished.
+    let mut closing = Vec::with_capacity(to_close.len());
+    for id in &to_close {
+        closing.extend(state.session_registry.begin_close(id).await);
+    }
 
     let removed_sessions: Vec<(&SessionId, LogicalSessionState)> = {
         let mut sessions = state.sessions.lock().await;
@@ -435,6 +448,11 @@ pub(crate) async fn handle_session_close(
         out
     };
 
+    for sid in &to_close {
+        state.subagents.release_slot(sid);
+    }
+    drop(tree);
+
     if let Some(manager) = state.permission_manager() {
         for sid in &to_close {
             manager.cancel_session_permissions(sid);
@@ -444,8 +462,6 @@ pub(crate) async fn handle_session_close(
         closed.lifecycle.mark_cancelling();
         closed.queued_prompts.clear();
         if let Some(active) = closed.active_turn {
-            // A prompt read before its session existed hangs off the connection
-            // token, so closing the session must cancel the turn explicitly.
             active.cancelled.cancel();
             if let Some(adapter) = state.registry.adapter(&active.runtime_id) {
                 let _ = adapter.cancel_turn(sid, &active.native_session).await;
@@ -477,10 +493,6 @@ pub(crate) async fn handle_session_close(
             pending.remove(sid);
         }
     }
-    for sid in &to_close {
-        state.subagents.release_slot(sid);
-    }
-
     Ok(json!({}))
 }
 
@@ -569,6 +581,9 @@ pub(crate) async fn handle_session_fork(
     let new_session_id = SessionId::new(format!("nexus-s{seq}-{}-{nonce}", now_epoch_ms()))
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
+    let mut reservation = state.session_registry.reserve(&new_session_id).await?;
+    let fork_root_set = parse_additional_directories(&params, &target_cwd).await?;
+
     let copied_events = state
         .store
         .fork_session(
@@ -611,7 +626,6 @@ pub(crate) async fn handle_session_fork(
     };
     let config_options = build_config_options_json(&catalog, &initial_selection, negotiated_caps);
 
-    let fork_root_set = parse_additional_directories(&params, &target_cwd).await?;
     if let Some(perm_mgr) = state.permission_manager() {
         perm_mgr
             .register_session_roots(new_session_id.clone(), fork_root_set.clone())
@@ -627,6 +641,7 @@ pub(crate) async fn handle_session_fork(
             &state.cancellation,
         );
         forked_state.additional_roots = fork_root_set.additional().to_vec();
+        reservation.publish(&forked_state.cancellation);
         sessions.insert(new_session_id.clone(), forked_state);
     }
 

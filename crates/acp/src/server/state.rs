@@ -164,11 +164,11 @@ pub(crate) struct ServerState {
     pub(crate) redactor: SharedRedactor,
     pub(super) catalog: CatalogCoordinator,
     pub(crate) cancellation: CancellationToken,
-    /// Prompt tokens read but not yet registered in a session queue. A std
-    /// mutex: it is only held for short synchronous scans, never across await.
-    pub(super) pending_prompts:
-        std::sync::Mutex<Vec<(SessionId, std::sync::Weak<CancellationToken>)>>,
     pub(crate) sessions: Mutex<HashMap<SessionId, LogicalSessionState>>,
+    pub(crate) session_registry: super::SessionRegistry,
+    pub(super) revocation: Mutex<()>,
+    #[cfg(test)]
+    pub(super) prompt_task_peak: std::sync::atomic::AtomicUsize,
     services: StdRwLock<Option<Arc<Services>>>,
     pub(crate) subagents: SubagentManager,
     pub(crate) client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
@@ -211,8 +211,11 @@ impl ServerState {
             redactor,
             catalog: CatalogCoordinator::default(),
             cancellation: CancellationToken::new(),
-            pending_prompts: std::sync::Mutex::new(Vec::new()),
             sessions: Mutex::new(HashMap::new()),
+            session_registry: super::SessionRegistry::default(),
+            revocation: Mutex::new(()),
+            #[cfg(test)]
+            prompt_task_peak: std::sync::atomic::AtomicUsize::new(0),
             services: StdRwLock::new(None),
             subagents: SubagentManager::new(max_parallel_agents),
             client_capabilities: Arc::new(RwLock::new(NegotiatedClientCapabilities::default())),
@@ -224,6 +227,18 @@ impl ServerState {
             next_session_seq: AtomicU64::new(1),
             next_compaction_seq: AtomicU64::new(1),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn register_test_session(
+        &self,
+        id: SessionId,
+        session: LogicalSessionState,
+    ) -> Result<(), kat0_nexus_core::jsonrpc::JsonRpcError> {
+        let mut reservation = self.session_registry.reserve(&id).await?;
+        reservation.publish(&session.cancellation);
+        self.sessions.lock().await.insert(id, session);
+        Ok(())
     }
 
     pub(crate) fn set_services(&self, services: Arc<Services>) {

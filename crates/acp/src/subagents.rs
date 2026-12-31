@@ -135,6 +135,20 @@ impl SubagentManager {
     }
 }
 
+struct PendingSubagentSlot<'a> {
+    manager: &'a SubagentManager,
+    id: &'a SessionId,
+    published: bool,
+}
+
+impl Drop for PendingSubagentSlot<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            self.manager.release_slot(self.id);
+        }
+    }
+}
+
 /// Emits an ACP `subagent_update` notification on `parent_id` announcing or
 /// updating ownership, metadata, roots, and work state of `child_id`.
 pub(crate) fn build_subagent_update_notification(
@@ -237,6 +251,7 @@ pub(crate) async fn handle_subagent_spawn(
     let parent_id = SessionId::new(raw_parent_id)
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
 
+    let tree = state.session_registry.subagent_lifecycle.lock().await;
     let (parent_roots, parent_selection, parent_cancellation) = {
         let sessions = state.sessions.lock().await;
         let Some(parent) = sessions.get(&parent_id) else {
@@ -304,32 +319,27 @@ pub(crate) async fn handle_subagent_spawn(
     let child_id = SessionId::new(format!("nexus-sub{seq}-{}-{nonce}", now_epoch_ms()))
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
+    let mut reservation = state.session_registry.reserve(&child_id).await?;
     // Acquire bounded semaphore slot BEFORE mutating SQLite or memory.
     state
         .subagents
         .try_acquire_slot(child_id.clone(), parent_id.clone())?;
 
-    let created_ms = now_epoch_ms();
-    if let Err(err) = state
+    let mut slot = PendingSubagentSlot {
+        manager: &state.subagents,
+        id: &child_id,
+        published: false,
+    };
+    state
         .store
-        .ensure_session(
+        .create_subagent_session(
             child_id.clone(),
-            Some(child_roots.primary().clone()),
-            created_ms,
+            parent_id.clone(),
+            child_roots.primary().clone(),
+            now_epoch_ms(),
         )
         .await
-    {
-        state.subagents.release_slot(&child_id);
-        return Err(core_to_rpc(&err, &state.redactor));
-    }
-    if let Err(err) = state
-        .store
-        .set_session_parent(child_id.clone(), parent_id.clone())
-        .await
-    {
-        state.subagents.release_slot(&child_id);
-        return Err(core_to_rpc(&err, &state.redactor));
-    }
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
     if let Some(perm_mgr) = state.permission_manager() {
         perm_mgr
@@ -356,8 +366,12 @@ pub(crate) async fn handle_subagent_spawn(
         );
         child_state.additional_roots = child_roots.additional().to_vec();
         child_state.parent_session_id = Some(parent_id.clone());
+        reservation.publish(&child_state.cancellation);
         sessions.insert(child_id.clone(), child_state);
     }
+
+    slot.published = true;
+    drop(tree);
 
     // Per ACP Subagents RFD: emit `subagent_update` on the parent BEFORE any
     // notification referencing the child session ID.

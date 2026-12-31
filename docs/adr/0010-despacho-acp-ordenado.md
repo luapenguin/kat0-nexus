@@ -49,6 +49,17 @@ de sesión sin retener su mutex durante esperas. El cierre respeta la FIFO,
 recoge descendientes y es idempotente si el id ya salió. En EOF se detiene
 la admisión y se recogen todos los consumidores dentro del plazo de drenaje.
 
+### Implementación de E4, PR 3
+
+El lector enruta las peticiones según la tabla anterior. Cada cola de sesión
+usa el token de su sesión y los consumidores comparten el presupuesto de 128
+tareas de prompt. Un cierre retira la cola del enrutado y cancela su token.
+Si se vuelve a abrir ese identificador, el alta espera al drenaje del
+consumidor anterior. Las peticiones de una sesión sin cola publicada van a la
+cola global, que responde `unknown sessionId` (o `{}` a un cierre) y puede
+esperar a stdout sin detener al lector. Esta PR conserva el acceso existente al estado lógico.
+Su migración al estado por sesión del registro corresponde a la actividad 14.
+
 ### P-8 · B aceptada
 
 Hoy `SessionSlots` limita a 512 sesiones nativas por adaptador. En ACP se

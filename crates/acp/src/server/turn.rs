@@ -162,7 +162,7 @@ async fn execute_session_prompt(
         state,
         out_tx,
         session_id.clone(),
-        turn_id,
+        turn_id.clone(),
         reserved,
         PromptPayload {
             text: prompt_text,
@@ -173,7 +173,7 @@ async fn execute_session_prompt(
     )
     .await;
 
-    release_turn_slot(state, &session_id).await;
+    release_turn_slot(state, &session_id, &turn_id).await;
     emit_state_update(negotiated_caps, out_tx, &session_id, "idle").await;
     result
 }
@@ -715,7 +715,7 @@ mod tests {
         open_session().await;
         activate("antigravity", "third").await?;
         assert!(directory().await.is_some());
-        handle_session_close(state, serde_json::json!({"sessionId": sid.as_str()}))
+        handle_session_close(state, serde_json::json!({"sessionId": sid.as_str()}), None)
             .await
             .map_err(|err| err.message)?;
         assert_eq!(directory().await, None);
