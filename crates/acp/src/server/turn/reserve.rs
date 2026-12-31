@@ -4,8 +4,8 @@
 //! cancel-drain waiting and optional FIFO prompt queuing.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 use kat0_nexus_core::capabilities::TraceParent;
 use kat0_nexus_core::jsonrpc::{ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError};
@@ -46,6 +46,7 @@ fn is_idle(session: &LogicalSessionState) -> bool {
 fn claim_slot(
     session: &mut LogicalSessionState,
     turn_id: &TurnId,
+    cancelled: &CancellationToken,
 ) -> Result<ReservedTurnPlan, JsonRpcError> {
     let Some(model) = session.selection.model.clone() else {
         wake_next_prompt(session);
@@ -61,6 +62,7 @@ fn claim_slot(
                 JsonRpcError::new(ERR_INTERNAL, "invalid workspace roots")
             },
         )?;
+    session.reserved_cancellation = Some(cancelled.clone());
     session.lifecycle = TurnLifecycle::Running {
         turn_id: turn_id.clone(),
     };
@@ -144,22 +146,21 @@ pub(super) async fn reserve_turn_slot(
     session_id: &SessionId,
     turn_id: &TurnId,
     registered: oneshot::Sender<()>,
-    cancelled: Arc<AtomicBool>,
+    cancelled: Arc<CancellationToken>,
 ) -> Result<Option<ReservedTurnPlan>, JsonRpcError> {
     let (wait, deadline) = {
         let mut sessions = state.sessions.lock().await;
-        // Transfer cancellation from the dispatch queue to the session lifecycle
-        // while holding the same lock as the reader's session cancellation.
-        if cancelled.load(Ordering::Acquire) {
+        // Claim the slot only if the queued token is still live, under the
+        // same lock as the cancellation handlers.
+        if cancelled.is_cancelled() {
             return Ok(None);
         }
-        drop(cancelled);
         let session = sessions
             .get_mut(session_id)
             .ok_or_else(|| unknown_session(session_id))?;
         if is_idle(session) && session.queued_prompts.is_empty() {
             let _ = registered.send(());
-            return claim_slot(session, turn_id).map(Some);
+            return claim_slot(session, turn_id, &cancelled).map(Some);
         }
         let queued = enqueue_prompt(
             session,
@@ -171,23 +172,38 @@ pub(super) async fn reserve_turn_slot(
         queued
     };
 
-    let ready = tokio::time::timeout_at(deadline, wait).await;
+    let ready = tokio::select! {
+        biased;
+        () = cancelled.cancelled() => None,
+        ready = tokio::time::timeout_at(deadline, wait) => Some(ready),
+    };
     let mut sessions = state.sessions.lock().await;
+    if cancelled.is_cancelled() {
+        if let Some(session) = sessions.get_mut(session_id) {
+            session
+                .queued_prompts
+                .retain(|prompt| &prompt.turn_id != turn_id);
+            if is_idle(session) {
+                wake_next_prompt(session);
+            }
+        }
+        return Ok(None);
+    }
     let session = sessions
         .get_mut(session_id)
         .ok_or_else(|| unknown_session(session_id))?;
     match ready {
-        Ok(Ok(()))
+        Some(Ok(Ok(())))
             if session
                 .queued_prompts
                 .front()
                 .is_some_and(|head| &head.turn_id == turn_id) =>
         {
             session.queued_prompts.pop_front();
-            claim_slot(session, turn_id).map(Some)
+            claim_slot(session, turn_id, &cancelled).map(Some)
         }
-        Ok(_) => Err(unknown_session(session_id)),
-        Err(_) => {
+        Some(Ok(_)) => Err(unknown_session(session_id)),
+        Some(Err(_)) | None => {
             session
                 .queued_prompts
                 .retain(|prompt| &prompt.turn_id != turn_id);
@@ -208,6 +224,7 @@ pub(super) async fn release_turn_slot(state: &Arc<ServerState>, session_id: &Ses
     if let Some(session) = sessions.get_mut(session_id) {
         session.lifecycle = TurnLifecycle::Idle;
         session.active_turn = None;
+        session.reserved_cancellation = None;
         wake_next_prompt(session);
     }
 }
@@ -265,6 +282,7 @@ mod tests {
                 force_fresh_handoff: false,
             },
             false,
+            &state.cancellation,
         );
         session.lifecycle = TurnLifecycle::Running {
             turn_id: TurnId::new("initial")?,
@@ -290,7 +308,7 @@ mod tests {
                         &session_id,
                         &turn_id,
                         registered,
-                        Arc::new(AtomicBool::new(false))
+                        Arc::new(CancellationToken::new())
                     )
                     .await
                     .is_ok()

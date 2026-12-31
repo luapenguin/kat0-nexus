@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use agent_client_protocol::v1::schema::{
     CurrentModeUpdate, SessionId as AcpSessionId, SessionNotification, SessionUpdate,
@@ -347,9 +347,31 @@ async fn cancel_sessions_and_handles(
     }
 }
 
+/// Cancels prompts read for `targets` but not yet registered in their session.
+///
+/// Callers hold the sessions lock, so a prompt read concurrently is either
+/// already listed here or will observe the post-cancellation session state.
+fn cancel_pending_prompts(state: &ServerState, targets: &[SessionId]) {
+    let mut pending = state
+        .pending_prompts
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    pending.retain(|(id, token)| {
+        let Some(token) = token.upgrade() else {
+            return false;
+        };
+        if targets.contains(id) {
+            token.cancel();
+            return false;
+        }
+        true
+    });
+}
+
 pub(super) async fn cancel_session(state: &ServerState, target_ids: &[SessionId]) {
     let active_handles: Vec<(SessionId, RuntimeId, NativeSessionHandle)> = {
         let mut sessions = state.sessions.lock().await;
+        cancel_pending_prompts(state, target_ids);
         let mut handles = Vec::new();
         for sid in target_ids {
             if let Some(manager) = state.permission_manager() {
@@ -357,8 +379,12 @@ pub(super) async fn cancel_session(state: &ServerState, target_ids: &[SessionId]
             }
             if let Some(s) = sessions.get_mut(sid) {
                 s.lifecycle.mark_cancelling();
+                s.queued_prompts.clear();
+                if let Some(token) = &s.reserved_cancellation {
+                    token.cancel();
+                }
                 if let Some(t) = s.active_turn.as_ref() {
-                    t.cancelled.send_replace(true);
+                    t.cancelled.cancel();
                     handles.push((sid.clone(), t.runtime_id.clone(), t.native_session.clone()));
                 }
             }
@@ -419,6 +445,7 @@ pub(super) async fn revoke_workspace_hot(
             })
             .collect();
         let sids: Vec<_> = affected_ids.into_iter().collect();
+        cancel_pending_prompts(state, &sids);
         let mut handles = Vec::new();
         for sid in &sids {
             if let Some(session) = sessions.get_mut(sid) {
@@ -426,11 +453,15 @@ pub(super) async fn revoke_workspace_hot(
                 // native session so a queued prompt cannot reuse the old policy.
                 session.native_sessions.clear();
                 session.lifecycle.mark_cancelling();
+                session.queued_prompts.clear();
+                if let Some(token) = &session.reserved_cancellation {
+                    token.cancel();
+                }
                 if let Some(manager) = &permission_manager {
                     manager.cancel_session_permissions(sid);
                 }
                 if let Some(turn) = &session.active_turn {
-                    turn.cancelled.send_replace(true);
+                    turn.cancelled.cancel();
                     handles.push((
                         sid.clone(),
                         turn.runtime_id.clone(),

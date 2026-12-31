@@ -237,7 +237,7 @@ pub(crate) async fn handle_subagent_spawn(
     let parent_id = SessionId::new(raw_parent_id)
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
 
-    let (parent_roots, parent_selection) = {
+    let (parent_roots, parent_selection, parent_cancellation) = {
         let sessions = state.sessions.lock().await;
         let Some(parent) = sessions.get(&parent_id) else {
             return Err(JsonRpcError::new(
@@ -245,7 +245,11 @@ pub(crate) async fn handle_subagent_spawn(
                 format!("unknown active parentSessionId '{parent_id}'"),
             ));
         };
-        (parent.root_set(), parent.selection.clone())
+        (
+            parent.root_set(),
+            parent.selection.clone(),
+            parent.cancellation.clone(),
+        )
     };
 
     let child_primary = match params.get("cwd") {
@@ -348,6 +352,7 @@ pub(crate) async fn handle_subagent_spawn(
             child_roots.primary().clone(),
             child_selection,
             title.is_some(),
+            &parent_cancellation,
         );
         child_state.additional_roots = child_roots.additional().to_vec();
         child_state.parent_session_id = Some(parent_id.clone());

@@ -365,6 +365,7 @@ pub(crate) async fn handle_session_resume(
                     state.config.context.compression.is_active(),
                 ),
                 summary.title.is_some(),
+                &state.cancellation,
             )
         });
         entry.cwd = cwd;
@@ -427,6 +428,7 @@ pub(crate) async fn handle_session_close(
         let mut out = Vec::new();
         for sid in &to_close {
             if let Some(s) = sessions.remove(sid) {
+                s.cancellation.cancel();
                 out.push((sid, s));
             }
         }
@@ -442,7 +444,9 @@ pub(crate) async fn handle_session_close(
         closed.lifecycle.mark_cancelling();
         closed.queued_prompts.clear();
         if let Some(active) = closed.active_turn {
-            active.cancelled.send_replace(true);
+            // A prompt read before its session existed hangs off the connection
+            // token, so closing the session must cancel the turn explicitly.
+            active.cancelled.cancel();
             if let Some(adapter) = state.registry.adapter(&active.runtime_id) {
                 let _ = adapter.cancel_turn(sid, &active.native_session).await;
             }
@@ -620,6 +624,7 @@ pub(crate) async fn handle_session_fork(
             target_cwd.clone(),
             initial_selection,
             source_summary.title.is_some(),
+            &state.cancellation,
         );
         forked_state.additional_roots = fork_root_set.additional().to_vec();
         sessions.insert(new_session_id.clone(), forked_state);

@@ -477,6 +477,7 @@ mod tests {
                 cwd,
                 SessionSelection::initial(&Default::default(), "test", false),
                 false,
+                &server.state.cancellation,
             ),
         );
 

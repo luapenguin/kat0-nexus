@@ -237,7 +237,7 @@ impl WorkspacePermissionManager {
                         audit,
                     },
                     None,
-                    std::sync::Arc::new(move || *signal.borrow()),
+                    std::sync::Arc::new(move || signal.is_cancelled()),
                 )
                 .await;
             let rejection = match admission {

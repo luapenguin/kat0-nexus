@@ -301,7 +301,7 @@ async fn run_call(case: Interleaving) -> TestResult {
                     .active_turn
                     .as_ref()
                     .ok_or("missing turn")?;
-                assert!(*active.cancelled.borrow());
+                assert!(active.cancelled.is_cancelled());
             }
         }
         upstream.in_flight.resume.notify_one();

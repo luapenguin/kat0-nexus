@@ -19,6 +19,7 @@ use kat0_nexus_core::timeouts::{HumanWaitTracker, MAX_INTERACTIVE_APPROVAL_WAIT}
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::outbound_rpc::{OutboundClientRpc, OutboundRpcError};
 
@@ -28,7 +29,7 @@ const PERMISSION_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Debug)]
 struct Entry {
     root: CanonicalWorkspaceRoot,
-    cancelled: Arc<watch::Sender<bool>>,
+    cancelled: Arc<CancellationToken>,
 }
 
 #[derive(Debug, Default)]
@@ -146,19 +147,19 @@ impl Drop for HumanWaitGuard {
 
 #[derive(Debug)]
 pub(super) struct Attempt {
-    cancelled: std::sync::atomic::AtomicBool,
+    cancelled: CancellationToken,
     prompted: std::sync::atomic::AtomicBool,
     pause: Arc<AttemptPause>,
 }
 
 impl Attempt {
     pub(super) fn is_cancelled(&self) -> bool {
-        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+        self.cancelled.is_cancelled()
     }
 
-    fn new(cap: Duration) -> Self {
+    fn new(cap: Duration, cancelled: CancellationToken) -> Self {
         Self {
-            cancelled: std::sync::atomic::AtomicBool::new(false),
+            cancelled,
             prompted: std::sync::atomic::AtomicBool::new(false),
             pause: Arc::new(AttemptPause::new(cap)),
         }
@@ -183,17 +184,29 @@ impl PendingPermissionRegistry {
     }
 
     /// Begins a runtime attempt and records whether it asks for a permission.
+    #[cfg(test)]
     pub(crate) fn begin_attempt<'a>(&'a self, session: &'a SessionId) -> PermissionAttempt<'a> {
         self.begin_attempt_with_cap(session, MAX_INTERACTIVE_APPROVAL_WAIT)
     }
 
     /// Begins a runtime attempt with an explicit cumulative human-wait cap.
-    pub(crate) fn begin_attempt_with_cap<'a>(
+    #[cfg(test)]
+    fn begin_attempt_with_cap<'a>(
         &'a self,
         session: &'a SessionId,
         approval_wait_cap: Duration,
     ) -> PermissionAttempt<'a> {
-        let attempt = Arc::new(Attempt::new(approval_wait_cap));
+        self.begin_turn_attempt(session, CancellationToken::new(), approval_wait_cap)
+    }
+
+    /// Begins an attempt with cancellation inherited from the turn.
+    pub(crate) fn begin_turn_attempt<'a>(
+        &'a self,
+        session: &'a SessionId,
+        cancelled: CancellationToken,
+        approval_wait_cap: Duration,
+    ) -> PermissionAttempt<'a> {
+        let attempt = Arc::new(Attempt::new(approval_wait_cap, cancelled));
         let mut sessions = self.lock();
         let state = sessions.entry(session.clone()).or_default();
         Self::cancel(state);
@@ -263,7 +276,14 @@ impl PendingPermissionRegistry {
         if state.entries.len() >= MAX_PENDING_PERMISSIONS_PER_SESSION {
             return Err(OutboundRpcError::PermissionCapacity);
         }
-        let cancelled = Arc::new(watch::Sender::new(false));
+        let cancelled = Arc::new(
+            state
+                .attempt
+                .as_ref()
+                .map_or_else(CancellationToken::new, |attempt| {
+                    attempt.cancelled.child_token()
+                }),
+        );
         state.entries.push(Entry {
             root: root.clone(),
             cancelled: Arc::clone(&cancelled),
@@ -321,12 +341,10 @@ impl PendingPermissionRegistry {
 
     fn cancel(state: &mut SessionPermissions) {
         if let Some(attempt) = &state.attempt {
-            attempt
-                .cancelled
-                .store(true, std::sync::atomic::Ordering::Release);
+            attempt.cancelled.cancel();
         }
         for entry in state.entries.drain(..) {
-            entry.cancelled.send_replace(true);
+            entry.cancelled.cancel();
         }
     }
 }
@@ -367,25 +385,34 @@ pub(crate) struct PendingPermission<'a> {
     registry: &'a PendingPermissionRegistry,
     session: SessionId,
     pub(super) is_synthetic_tool_call: bool,
-    cancelled: Arc<watch::Sender<bool>>,
+    cancelled: Arc<CancellationToken>,
     attempt: Option<Arc<Attempt>>,
 }
 
 impl PendingPermission<'_> {
     /// Indicates that the decision must not be applied.
     pub(crate) fn is_cancelled(&self) -> bool {
-        *self.cancelled.borrow()
+        self.cancelled.is_cancelled()
     }
 
     /// Returns a shareable cancellation signal for synchronous liveness checks.
-    pub(crate) fn cancellation_signal(&self) -> Arc<watch::Sender<bool>> {
+    pub(crate) fn cancellation_signal(&self) -> Arc<CancellationToken> {
         Arc::clone(&self.cancelled)
     }
 
     /// Applies a synchronous decision only while its cancellation signal is live.
+    ///
+    /// The check and `apply` run under the registry lock, so they are atomic
+    /// with respect to the registry cancellation paths (`cancel_session`,
+    /// `cancel_root` and `cancel_all`), which cancel attempts while holding the
+    /// same lock. A cancellation that only reaches the attempt through its
+    /// parent turn or session token does not take this lock and is ordered
+    /// before or after the whole decision. Callers hold the authority state
+    /// lock, so the lock order is authority state → permission registry; never
+    /// take the authority lock while holding the registry lock.
     pub(super) fn apply_if_current(&self, apply: impl FnOnce()) -> bool {
-        let cancelled = self.cancelled.borrow();
-        if *cancelled {
+        let _entries = self.registry.lock();
+        if self.cancelled.is_cancelled() {
             return false;
         }
         apply();
@@ -694,13 +721,18 @@ mod tests {
         let session = SessionId::new("cancelled")?;
         let other_session = SessionId::new("other")?;
         let root = CanonicalWorkspaceRoot::new("/workspace")?;
-        let attempt = rpc.permissions.begin_attempt(&session);
+        let turn = CancellationToken::new();
+        let attempt = rpc.permissions.begin_turn_attempt(
+            &session,
+            turn.child_token(),
+            MAX_INTERACTIVE_APPROVAL_WAIT,
+        );
         let pending = rpc.permissions.register(&session, &root)?;
         let other = rpc.permissions.register(&other_session, &root)?;
         let request = request(&session);
         let reply = async {
             let frame = rx.recv().await.ok_or("missing permission")?;
-            rpc.permissions.cancel_session(&session);
+            turn.cancel();
             let cancel = rx.recv().await.ok_or("missing cancellation")?;
             assert_eq!(cancel["method"], "$/cancel_request");
             assert_eq!(cancel["params"]["requestId"], frame["id"]);
@@ -720,6 +752,7 @@ mod tests {
             tokio::join!(pending.ask(&rpc, &request, Duration::from_secs(1)), reply);
         reply?;
         assert!(matches!(decision, Err(OutboundRpcError::Cancelled)));
+        drop(pending);
         assert_eq!(rpc.pending_len(), 0);
         assert_eq!(rpc.permissions.pending_count(&session), 0);
         assert_eq!(rpc.permissions.pending_count(&other_session), 1);

@@ -26,7 +26,8 @@ use kat0_nexus_core::session::{
 };
 use kat0_nexus_core::time::now_epoch_ms;
 use serde_json::Value;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use super::notices::emit_runtime_turn_error_notice;
 use crate::errors::{core_to_rpc, core_to_rpc_with_config};
@@ -426,13 +427,19 @@ pub(super) async fn set_active_turn(
 ) -> bool {
     let mut sessions = state.sessions.lock().await;
     if let Some(session) = sessions.get_mut(session_id) {
+        let Some(cancelled) = session.reserved_cancellation.clone() else {
+            return true;
+        };
+        if session.lifecycle.is_cancelling() {
+            cancelled.cancel();
+        }
+        let is_cancelling = cancelled.is_cancelled();
         session.active_turn = Some(ActiveTurn {
             model_id: model.model_id.clone(),
             runtime_id: model.runtime_id.clone(),
             native_session: native_session.clone(),
-            cancelled: watch::Sender::new(session.lifecycle.is_cancelling()),
+            cancelled,
         });
-        let is_cancelling = session.lifecycle.is_cancelling();
         // Holding the session lock orders this with closures and workspace revocations.
         if let Some(perm_mgr) = state.permission_manager() {
             if is_cancelling {
@@ -616,16 +623,18 @@ async fn run_turn_delivering_updates(
         .await
         .get(req.session_id)
         .and_then(|session| session.active_turn.as_ref())
-        .map_or_else(|| watch::channel(true).1, |turn| turn.cancelled.subscribe());
+        .map_or_else(
+            || {
+                let token = CancellationToken::new();
+                token.cancel();
+                token
+            },
+            |turn| turn.cancelled.clone(),
+        );
     let permission_manager = req.state.permission_manager();
     let attempt = permission_manager
         .as_ref()
-        .map(|manager| manager.begin_permission_attempt(req.session_id));
-    if *cancelled.borrow()
-        && let Some(manager) = &permission_manager
-    {
-        manager.cancel_session_permissions(req.session_id);
-    }
+        .map(|manager| manager.begin_permission_attempt(req.session_id, &cancelled));
     let scoped: BoxFuture<'_, Result<TurnOutcome, CoreError>> =
         Box::pin(MEDIATED_TERMINAL_CONTEXT.scope(
             MediatedTerminalContext {
@@ -657,7 +666,7 @@ async fn run_turn_delivering_updates(
         Ok(outcome)
             if outcome.state == TurnState::Completed
                 && outcome.error.is_none()
-                && !*cancelled.borrow() =>
+                && !cancelled.is_cancelled() =>
         {
             ToolCallEventStatus::Completed
         }
@@ -668,7 +677,7 @@ async fn run_turn_delivering_updates(
         .unwrap_or_else(PoisonError::into_inner)
         .finish(status);
     let delivered = delivery.finish().await;
-    let cancelled = *cancelled.borrow();
+    let cancelled = cancelled.is_cancelled();
     let may_replay = may_replay(observed_activity, prompted, cancelled, delivered.is_ok());
     (result, delivered, may_replay, cancelled)
 }

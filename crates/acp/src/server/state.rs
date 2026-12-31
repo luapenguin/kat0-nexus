@@ -22,6 +22,7 @@ use kat0_nexus_mcp::LocalMcpManager;
 use kat0_nexus_runtimes::AgentRegistry;
 use kat0_nexus_store::AsyncSqliteStore;
 use tokio::sync::{Mutex, RwLock, oneshot};
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::config_options::SessionSelection;
 use crate::elicitation::ElicitationBroker;
@@ -49,7 +50,7 @@ pub(crate) struct ActiveTurn {
     pub(crate) model_id: String,
     pub(crate) runtime_id: RuntimeId,
     pub(crate) native_session: NativeSessionHandle,
-    pub(crate) cancelled: tokio::sync::watch::Sender<bool>,
+    pub(crate) cancelled: CancellationToken,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +110,9 @@ pub(crate) struct LogicalSessionState {
     pub(crate) last_announced_model: Option<AnnouncedSessionState>,
     pub(crate) title_set_by_client: bool,
     pub(crate) lifecycle: TurnLifecycle,
+    pub(crate) cancellation: CancellationToken,
+    _cancel_on_drop: DropGuard,
+    pub(crate) reserved_cancellation: Option<CancellationToken>,
     pub(crate) queued_prompts: VecDeque<QueuedPrompt>,
     pub(crate) active_turn: Option<ActiveTurn>,
     #[cfg(feature = "acp-unstable-v2")]
@@ -121,7 +125,9 @@ impl LogicalSessionState {
         cwd: CanonicalWorkspaceRoot,
         selection: SessionSelection,
         title_set_by_client: bool,
+        parent: &CancellationToken,
     ) -> Self {
+        let cancellation = parent.child_token();
         Self {
             cwd,
             additional_roots: Vec::new(),
@@ -131,6 +137,9 @@ impl LogicalSessionState {
             last_announced_model: None,
             title_set_by_client,
             lifecycle: TurnLifecycle::Idle,
+            _cancel_on_drop: cancellation.clone().drop_guard(),
+            cancellation,
+            reserved_cancellation: None,
             queued_prompts: VecDeque::new(),
             active_turn: None,
             #[cfg(feature = "acp-unstable-v2")]
@@ -154,6 +163,11 @@ pub(crate) struct ServerState {
     pub(crate) compressor: Arc<dyn PromptCompressor>,
     pub(crate) redactor: SharedRedactor,
     pub(super) catalog: CatalogCoordinator,
+    pub(crate) cancellation: CancellationToken,
+    /// Prompt tokens read but not yet registered in a session queue. A std
+    /// mutex: it is only held for short synchronous scans, never across await.
+    pub(super) pending_prompts:
+        std::sync::Mutex<Vec<(SessionId, std::sync::Weak<CancellationToken>)>>,
     pub(crate) sessions: Mutex<HashMap<SessionId, LogicalSessionState>>,
     services: StdRwLock<Option<Arc<Services>>>,
     pub(crate) subagents: SubagentManager,
@@ -196,6 +210,8 @@ impl ServerState {
             compressor,
             redactor,
             catalog: CatalogCoordinator::default(),
+            cancellation: CancellationToken::new(),
+            pending_prompts: std::sync::Mutex::new(Vec::new()),
             sessions: Mutex::new(HashMap::new()),
             services: StdRwLock::new(None),
             subagents: SubagentManager::new(max_parallel_agents),

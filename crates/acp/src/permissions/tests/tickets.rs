@@ -123,7 +123,8 @@ async fn ticket_checks_identity_attempt_and_bounded_revocation_history() -> Test
     let root = CanonicalWorkspaceRoot::new("/workspace")?;
     let elsewhere = CanonicalWorkspaceRoot::new("/other")?;
     let op = command("cargo");
-    let _attempt = manager.begin_permission_attempt(&sid);
+    let _attempt =
+        manager.begin_permission_attempt(&sid, &tokio_util::sync::CancellationToken::new());
     let ticket = manager
         .authority
         .open_ticket(
@@ -171,7 +172,7 @@ async fn ticket_checks_identity_attempt_and_bounded_revocation_history() -> Test
         )
         .await?;
     manager.cancel_session_permissions(&sid);
-    let _next = manager.begin_permission_attempt(&sid);
+    let _next = manager.begin_permission_attempt(&sid, &tokio_util::sync::CancellationToken::new());
     assert!(
         !manager
             .authority
@@ -567,7 +568,8 @@ async fn attempt_prompted_is_set_after_pending_dialog_to_exclude_replay() -> Tes
         .record_session_trust_for_test(sid.clone(), root.clone(), TrustScope::Session)
         .await;
 
-    let attempt = manager.begin_permission_attempt(&sid);
+    let attempt =
+        manager.begin_permission_attempt(&sid, &tokio_util::sync::CancellationToken::new());
     assert!(!attempt.prompted());
 
     // Policy-allowed operation does not open Pending, so replay stays eligible.

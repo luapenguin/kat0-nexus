@@ -918,7 +918,7 @@ async fn mediated_command_normalizes_model_output_and_preserves_live_chunks()
     manager
         .authority
         .insert_session_trust(session.clone(), root.clone(), TrustScope::Session);
-    let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+    let cancelled = tokio_util::sync::CancellationToken::new();
     let live = Arc::new(Mutex::new(String::new()));
     let captured = Arc::clone(&live);
     let sink: TurnEventSink = Box::new(move |event| {
