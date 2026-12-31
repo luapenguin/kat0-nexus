@@ -175,6 +175,7 @@ async fn render_status(
     state: &Arc<ServerState>,
     session_id: &SessionId,
 ) -> Result<String, JsonRpcError> {
+    let active_count = state.session_registry.ids().len();
     let (
         cwd,
         runtime_label,
@@ -184,38 +185,38 @@ async fn render_status(
         compression,
         fresh_handoff,
         active_sessions,
-    ) = {
-        let sessions = state.sessions.lock().await;
-        let active_count = sessions.len();
-        let Some(session) = sessions.get(session_id) else {
-            return Err(JsonRpcError::new(
+    ) = state
+        .session_registry
+        .with_session(session_id, |session| {
+            let (rt, model) = match &session.selection.model {
+                Some(m) => (m.runtime_id.as_str().to_owned(), m.model_id.clone()),
+                None => ("none".to_owned(), "none".to_owned()),
+            };
+            (
+                session.cwd.as_str().to_owned(),
+                rt,
+                model,
+                session
+                    .selection
+                    .reasoning
+                    .clone()
+                    .unwrap_or_else(|| "default".to_owned()),
+                session
+                    .selection
+                    .mode
+                    .clone()
+                    .unwrap_or_else(|| "none".to_owned()),
+                session.selection.compression_enabled,
+                session.selection.force_fresh_handoff,
+                active_count,
+            )
+        })
+        .ok_or_else(|| {
+            JsonRpcError::new(
                 ERR_INVALID_PARAMS,
                 format!("unknown sessionId '{session_id}'"),
-            ));
-        };
-        let (rt, model) = match &session.selection.model {
-            Some(m) => (m.runtime_id.as_str().to_owned(), m.model_id.clone()),
-            None => ("none".to_owned(), "none".to_owned()),
-        };
-        (
-            session.cwd.as_str().to_owned(),
-            rt,
-            model,
-            session
-                .selection
-                .reasoning
-                .clone()
-                .unwrap_or_else(|| "default".to_owned()),
-            session
-                .selection
-                .mode
-                .clone()
-                .unwrap_or_else(|| "none".to_owned()),
-            session.selection.compression_enabled,
-            session.selection.force_fresh_handoff,
-            active_count,
-        )
-    };
+            )
+        })?;
 
     let checkpoints = state
         .store
@@ -332,26 +333,27 @@ async fn render_handoff(
     session_id: &SessionId,
     mark_fresh: bool,
 ) -> Result<String, JsonRpcError> {
-    let (active_runtime, fresh_armed) = {
-        let mut sessions = state.sessions.lock().await;
-        let Some(session) = sessions.get_mut(session_id) else {
-            return Err(JsonRpcError::new(
+    let (active_runtime, fresh_armed) = state
+        .session_registry
+        .with_session(session_id, |session| {
+            if mark_fresh {
+                session.selection.force_fresh_handoff = true;
+            }
+            (
+                session
+                    .selection
+                    .model
+                    .as_ref()
+                    .map(|m| m.runtime_id.clone()),
+                session.selection.force_fresh_handoff,
+            )
+        })
+        .ok_or_else(|| {
+            JsonRpcError::new(
                 ERR_INVALID_PARAMS,
                 format!("unknown sessionId '{session_id}'"),
-            ));
-        };
-        if mark_fresh {
-            session.selection.force_fresh_handoff = true;
-        }
-        (
-            session
-                .selection
-                .model
-                .as_ref()
-                .map(|m| m.runtime_id.clone()),
-            session.selection.force_fresh_handoff,
-        )
-    };
+            )
+        })?;
 
     let tasks = state
         .store
@@ -452,16 +454,15 @@ async fn render_trust(
     state: &Arc<ServerState>,
     session_id: &SessionId,
 ) -> Result<String, JsonRpcError> {
-    let cwd = {
-        let sessions = state.sessions.lock().await;
-        let Some(session) = sessions.get(session_id) else {
-            return Err(JsonRpcError::new(
+    let cwd = state
+        .session_registry
+        .with_session(session_id, |session| session.cwd.clone())
+        .ok_or_else(|| {
+            JsonRpcError::new(
                 ERR_INVALID_PARAMS,
                 format!("unknown sessionId '{session_id}'"),
-            ));
-        };
-        session.cwd.clone()
-    };
+            )
+        })?;
 
     let scope_label = if let Some(perm_mgr) = state.permission_manager() {
         match perm_mgr

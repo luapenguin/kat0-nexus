@@ -98,11 +98,8 @@ async fn start_and_register_native_session(
     let injections = match state.mcp_manager() {
         Some(mgr) => {
             let cancellation = state
-                .sessions
-                .lock()
-                .await
-                .get(session_id)
-                .map(|session| session.cancellation.clone())
+                .session_registry
+                .with_session(session_id, |session| session.cancellation.clone())
                 .ok_or_else(|| JsonRpcError::new(ERR_INVALID_PARAMS, "Unknown sessionId"))?;
             match mgr
                 .injections_for_session(session_id.clone(), cwd.clone(), &cancellation)
@@ -134,10 +131,9 @@ async fn start_and_register_native_session(
         && mgr.has_scoped_brokers().await
     {
         let other_runtimes = {
-            let mut sessions = state.sessions.lock().await;
-            sessions
-                .get_mut(session_id)
-                .map(|session| {
+            state
+                .session_registry
+                .with_session(session_id, |session| {
                     let mut runtimes = Vec::new();
                     session.native_sessions.retain(|runtime, _| {
                         let keep = runtime == adapter.runtime_id();
@@ -164,12 +160,12 @@ async fn start_and_register_native_session(
         Ok(started) => started,
         Err(err) => {
             state.catalog.observe_turn_error(adapter.runtime_id(), &err);
+            // A closed or missing session counts as cancelling: no client
+            // session remains to receive the notice.
             let cancelling = state
-                .sessions
-                .lock()
-                .await
-                .get(session_id)
-                .is_some_and(|session| session.lifecycle.is_cancelling());
+                .session_registry
+                .with_session(session_id, |session| session.lifecycle.is_cancelling())
+                .unwrap_or(true);
             if !cancelling {
                 let negotiated_caps = *state.client_capabilities.read().await;
                 let redactor = state.redactor.snapshot();
@@ -195,16 +191,18 @@ async fn start_and_register_native_session(
         cleanup_failed_start(state, adapter, session_id).await;
         return Err(core_to_rpc(&err, &state.redactor));
     }
-    {
-        let mut sessions = state.sessions.lock().await;
-        if let Some(session) = sessions.get_mut(session_id) {
+    if state
+        .session_registry
+        .with_session(session_id, |session| {
             if !session.lifecycle.is_cancelling() {
                 session
                     .native_sessions
                     .insert(started.runtime_id.clone(), started.clone());
             }
-            return Ok(started);
-        }
+        })
+        .is_some()
+    {
+        return Ok(started);
     }
     cleanup_failed_start(state, adapter, session_id).await;
     Err(JsonRpcError::new(
@@ -428,38 +426,39 @@ pub(super) async fn ensure_or_reconstruct_native_session(
 
 /// Installs the active turn and binds the step output exception to its native
 /// session. Returns whether the turn must stop instead of running.
-pub(super) async fn set_active_turn(
+pub(super) fn set_active_turn(
     state: &Arc<ServerState>,
     session_id: &SessionId,
     model: &ModelDescriptor,
     native_session: &NativeSessionHandle,
 ) -> bool {
-    let mut sessions = state.sessions.lock().await;
-    if let Some(session) = sessions.get_mut(session_id) {
-        let Some(cancelled) = session.reserved_cancellation.clone() else {
-            return true;
-        };
-        if session.lifecycle.is_cancelling() {
-            cancelled.cancel();
-        }
-        let is_cancelling = cancelled.is_cancelled();
-        session.active_turn = Some(ActiveTurn {
-            model_id: model.model_id.clone(),
-            runtime_id: model.runtime_id.clone(),
-            native_session: native_session.clone(),
-            cancelled,
-        });
-        // Holding the session lock orders this with closures and workspace revocations.
-        if let Some(perm_mgr) = state.permission_manager() {
-            if is_cancelling {
-                perm_mgr.revoke_step_outputs(session_id).await;
-            } else {
-                perm_mgr.bind_step_outputs(session_id, native_session).await;
+    state
+        .session_registry
+        .with_session(session_id, |session| {
+            let Some(cancelled) = session.reserved_cancellation.clone() else {
+                return true;
+            };
+            if session.lifecycle.is_cancelling() {
+                cancelled.cancel();
             }
-        }
-        return is_cancelling;
-    }
-    true
+            let is_cancelling = cancelled.is_cancelled();
+            session.active_turn = Some(ActiveTurn {
+                model_id: model.model_id.clone(),
+                runtime_id: model.runtime_id.clone(),
+                native_session: native_session.clone(),
+                cancelled,
+            });
+            // Holding the session lock orders this with closures and workspace revocations.
+            if let Some(perm_mgr) = state.permission_manager() {
+                if is_cancelling {
+                    perm_mgr.revoke_step_outputs(session_id);
+                } else {
+                    perm_mgr.bind_step_outputs(session_id, native_session);
+                }
+            }
+            is_cancelling
+        })
+        .unwrap_or(true)
 }
 
 pub(super) async fn emit_model_banner_if_changed(
@@ -481,14 +480,16 @@ pub(super) async fn emit_model_banner_if_changed(
         mode: prepared.effective_mode.clone(),
     };
     let prev_announced = {
-        let mut sessions = state.sessions.lock().await;
-        sessions.get_mut(session_id).and_then(|s| {
-            if s.last_announced_model.as_ref() == Some(&next_key) {
-                None
-            } else {
-                Some(s.last_announced_model.replace(next_key.clone()))
-            }
-        })
+        state
+            .session_registry
+            .with_session(session_id, |s| {
+                if s.last_announced_model.as_ref() == Some(&next_key) {
+                    None
+                } else {
+                    Some(s.last_announced_model.replace(next_key.clone()))
+                }
+            })
+            .flatten()
     };
     let Some(prev_opt) = prev_announced else {
         return;
@@ -627,19 +628,19 @@ async fn run_turn_delivering_updates(
     });
     let cancelled = req
         .state
-        .sessions
-        .lock()
-        .await
-        .get(req.session_id)
-        .and_then(|session| session.active_turn.as_ref())
-        .map_or_else(
-            || {
-                let token = CancellationToken::new();
-                token.cancel();
-                token
-            },
-            |turn| turn.cancelled.clone(),
-        );
+        .session_registry
+        .with_session(req.session_id, |session| {
+            session
+                .active_turn
+                .as_ref()
+                .map(|turn| turn.cancelled.clone())
+        })
+        .flatten()
+        .unwrap_or_else(|| {
+            let token = CancellationToken::new();
+            token.cancel();
+            token
+        });
     let permission_manager = req.state.permission_manager();
     let attempt = permission_manager
         .as_ref()
@@ -818,7 +819,7 @@ async fn reconstruct_and_retry_turn(
         req.reasoning.as_deref(),
     )
     .await?;
-    if set_active_turn(req.state, req.session_id, req.model, &restarted).await {
+    if set_active_turn(req.state, req.session_id, req.model, &restarted) {
         let _ = req.adapter.cancel_turn(req.session_id, &restarted).await;
         return Ok(None);
     }

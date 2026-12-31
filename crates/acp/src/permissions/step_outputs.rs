@@ -17,7 +17,7 @@ pub(super) const STEP_OUTPUT_RUNTIME: &str = "antigravity";
 impl WorkspacePermissionManager {
     /// Binds the step output exception of `session_id` to its active native
     /// session, replacing the previous one. Other runtimes end up without any.
-    pub(crate) async fn bind_step_outputs(
+    pub(crate) fn bind_step_outputs(
         &self,
         session_id: &SessionId,
         native_session: &NativeSessionHandle,
@@ -32,7 +32,7 @@ impl WorkspacePermissionManager {
     }
 
     /// Revokes the step output exception of `session_id`.
-    pub(crate) async fn revoke_step_outputs(&self, session_id: &SessionId) {
+    pub(crate) fn revoke_step_outputs(&self, session_id: &SessionId) {
         self.authority.set_step_output(session_id.clone(), None);
     }
 

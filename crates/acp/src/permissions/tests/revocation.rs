@@ -89,7 +89,10 @@ async fn cross_process_revocation_evicts_session_trust_and_cancels_pending_ticke
         ProtectedCredentialRoots::default(),
         PermissionsConfig::default(),
     );
-    let watcher = RevocationWatcher::spawn(manager.authority());
+    let watcher = RevocationWatcher::spawn(
+        manager.authority(),
+        &tokio_util::sync::CancellationToken::new(),
+    );
 
     let sid = SessionId::new("cross-proc")?;
     let runtime = RuntimeId::new("codex")?;
@@ -544,7 +547,10 @@ async fn watcher_shutdown_joins_the_task_before_returning() -> TestResult {
     );
     let authority = manager.authority();
     let baseline = Arc::strong_count(&authority);
-    let watcher = RevocationWatcher::spawn(Arc::clone(&authority));
+    let watcher = RevocationWatcher::spawn(
+        Arc::clone(&authority),
+        &tokio_util::sync::CancellationToken::new(),
+    );
     assert_eq!(Arc::strong_count(&authority), baseline + 1);
     watcher.shutdown(Duration::from_secs(2)).await;
     assert_eq!(

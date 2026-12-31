@@ -561,8 +561,7 @@ impl StepOutputFixture {
             native_session_id: native_session.to_owned(),
         };
         self.manager
-            .bind_step_outputs(&self.session_id, &native_session)
-            .await;
+            .bind_step_outputs(&self.session_id, &native_session);
         Ok(())
     }
 
@@ -1013,7 +1012,7 @@ async fn step_outputs_are_verified_again_after_the_dialog() -> Result<(), Box<dy
             "antigravity",
             read_operation(&output),
             async |manager| {
-                manager.revoke_step_outputs(&session_id).await;
+                manager.revoke_step_outputs(&session_id);
                 Ok(())
             },
         )

@@ -1107,9 +1107,9 @@ impl ToolEventRecorder for PermissionAuthority {
                 ));
             };
             if let Some(state) = self.server_state() {
-                let active = {
-                    let sessions = state.sessions.lock().await;
-                    sessions.get(&identity.session_id).and_then(|session| {
+                let active = state
+                    .session_registry
+                    .with_session(&identity.session_id, |session| {
                         if session.cwd == identity.workspace_root
                             && let TurnLifecycle::Running { turn_id } = &session.lifecycle
                             && let Some(active) = &session.active_turn
@@ -1124,7 +1124,7 @@ impl ToolEventRecorder for PermissionAuthority {
                         }
                         None
                     })
-                };
+                    .flatten();
                 if let Some((turn_id, runtime_id, model_id, cancel)) = active {
                     let workspace_trusted = if let Some(manager) = state.permission_manager() {
                         manager

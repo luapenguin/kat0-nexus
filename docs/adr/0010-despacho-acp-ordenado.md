@@ -57,8 +57,22 @@ tareas de prompt. Un cierre retira la cola del enrutado y cancela su token.
 Si se vuelve a abrir ese identificador, el alta espera al drenaje del
 consumidor anterior. Las peticiones de una sesión sin cola publicada van a la
 cola global, que responde `unknown sessionId` (o `{}` a un cierre) y puede
-esperar a stdout sin detener al lector. Esta PR conserva el acceso existente al estado lógico.
-Su migración al estado por sesión del registro corresponde a la actividad 14.
+esperar a stdout sin detener al lector.
+
+### Implementación de E4, PR 4
+
+El registro publica el estado lógico junto con la cola de cada sesión. Las
+operaciones corrientes clonan la referencia bajo el lock del registro y
+acceden al estado con su propio lock. Las transiciones que necesitan ambos
+locks adquieren primero el del registro. Ninguno se conserva al esperar E/S
+ni al consultar la jerarquía de subagentes. El lock de revocación sigue
+serializando la vía de control.
+
+En EOF se cancela el token raíz, incluido el observador de revocaciones.
+El despacho drena los consumidores durante un segundo y aborta los que
+siguen pendientes. Después espera, también durante un segundo como máximo,
+la liberación de los permisos de tareas de prompt antes de cerrar los
+servicios y SQLite.
 
 ### P-8 · B aceptada
 

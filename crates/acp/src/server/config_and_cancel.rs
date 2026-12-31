@@ -86,7 +86,7 @@ fn require_string_param<'a>(params: &'a Value, field: &str) -> Result<&'a str, J
         .ok_or_else(|| JsonRpcError::new(ERR_INVALID_PARAMS, format!("missing string '{field}'")))
 }
 
-async fn validate_config_candidate(
+fn validate_config_candidate(
     state: &ServerState,
     catalog: &UnifiedCatalog,
     session_id: &SessionId,
@@ -101,35 +101,38 @@ async fn validate_config_candidate(
             | CONFIG_ID_FAST_MODE
             | CONFIG_ID_CONTEXT_WINDOW
     );
-    let sessions = state.sessions.lock().await;
-    let Some(session) = sessions.get(session_id) else {
-        return Err(JsonRpcError::new(
-            ERR_INVALID_PARAMS,
-            format!("unknown sessionId '{session_id}'"),
-        ));
-    };
-    if session.lifecycle.is_active() || session.active_turn.is_some() {
-        return Err(JsonRpcError::new(
-            ERR_INVALID_PARAMS,
-            "cannot switch model, mode, or runtime while a turn is active; cancel first",
-        ));
-    }
-    let mut candidate = session.selection.clone();
-    match value {
-        ConfigMutationValue::Str(s) => candidate.apply(catalog, config_id, s),
-        ConfigMutationValue::Bool(b) => candidate.apply_bool(config_id, b),
-    }
-    .map_err(|msg| JsonRpcError::new(ERR_INVALID_PARAMS, msg))?;
-    let native = if is_local_toggle {
-        None
-    } else {
-        candidate
-            .model
-            .as_ref()
-            .and_then(|m| session.native_sessions.get(&m.runtime_id))
-            .cloned()
-    };
-    Ok((candidate, native))
+    state
+        .session_registry
+        .with_session(session_id, |session| {
+            if session.lifecycle.is_active() || session.active_turn.is_some() {
+                return Err(JsonRpcError::new(
+                    ERR_INVALID_PARAMS,
+                    "cannot switch model, mode, or runtime while a turn is active; cancel first",
+                ));
+            }
+            let mut candidate = session.selection.clone();
+            match value {
+                ConfigMutationValue::Str(s) => candidate.apply(catalog, config_id, s),
+                ConfigMutationValue::Bool(b) => candidate.apply_bool(config_id, b),
+            }
+            .map_err(|msg| JsonRpcError::new(ERR_INVALID_PARAMS, msg))?;
+            let native = if is_local_toggle {
+                None
+            } else {
+                candidate
+                    .model
+                    .as_ref()
+                    .and_then(|m| session.native_sessions.get(&m.runtime_id))
+                    .cloned()
+            };
+            Ok((candidate, native))
+        })
+        .ok_or_else(|| {
+            JsonRpcError::new(
+                ERR_INVALID_PARAMS,
+                format!("unknown sessionId '{session_id}'"),
+            )
+        })?
 }
 
 async fn sync_config_to_existing_native(
@@ -203,53 +206,56 @@ async fn commit_config_candidate(
     lost_native: Option<&NativeSessionHandle>,
 ) -> Result<(Vec<Value>, Option<String>, Option<String>), JsonRpcError> {
     let negotiated_caps = *state.client_capabilities.read().await;
-    let mut sessions = state.sessions.lock().await;
-    let Some(session) = sessions.get_mut(session_id) else {
-        return Err(JsonRpcError::new(
-            ERR_INVALID_PARAMS,
-            format!("unknown sessionId '{session_id}'"),
-        ));
-    };
-    if session.lifecycle.is_active() || session.active_turn.is_some() {
-        return Err(JsonRpcError::new(
-            ERR_INVALID_PARAMS,
-            "cannot switch model, mode, or runtime while a turn is active; cancel first",
-        ));
-    }
-    if let Some(lost) = lost_native
-        && session
-            .native_sessions
-            .get(&lost.runtime_id)
-            .is_some_and(|h| h.native_session_id == lost.native_session_id)
-    {
-        session.native_sessions.remove(&lost.runtime_id);
-        session.last_announced_model = None;
-        if let Some(perm_mgr) = state.permission_manager() {
-            perm_mgr.revoke_step_outputs(session_id).await;
-        }
-    }
-    let prev_mode = session.selection.mode.clone();
-    let next_mode = candidate_selection.mode.clone();
-    tracing::info!(
-        session_id = %session_id,
-        config_id = %config_id,
-        mode = ?candidate_selection.mode,
-        model = ?candidate_selection.model.as_ref().map(|m| m.qualified_id()),
-        "applied ACP session config option"
-    );
-    if config_id == CONFIG_ID_PERMISSION_MODE
-        && let Some(manager) = state.permission_manager()
-    {
-        manager
-            .authority
-            .set_session_mode(session_id.clone(), candidate_selection.permission_mode);
-    }
-    session.selection = candidate_selection;
-    Ok((
-        build_config_options_json(catalog, &session.selection, negotiated_caps),
-        prev_mode,
-        next_mode,
-    ))
+    state
+        .session_registry
+        .with_session(session_id, |session| {
+            if session.lifecycle.is_active() || session.active_turn.is_some() {
+                return Err(JsonRpcError::new(
+                    ERR_INVALID_PARAMS,
+                    "cannot switch model, mode, or runtime while a turn is active; cancel first",
+                ));
+            }
+            if let Some(lost) = lost_native
+                && session
+                    .native_sessions
+                    .get(&lost.runtime_id)
+                    .is_some_and(|h| h.native_session_id == lost.native_session_id)
+            {
+                session.native_sessions.remove(&lost.runtime_id);
+                session.last_announced_model = None;
+                if let Some(perm_mgr) = state.permission_manager() {
+                    perm_mgr.revoke_step_outputs(session_id);
+                }
+            }
+            let prev_mode = session.selection.mode.clone();
+            let next_mode = candidate_selection.mode.clone();
+            tracing::info!(
+                session_id = %session_id,
+                config_id = %config_id,
+                mode = ?candidate_selection.mode,
+                model = ?candidate_selection.model.as_ref().map(|m| m.qualified_id()),
+                "applied ACP session config option"
+            );
+            if config_id == CONFIG_ID_PERMISSION_MODE
+                && let Some(manager) = state.permission_manager()
+            {
+                manager
+                    .authority
+                    .set_session_mode(session_id.clone(), candidate_selection.permission_mode);
+            }
+            session.selection = candidate_selection;
+            Ok((
+                build_config_options_json(catalog, &session.selection, negotiated_caps),
+                prev_mode,
+                next_mode,
+            ))
+        })
+        .ok_or_else(|| {
+            JsonRpcError::new(
+                ERR_INVALID_PARAMS,
+                format!("unknown sessionId '{session_id}'"),
+            )
+        })?
 }
 
 async fn emit_config_updates(
@@ -300,7 +306,7 @@ async fn apply_config_option_mutation(
     let catalog = state.catalog.current(&state.registry).await;
 
     let (mut candidate_selection, existing_native) =
-        validate_config_candidate(state, &catalog, &session_id, config_id, value).await?;
+        validate_config_candidate(state, &catalog, &session_id, config_id, value)?;
     let lost_native = sync_config_to_existing_native(
         state,
         &session_id,
@@ -341,31 +347,50 @@ async fn cancel_native_handles(
     }
 }
 
-pub(super) async fn cancel_session(state: &ServerState, target_ids: &[SessionId]) {
-    let active_handles: Vec<(SessionId, RuntimeId, NativeSessionHandle)> = {
-        let mut sessions = state.sessions.lock().await;
-        state.session_registry.cancel_pending(target_ids);
-        let mut handles = Vec::new();
-        for sid in target_ids {
-            if let Some(manager) = state.permission_manager() {
-                manager.cancel_session_permissions(sid);
-            }
-            if let Some(s) = sessions.get_mut(sid) {
-                s.lifecycle.mark_cancelling();
-                s.queued_prompts.clear();
-                if let Some(token) = &s.reserved_cancellation {
+fn cancel_session_work(
+    state: &ServerState,
+    target_ids: &[SessionId],
+    retire_native: bool,
+) -> Vec<(SessionId, RuntimeId, NativeSessionHandle)> {
+    let manager = state.permission_manager();
+    target_ids
+        .iter()
+        .filter_map(|id| {
+            let active = state.session_registry.cancel_work(id, |session| {
+                session.lifecycle.mark_cancelling();
+                session.queued_prompts.clear();
+                if retire_native {
+                    session.native_sessions.clear();
+                }
+                if let Some(token) = &session.reserved_cancellation {
                     token.cancel();
                 }
-                if let Some(t) = s.active_turn.as_ref() {
-                    t.cancelled.cancel();
-                    handles.push((sid.clone(), t.runtime_id.clone(), t.native_session.clone()));
+                if let Some(manager) = &manager {
+                    manager.cancel_session_permissions(id);
                 }
+                session.active_turn.as_ref().map(|turn| {
+                    turn.cancelled.cancel();
+                    (
+                        id.clone(),
+                        turn.runtime_id.clone(),
+                        turn.native_session.clone(),
+                    )
+                })
+            });
+            // A session may already be closing and have no published state.
+            if active.is_none()
+                && let Some(manager) = &manager
+            {
+                manager.cancel_session_permissions(id);
             }
-        }
-        handles
-    };
+            active.flatten()
+        })
+        .collect()
+}
 
-    cancel_native_handles(state, active_handles).await;
+pub(super) async fn cancel_session(state: &ServerState, target_ids: &[SessionId]) {
+    let handles = cancel_session_work(state, target_ids, false);
+    cancel_native_handles(state, handles).await;
 }
 
 pub(super) async fn handle_workspace_revoke_notification(
@@ -401,50 +426,32 @@ pub(super) async fn revoke_workspace_hot(
     if let Some(manager) = &permission_manager {
         manager.cancel_root_permissions(root);
     }
-    let (revoked_sessions, active_handles): (
-        Vec<SessionId>,
-        Vec<(SessionId, RuntimeId, NativeSessionHandle)>,
-    ) = {
-        let mut sessions = state.sessions.lock().await;
-        let affected_ids: HashSet<_> = sessions
-            .iter()
-            .filter(|(_, session)| {
-                std::iter::once(&session.cwd)
-                    .chain(&session.additional_roots)
-                    .any(|cwd| cwd == root || root.strictly_contains_lexical(cwd.as_str()))
-            })
-            .flat_map(|(sid, _)| {
-                std::iter::once(sid.clone()).chain(state.subagents.descendants_of(sid))
-            })
-            .collect();
-        let sids: Vec<_> = affected_ids.into_iter().collect();
-        state.session_registry.cancel_pending(&sids);
-        let mut handles = Vec::new();
-        for sid in &sids {
-            if let Some(session) = sessions.get_mut(sid) {
-                // Native adapters apply the sandbox at session startup. Force a new
-                // native session so a queued prompt cannot reuse the old policy.
-                session.native_sessions.clear();
-                session.lifecycle.mark_cancelling();
-                session.queued_prompts.clear();
-                if let Some(token) = &session.reserved_cancellation {
-                    token.cancel();
-                }
-                if let Some(manager) = &permission_manager {
-                    manager.cancel_session_permissions(sid);
-                }
-                if let Some(turn) = &session.active_turn {
-                    turn.cancelled.cancel();
-                    handles.push((
-                        sid.clone(),
-                        turn.runtime_id.clone(),
-                        turn.native_session.clone(),
-                    ));
-                }
-            }
-        }
-        (sids, handles)
-    };
+    // The selection reads the registry, each session and the subagent tree
+    // separately, so it never nests them. A session that opens afterwards
+    // already sees the root permissions cancelled above.
+    let affected_ids: HashSet<_> = state
+        .session_registry
+        .ids()
+        .into_iter()
+        .filter(|id| {
+            state
+                .session_registry
+                .with_session(id, |session| {
+                    std::iter::once(&session.cwd)
+                        .chain(&session.additional_roots)
+                        .any(|cwd| cwd == root || root.strictly_contains_lexical(cwd.as_str()))
+                })
+                .unwrap_or(false)
+        })
+        .flat_map(|id| {
+            let descendants = state.subagents.descendants_of(&id);
+            std::iter::once(id).chain(descendants)
+        })
+        .collect();
+    let revoked_sessions: Vec<_> = affected_ids.into_iter().collect();
+    // Native adapters apply the sandbox at startup. Retire handles before more
+    // work can start so the next turn cannot reuse the previous sandbox.
+    let active_handles = cancel_session_work(state, &revoked_sessions, true);
     let revoked = match state.permission_manager() {
         Some(perm_mgr) => perm_mgr.revoke_workspace_hot(root).await,
         None => Ok(false),
@@ -456,7 +463,7 @@ pub(super) async fn revoke_workspace_hot(
 
     if let Some(manager) = &permission_manager {
         for sid in &revoked_sessions {
-            manager.revoke_step_outputs(sid).await;
+            manager.revoke_step_outputs(sid);
         }
     }
     if let Some(mcp_mgr) = state.mcp_manager() {

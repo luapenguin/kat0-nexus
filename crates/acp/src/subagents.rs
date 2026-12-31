@@ -252,20 +252,21 @@ pub(crate) async fn handle_subagent_spawn(
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
 
     let tree = state.session_registry.subagent_lifecycle.lock().await;
-    let (parent_roots, parent_selection, parent_cancellation) = {
-        let sessions = state.sessions.lock().await;
-        let Some(parent) = sessions.get(&parent_id) else {
-            return Err(JsonRpcError::new(
+    let (parent_roots, parent_selection, parent_cancellation) = state
+        .session_registry
+        .with_session(&parent_id, |parent| {
+            (
+                parent.root_set(),
+                parent.selection.clone(),
+                parent.cancellation.clone(),
+            )
+        })
+        .ok_or_else(|| {
+            JsonRpcError::new(
                 ERR_INVALID_PARAMS,
                 format!("unknown active parentSessionId '{parent_id}'"),
-            ));
-        };
-        (
-            parent.root_set(),
-            parent.selection.clone(),
-            parent.cancellation.clone(),
-        )
-    };
+            )
+        })?;
 
     let child_primary = match params.get("cwd") {
         None | Some(Value::Null) => parent_roots.primary().clone(),
@@ -357,7 +358,6 @@ pub(crate) async fn handle_subagent_spawn(
     let config_options = build_config_options_json(&catalog, &child_selection, negotiated_caps);
 
     {
-        let mut sessions = state.sessions.lock().await;
         let mut child_state = LogicalSessionState::new(
             child_roots.primary().clone(),
             child_selection,
@@ -366,8 +366,7 @@ pub(crate) async fn handle_subagent_spawn(
         );
         child_state.additional_roots = child_roots.additional().to_vec();
         child_state.parent_session_id = Some(parent_id.clone());
-        reservation.publish(&child_state.cancellation);
-        sessions.insert(child_id.clone(), child_state);
+        reservation.publish(|| child_state, |_| ())?;
     }
 
     slot.published = true;

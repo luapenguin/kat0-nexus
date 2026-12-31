@@ -13,6 +13,8 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 - ACP queues session requests independently. A full queue returns JSON-RPC error `-32000` for that session while other sessions can continue. A session close follows earlier requests in that session's queue. Requests stay ordered within each session, but session creation and requests for different sessions are no longer ordered relative to each other.
 - Each ACP connection is limited to 512 open logical sessions, including subagents. Loading or resuming an already open session uses its existing slot. Opening another session at the limit returns `-32000`.
 
+- Closing the ACP connection cancels the revocation watcher. Session queues get up to one second to drain before the remaining ones are aborted, and aborted prompt tasks get up to one more second to stop before SQLite shuts down.
+
 ## [0.6.0] - 2026-12-30
 
 ### Added

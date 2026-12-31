@@ -340,6 +340,7 @@ impl AcpServer {
 
         let revocation_watcher = crate::permissions::revocation::RevocationWatcher::spawn(
             permission_manager.authority(),
+            &self.state.cancellation,
         );
 
         Arc::new(Services {
