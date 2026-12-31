@@ -384,7 +384,8 @@ pub(super) async fn handle_session_new(
 
     {
         let mut sessions = state.sessions.lock().await;
-        let mut session_state = LogicalSessionState::new(cwd, selection, false);
+        let mut session_state =
+            LogicalSessionState::new(cwd, selection, false, &state.cancellation);
         session_state.additional_roots = root_set.additional().to_vec();
         sessions.insert(session_id.clone(), session_state);
     }
@@ -547,6 +548,7 @@ pub(super) async fn handle_session_load(
                     state.config.context.compression.is_active(),
                 ),
                 has_existing_title,
+                &state.cancellation,
             )
         });
         let notice_cwd = cwd.clone();

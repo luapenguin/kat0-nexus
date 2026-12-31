@@ -730,8 +730,8 @@ async fn acp_sequence_s2_send_now_cancel_followed_immediately_by_prompt() -> Tes
         client.close_and_join().await?;
     }
 
-    // 2. Optional bounded FIFO queue (`session.max_queued_prompts = 1`): 1 follow-up
-    //    waits and executes cleanly while overflow above capacity is rejected.
+    // 2. The optional bounded queue rejects overflow, and cancellation retires
+    //    prompts that were already waiting in the session queue.
     {
         let (codex, _agy) = build_multi_runtime_adapters()?;
         codex.set_block_until_released(true);
@@ -795,7 +795,7 @@ async fn acp_sequence_s2_send_now_cancel_followed_immediately_by_prompt() -> Tes
         let (r3, _) = client.read_until_response(t3, DEFAULT_IO_TIMEOUT).await?;
         assert_eq!(r3["error"]["code"], ERR_INVALID_PARAMS);
 
-        // Release Turn 1 via cancel so Turn 2 drains and completes cleanly.
+        // Both the active turn and the already queued prompt are cancelled.
         codex.set_block_until_released(false);
         client
             .send_notification("session/cancel", json!({ "sessionId": session_id }))
@@ -813,7 +813,8 @@ async fn acp_sequence_s2_send_now_cancel_followed_immediately_by_prompt() -> Tes
             }
         }
         assert_eq!(r1.ok_or("missing r1")?["result"]["stopReason"], "cancelled");
-        assert_eq!(r2.ok_or("missing r2")?["result"]["stopReason"], "end_turn");
+        assert_eq!(r2.ok_or("missing r2")?["result"]["stopReason"], "cancelled");
+        assert_eq!(codex.recorded_prompts().len(), 1);
 
         client.close_and_join().await?;
     }

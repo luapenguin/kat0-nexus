@@ -5,9 +5,11 @@
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::jsonrpc::{
@@ -37,7 +39,7 @@ struct Request {
     id: Value,
     method: String,
     params: Value,
-    prompt_cancelled: Option<Arc<AtomicBool>>,
+    prompt_cancelled: Option<Arc<CancellationToken>>,
 }
 
 impl AcpServer {
@@ -47,6 +49,7 @@ impl AcpServer {
         out_tx: &mpsc::Sender<Value>,
         outbound_rpc: &OutboundClientRpc,
     ) {
+        let _cancel_on_drop = self.state.cancellation.clone().drop_guard();
         let (request_tx, request_rx) = mpsc::channel(REQUEST_QUEUE_CAPACITY);
         let mut prompts = JoinSet::new();
         {
@@ -56,6 +59,7 @@ impl AcpServer {
                 () = &mut execute => {}
                 eof = self.read_requests(reader, request_tx, out_tx, outbound_rpc) => {
                     outbound_rpc.disconnect();
+                    self.state.cancellation.cancel();
                     if eof && tokio::time::timeout(DISPATCH_DRAIN_TIMEOUT, &mut execute).await.is_err() {
                         tracing::debug!("ACP dispatch drain exceeded its deadline");
                     }
@@ -63,6 +67,7 @@ impl AcpServer {
             }
         }
         outbound_rpc.disconnect();
+        self.state.cancellation.cancel();
         prompts.abort_all();
         while let Some(result) = prompts.join_next().await {
             self.report_prompt_join(result);
@@ -76,7 +81,6 @@ impl AcpServer {
         out_tx: &mpsc::Sender<Value>,
         outbound_rpc: &OutboundClientRpc,
     ) -> bool {
-        let mut pending_prompts = Vec::<(SessionId, Weak<AtomicBool>)>::new();
         loop {
             let frame = tokio::select! {
                 () = out_tx.closed() => return false,
@@ -84,23 +88,36 @@ impl AcpServer {
             };
             let sent = match frame {
                 Ok(Some(InboundFrame::Request { id, method, params })) => {
-                    pending_prompts.retain(|(_, cancelled)| cancelled.strong_count() > 0);
-                    let session_id = (method == "session/prompt")
-                        .then(|| session_id(&params))
-                        .flatten();
-                    let prompt_cancelled =
-                        (method == "session/prompt").then(|| Arc::new(AtomicBool::new(false)));
-                    let pending = session_id.zip(prompt_cancelled.as_ref().map(Arc::downgrade));
+                    let prompt_cancelled = if method == "session/prompt" {
+                        let session_id = session_id(&params);
+                        // Register under the session lock so cancellation sees either
+                        // the queued token or a prompt arriving after the control action.
+                        let sessions = self.state.sessions.lock().await;
+                        let parent = session_id
+                            .as_ref()
+                            .and_then(|id| sessions.get(id))
+                            .map_or(&self.state.cancellation, |session| &session.cancellation);
+                        let token = Arc::new(parent.child_token());
+                        {
+                            let mut pending = self
+                                .state
+                                .pending_prompts
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            pending.retain(|(_, token)| token.strong_count() > 0);
+                            pending.extend(session_id.map(|id| (id, Arc::downgrade(&token))));
+                        }
+                        Some(token)
+                    } else {
+                        None
+                    };
                     match requests.try_send(Request {
                         id,
                         method,
                         params,
                         prompt_cancelled,
                     }) {
-                        Ok(()) => {
-                            pending_prompts.extend(pending);
-                            true
-                        }
+                        Ok(()) => true,
                         Err(mpsc::error::TrySendError::Full(req)) => {
                             send_reader_error(out_tx, req.id, &busy("ACP request queue is full"))
                         }
@@ -113,13 +130,6 @@ impl AcpServer {
                             if let Some(id) = session_id(&params) {
                                 let mut targets = self.state.subagents.descendants_of(&id);
                                 targets.push(id);
-                                for (sid, cancelled) in &pending_prompts {
-                                    if targets.contains(sid)
-                                        && let Some(cancelled) = cancelled.upgrade()
-                                    {
-                                        cancelled.store(true, Ordering::Release);
-                                    }
-                                }
                                 if tokio::time::timeout(
                                     CONTROL_TIMEOUT,
                                     cancel_session(&self.state, &targets),

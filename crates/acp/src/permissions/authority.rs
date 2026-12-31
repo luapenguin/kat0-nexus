@@ -179,7 +179,7 @@ impl AuthorityTicket {
         let pending = pending.map(PendingPermission::cancellation_signal);
         Arc::new(move || {
             attempt.as_deref().is_some_and(Attempt::is_cancelled)
-                || pending.as_ref().is_some_and(|signal| *signal.borrow())
+                || pending.as_ref().is_some_and(|signal| signal.is_cancelled())
                 || outer.as_ref().is_some_and(|probe| probe())
         })
     }

@@ -9,8 +9,9 @@ use std::time::Duration;
 use agent_client_protocol::v1::schema::{CancelRequestNotification, RequestId};
 use kat0_nexus_core::jsonrpc::{JsonRpcError, build_notification, build_request};
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::permissions::pending::PendingPermissionRegistry;
 
@@ -95,7 +96,7 @@ impl Drop for CleanupFrame<'_> {
 pub(crate) struct OutboundClientRpc {
     out_tx: mpsc::Sender<Value>,
     pending: Mutex<Correlation>,
-    disconnected: watch::Sender<bool>,
+    disconnected: CancellationToken,
     /// Registry of permission decisions associated with this connection.
     pub(crate) permissions: PendingPermissionRegistry,
 }
@@ -145,7 +146,7 @@ impl OutboundClientRpc {
                 next_id: 1,
                 requests: Some(HashMap::new()),
             }),
-            disconnected: watch::Sender::new(false),
+            disconnected: CancellationToken::new(),
             permissions: PendingPermissionRegistry::default(),
         }
     }
@@ -179,10 +180,9 @@ impl OutboundClientRpc {
         method: &str,
         params: Value,
         enqueue_timeout: Duration,
-        cancellation: Option<&watch::Sender<bool>>,
+        cancellation: Option<&CancellationToken>,
         on_enqueue: impl FnOnce() -> Result<Option<Instant>, OutboundRpcError>,
     ) -> Result<Value, OutboundRpcError> {
-        let mut disconnected = self.disconnected.subscribe();
         let (response, rx) = oneshot::channel();
         let (id, request_id) = {
             let mut state = self.lock();
@@ -217,7 +217,7 @@ impl OutboundClientRpc {
         let frame = build_request(id, method, params);
         let cancelled = async {
             if let Some(signal) = cancellation {
-                let _ = signal.subscribe().wait_for(|value| *value).await;
+                signal.cancelled().await;
             } else {
                 std::future::pending::<()>().await;
             }
@@ -227,7 +227,7 @@ impl OutboundClientRpc {
         let permit = tokio::select! {
             biased;
             _ = &mut cancelled => return Err(OutboundRpcError::Cancelled),
-            _ = disconnected.wait_for(|closed| *closed) => return Err(OutboundRpcError::Disconnected),
+            _ = self.disconnected.cancelled() => return Err(OutboundRpcError::Disconnected),
             _ = async {
                 if let Some(deadline) = enqueue_deadline {
                     tokio::time::sleep_until(deadline).await;
@@ -244,11 +244,10 @@ impl OutboundClientRpc {
                 .as_mut()
                 .and_then(|map| map.get_mut(&id))
                 .ok_or(OutboundRpcError::Disconnected)?;
-            let cancelled = cancellation.map(watch::Sender::borrow);
-            if cancelled.as_ref().is_some_and(|value| **value) {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
                 return Err(OutboundRpcError::Cancelled);
             }
-            if *self.disconnected.borrow() {
+            if self.disconnected.is_cancelled() {
                 return Err(OutboundRpcError::Disconnected);
             }
             let deadline = on_enqueue()?;
@@ -293,7 +292,7 @@ impl OutboundClientRpc {
 
     /// Attempts synchronous notification from a dropped waiter.
     pub(crate) fn try_cleanup(&self, frame: Value) {
-        if !*self.disconnected.borrow() && self.out_tx.try_send(frame).is_err() {
+        if !self.disconnected.is_cancelled() && self.out_tx.try_send(frame).is_err() {
             tracing::warn!("could not queue abandoned ACP request cleanup");
         }
     }
@@ -324,9 +323,9 @@ impl OutboundClientRpc {
 
     /// Closes correlation and wakes permission, filesystem and elicitation waiters at EOF.
     pub(crate) fn disconnect(&self) {
-        self.disconnected.send_replace(true);
         self.permissions.cancel_all();
         let pending = self.lock().requests.take();
+        self.disconnected.cancel();
         drop(pending);
     }
 

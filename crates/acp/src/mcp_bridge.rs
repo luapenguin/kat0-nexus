@@ -185,7 +185,7 @@ impl McpCallGate for AcpMcpGate {
                 };
                 if !matches!(&session.lifecycle, TurnLifecycle::Running { turn_id } if turn_id == &turn.turn_id)
                     || !session.active_turn.as_ref().is_some_and(|active| {
-                        active.runtime_id == turn.runtime_id && !*active.cancelled.borrow()
+                        active.runtime_id == turn.runtime_id && !active.cancelled.is_cancelled()
                     })
                     || session.selection.permission_mode == SessionPermissionMode::DontAsk
                 {
@@ -272,7 +272,7 @@ impl McpCallGate for AcpMcpGate {
                     };
                     let cancelled = pending.cancellation_signal();
                     let complete = McpApprovalCompletion::new(
-                        move || !*cancelled.borrow(),
+                        move || !cancelled.is_cancelled(),
                         move |granted| {
                             Box::pin(async move {
                                 let granted = granted && !pending.is_cancelled();
@@ -314,7 +314,7 @@ mod tests {
     use kat0_nexus_runtimes::AgentRegistry;
     use kat0_nexus_store::AsyncSqliteStore;
     use serde_json::json;
-    use tokio::sync::{mpsc, watch};
+    use tokio::sync::mpsc;
     use tracing::instrument::WithSubscriber;
 
     use super::*;
@@ -382,11 +382,12 @@ mod tests {
         let session_id = SessionId::new("mcp-gate-test")?;
         let turn_id = TurnId::new("turn-1")?;
         let runtime_id = RuntimeId::new("codex")?;
-        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let cancel_tx = tokio_util::sync::CancellationToken::new();
         let mut logical = LogicalSessionState::new(
             root.clone(),
             SessionSelection::initial(&Default::default(), "codex", false),
             false,
+            &server.state().cancellation,
         );
         logical.lifecycle = TurnLifecycle::Running {
             turn_id: turn_id.clone(),

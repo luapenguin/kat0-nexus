@@ -114,8 +114,13 @@ impl WorkspacePermissionManager {
     pub(crate) fn begin_permission_attempt<'a>(
         &'a self,
         session: &'a SessionId,
+        turn: &tokio_util::sync::CancellationToken,
     ) -> pending::PermissionAttempt<'a> {
-        self.rpc.permissions.begin_attempt(session)
+        self.rpc.permissions.begin_turn_attempt(
+            session,
+            turn.child_token(),
+            kat0_nexus_core::timeouts::MAX_INTERACTIVE_APPROVAL_WAIT,
+        )
     }
 
     /// Cancels all pending permissions for `session` and stops its active attempt.

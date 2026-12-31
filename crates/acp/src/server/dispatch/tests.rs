@@ -13,7 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 
 use super::*;
 use crate::config_options::SessionSelection;
-use crate::server::{LogicalSessionState, TurnLifecycle};
+use crate::server::{ActiveTurn, LogicalSessionState, TurnLifecycle};
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 async fn make_server() -> TestResult<Arc<AcpServer>> {
@@ -55,6 +55,7 @@ async fn cancel_is_processed_while_catalog_request_is_blocked() -> TestResult<()
         cwd,
         SessionSelection::initial(&Default::default(), "test", false),
         false,
+        &server.state.cancellation,
     );
     session.lifecycle = TurnLifecycle::Running {
         turn_id: TurnId::new("active")?,
@@ -123,7 +124,7 @@ async fn cancel_is_processed_while_catalog_request_is_blocked() -> TestResult<()
 }
 
 #[tokio::test]
-async fn workspace_revocation_invalidates_policy_before_queued_requests_run() -> TestResult<()> {
+async fn workspace_revocation_cancels_existing_prompts_but_keeps_session_open() -> TestResult<()> {
     let server = make_server().await?;
     let temp = tempfile::tempdir()?;
     let cwd = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
@@ -132,6 +133,7 @@ async fn workspace_revocation_invalidates_policy_before_queued_requests_run() ->
         cwd.clone(),
         SessionSelection::initial(&Default::default(), "test", false),
         false,
+        &server.state.cancellation,
     );
     let runtime_id = RuntimeId::new("codex")?;
     session.native_sessions.insert(
@@ -196,6 +198,15 @@ async fn workspace_revocation_invalidates_policy_before_queued_requests_run() ->
     loop {
         let prompt = receive(&mut lines).await?;
         if prompt["id"] == 2 {
+            assert_eq!(prompt["result"]["stopReason"], "cancelled");
+            break;
+        }
+    }
+    send(&mut tx, json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+        "params": {"sessionId": session_id.as_str(), "prompt": [{"type": "text", "text": "/nexus-unknown"}]}})).await?;
+    loop {
+        let prompt = receive(&mut lines).await?;
+        if prompt["id"] == 3 {
             assert_eq!(prompt["result"]["stopReason"], "end_turn");
             break;
         }
@@ -311,6 +322,7 @@ async fn server_cancel_session_wakes_parent_and_subagent_permissions_with_cleanu
             cwd.clone(),
             SessionSelection::initial(&Default::default(), "codex", false),
             false,
+            &server.state.cancellation,
         );
         logical.lifecycle = TurnLifecycle::Running {
             turn_id: TurnId::new(format!("turn-{}", sid.as_str()))?,
@@ -450,6 +462,7 @@ async fn server_revoke_workspace_hot_wakes_pending_permission_with_cleanup() -> 
         cwd.clone(),
         SessionSelection::initial(&Default::default(), "codex", false),
         false,
+        &server.state.cancellation,
     );
     logical.lifecycle = TurnLifecycle::Running {
         turn_id: TurnId::new("turn-revoke")?,
@@ -532,5 +545,142 @@ async fn server_revoke_workspace_hot_wakes_pending_permission_with_cleanup() -> 
 
     client.shutdown().await?;
     tokio::time::timeout(Duration::from_secs(2), dispatch).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_tree_reaches_subagents_turns_and_tickets_but_never_parents() -> TestResult<()>
+{
+    use kat0_nexus_core::timeouts::MAX_INTERACTIVE_APPROVAL_WAIT;
+
+    let server = make_server().await?;
+    let temp = tempfile::tempdir()?;
+    let cwd = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let (out_tx, _out_rx) = mpsc::channel(8);
+    let rpc = OutboundClientRpc::new(out_tx);
+    let root = &server.state.cancellation;
+    let session = |parent: &CancellationToken| {
+        LogicalSessionState::new(
+            cwd.clone(),
+            SessionSelection::initial(&Default::default(), "test", false),
+            false,
+            parent,
+        )
+    };
+    let parent = session(root);
+    let first_child = session(&parent.cancellation);
+    let second_child = session(&parent.cancellation);
+    let other = session(root);
+    let ids = ["tree-first", "tree-second", "tree-parent", "tree-other"]
+        .map(SessionId::new)
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+    // Turn tokens hang off their session, and attempts and tickets off their turn,
+    // exactly as the ACP reader and `begin_permission_attempt` build them.
+    let turns = [&first_child, &second_child, &parent, &other]
+        .map(|session| session.cancellation.child_token());
+    let attempts = ids
+        .iter()
+        .zip(&turns)
+        .map(|(id, turn)| {
+            rpc.permissions.begin_turn_attempt(
+                id,
+                turn.child_token(),
+                MAX_INTERACTIVE_APPROVAL_WAIT,
+            )
+        })
+        .collect::<Vec<_>>();
+    let tickets = ids
+        .iter()
+        .map(|id| rpc.permissions.register_for_attempt(id, &cwd))
+        .collect::<Result<Vec<_>, _>>()?;
+    let live = |index: usize| !turns[index].is_cancelled() && !tickets[index].is_cancelled();
+
+    // A subagent cancellation stays inside the subagent.
+    first_child.cancellation.cancel();
+    assert!(turns[0].is_cancelled() && tickets[0].is_cancelled());
+    assert!(!parent.cancellation.is_cancelled() && live(1) && live(2) && live(3));
+
+    // Removing the parent session cascades to its remaining subagent only.
+    drop(parent);
+    assert!(second_child.cancellation.is_cancelled());
+    assert!(!live(1) && !live(2) && live(3));
+    assert!(!root.is_cancelled());
+
+    // The connection root reaches every remaining session, turn and ticket.
+    root.cancel();
+    assert!(other.cancellation.is_cancelled() && !live(3));
+    drop(tickets);
+    drop(attempts);
+    assert_eq!(rpc.permissions.total_pending_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancel_and_revoke_keep_the_session_while_close_cancels_it() -> TestResult<()> {
+    let server = make_server().await?;
+    let temp = tempfile::tempdir()?;
+    let cwd = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
+    let session_id = SessionId::new("send-now")?;
+    let session = LogicalSessionState::new(
+        cwd.clone(),
+        SessionSelection::initial(&Default::default(), "test", false),
+        false,
+        &server.state.cancellation,
+    );
+    let session_token = session.cancellation.clone();
+    server
+        .state
+        .sessions
+        .lock()
+        .await
+        .insert(session_id.clone(), session);
+    // Turns parent to the connection root, as for a prompt read before its
+    // session existed, so only the explicit control paths can cancel them.
+    let start_turn = async || -> TestResult<CancellationToken> {
+        let turn = server.state.cancellation.child_token();
+        let mut sessions = server.state.sessions.lock().await;
+        let session = sessions.get_mut(&session_id).ok_or("session closed")?;
+        session.lifecycle = TurnLifecycle::Running {
+            turn_id: TurnId::new("active")?,
+        };
+        session.reserved_cancellation = Some(turn.clone());
+        session.active_turn = Some(ActiveTurn {
+            model_id: "model".to_owned(),
+            runtime_id: RuntimeId::new("codex")?,
+            native_session: NativeSessionHandle {
+                runtime_id: RuntimeId::new("codex")?,
+                native_session_id: "native".to_owned(),
+            },
+            cancelled: turn.clone(),
+        });
+        Ok(turn)
+    };
+    let still_open = async || {
+        server.state.sessions.lock().await.contains_key(&session_id)
+            && !session_token.is_cancelled()
+    };
+
+    let turn = start_turn().await?;
+    server.cancel_session_for_test(&session_id).await;
+    assert!(turn.is_cancelled());
+    assert!(still_open().await);
+
+    let turn = start_turn().await?;
+    server.revoke_workspace_hot(&cwd).await?;
+    assert!(turn.is_cancelled());
+    assert!(still_open().await);
+
+    let turn = start_turn().await?;
+    crate::session_lifecycle::handle_session_close(
+        &server.state,
+        json!({"sessionId": session_id.as_str()}),
+    )
+    .await
+    .map_err(|err| err.message)?;
+    assert!(turn.is_cancelled());
+    assert!(session_token.is_cancelled());
+    assert!(!server.state.sessions.lock().await.contains_key(&session_id));
+    assert!(!server.state.cancellation.is_cancelled());
     Ok(())
 }

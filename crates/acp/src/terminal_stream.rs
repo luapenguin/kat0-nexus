@@ -25,7 +25,8 @@ use kat0_nexus_core::runtime::{
 use kat0_nexus_core::session::SessionId;
 use kat0_nexus_runtimes::{CommandCaptureOptions, WorkspaceSandbox};
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use kat0_nexus_core::text::truncate_utf8;
 
@@ -44,7 +45,7 @@ pub(crate) fn activity_id_is_bounded(id: &str) -> bool {
 /// Attempt-local delivery and cancellation for inline mediated commands.
 pub(crate) struct MediatedTerminalContext {
     pub(crate) sink: Mutex<TurnEventSink>,
-    pub(crate) cancelled: watch::Receiver<bool>,
+    pub(crate) cancelled: CancellationToken,
 }
 
 tokio::task_local! {
@@ -341,8 +342,8 @@ pub(crate) async fn run_sandbox_command_with_live_terminal(
         .ok();
     let stream_output = params.caps.terminal_output_meta && context.is_some();
     let cancelled = async move {
-        if let Some(mut cancelled) = context {
-            let _ = cancelled.wait_for(|cancelled| *cancelled).await;
+        if let Some(cancelled) = context {
+            cancelled.cancelled().await;
         } else {
             std::future::pending::<()>().await;
         }
@@ -471,7 +472,8 @@ mod tests {
         let workspace = tempfile::tempdir()?;
         let cwd = workspace.path().canonicalize()?;
         let root = CanonicalWorkspaceRoot::new(cwd.to_string_lossy().into_owned())?;
-        let (cancel, cancelled) = watch::channel(false);
+        let cancel = CancellationToken::new();
+        let cancelled = cancel.clone();
         let (pid_tx, pid_rx) = tokio::sync::oneshot::channel();
         let mut pid_tx = Some(pid_tx);
         let sink: TurnEventSink = Box::new(move |event| {
@@ -511,7 +513,7 @@ mod tests {
         let (result, pid) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(command, async {
                 let pid = pid_rx.await;
-                cancel.send_replace(true);
+                cancel.cancel();
                 pid
             })
         })
@@ -529,6 +531,50 @@ mod tests {
         assert!(
             !status.success(),
             "mediated process {pid} was still present"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mediated_command_under_a_cancelled_session_turn_stops_immediately()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = tempfile::tempdir()?;
+        let cwd = workspace.path().canonicalize()?;
+        let root = CanonicalWorkspaceRoot::new(cwd.to_string_lossy().into_owned())?;
+        // The turn token inherits a cancellation that happened before the
+        // command started, as after `session/cancel` or a session close.
+        let session = CancellationToken::new();
+        let turn = session.child_token();
+        session.cancel();
+        let sink: TurnEventSink = Box::new(|_| {});
+        let args = ["-c".to_owned(), "exec /bin/sleep 30".to_owned()];
+        let redactor = SecretRedactor::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            MEDIATED_TERMINAL_CONTEXT.scope(
+                MediatedTerminalContext {
+                    sink: Mutex::new(sink),
+                    cancelled: turn,
+                },
+                run_sandbox_command_with_live_terminal(LiveTerminalRunParams {
+                    caps: NegotiatedClientCapabilities::default(),
+                    workspace_root: &root,
+                    call_id: "pre-cancelled-command",
+                    terminal_id: "pre-cancelled-terminal",
+                    command: "/bin/sh",
+                    args: &args,
+                    timeout: Duration::from_secs(30),
+                    max_output_bytes: 1024,
+                    suffix_only: false,
+                    redactor: &redactor,
+                }),
+            ),
+        )
+        .await
+        .map_err(|_| "a cancelled turn still ran its mediated command")?;
+        assert!(
+            matches!(result, Err(CoreError::Runtime(message)) if message == "mediated command cancelled")
         );
         Ok(())
     }

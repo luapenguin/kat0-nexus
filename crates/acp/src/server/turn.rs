@@ -15,7 +15,7 @@ mod sink;
 pub(crate) use sink::permission_card;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use tokio_util::sync::CancellationToken;
 
 use agent_client_protocol::v1::schema::{PromptRequest, PromptResponse, StopReason};
 use kat0_nexus_core::capabilities::TraceParent;
@@ -57,7 +57,7 @@ pub(super) async fn handle_session_prompt(
     id: Value,
     params: Value,
     registered: oneshot::Sender<()>,
-    cancelled: Arc<AtomicBool>,
+    cancelled: Arc<CancellationToken>,
 ) {
     let result = execute_session_prompt(&state, &out_tx, params, registered, cancelled).await;
     let frame = match result {
@@ -72,9 +72,9 @@ async fn execute_session_prompt(
     out_tx: &mpsc::Sender<Value>,
     params: Value,
     registered: oneshot::Sender<()>,
-    cancelled: Arc<AtomicBool>,
+    cancelled: Arc<CancellationToken>,
 ) -> Result<Value, JsonRpcError> {
-    if cancelled.load(Ordering::Acquire) {
+    if cancelled.is_cancelled() {
         return cancelled_response();
     }
     let traceparent = TraceParent::from_meta_params(&params);
@@ -133,7 +133,7 @@ async fn execute_session_prompt(
         && prompt_resources.is_empty()
         && let Some(local_cmd) = parse_local_command(&prompt_text)
     {
-        if cancelled.load(Ordering::Acquire) {
+        if cancelled.is_cancelled() {
             return cancelled_response();
         }
         drop(cancelled);
@@ -144,8 +144,14 @@ async fn execute_session_prompt(
 
     let turn_id = new_turn_id().map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
-    let Some(reserved) =
-        reserve_turn_slot(state, &session_id, &turn_id, registered, cancelled).await?
+    let Some(reserved) = reserve_turn_slot(
+        state,
+        &session_id,
+        &turn_id,
+        registered,
+        Arc::clone(&cancelled),
+    )
+    .await?
     else {
         return cancelled_response();
     };
@@ -664,10 +670,10 @@ mod tests {
         let agy = RuntimeId::new("antigravity")?;
         let open_session = async || {
             let selection = SessionSelection::initial(&Default::default(), "test", false);
-            state.sessions.lock().await.insert(
-                sid.clone(),
-                LogicalSessionState::new(cwd.clone(), selection, false),
-            );
+            let mut session =
+                LogicalSessionState::new(cwd.clone(), selection, false, &state.cancellation);
+            session.reserved_cancellation = Some(session.cancellation.child_token());
+            state.sessions.lock().await.insert(sid.clone(), session);
         };
         let activate = async |runtime: &str, native_session: &str| {
             let runtime_id = RuntimeId::new(runtime)?;
