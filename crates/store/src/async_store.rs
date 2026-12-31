@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Non-blocking async facade over [`SqliteStore`] using a dedicated OS worker
-//! thread and a bounded `tokio::sync::mpsc` channel for backpressure.
+//! Non-blocking async facade over [`SqliteStore`]. One writer thread serializes
+//! writes and policy reads; file-backed WAL stores add up to four read-only
+//! threads for FTS5 searches. Every worker has a bounded `tokio::sync::mpsc`
+//! queue for backpressure.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use self::worker::{Source, SqliteWorker};
 use kat0_nexus_core::error::CoreError;
 use kat0_nexus_core::mcp::McpToolGrant;
 use kat0_nexus_core::permissions::{
@@ -24,34 +28,66 @@ use kat0_nexus_core::session::{
 use kat0_nexus_core::traits::{
     CatalogCache, McpGrantStore, NewSessionEvent, SessionRecallStore, SessionStore,
 };
-use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::sqlite::{SqliteStore, StoreHealth, WorkspaceScope};
 
-/// Upper bound on queued SQLite operations to provide explicit backpressure.
+mod worker;
+
+/// Upper bound on queued SQLite writes and queries sharing the writer.
 const WORKER_QUEUE_CAPACITY: usize = 256;
+const FTS_READER_LIMIT: usize = 4;
+const FTS_READER_QUEUE_CAPACITY: usize = 32;
 
-type StoreJob = Box<dyn FnOnce(&SqliteStore) + Send + 'static>;
-
-enum WorkerMessage {
-    Run(StoreJob),
-    Shutdown,
+struct FtsReader {
+    worker: SqliteWorker,
+    // Searches admitted to this reader and not yet finished or dropped.
+    in_flight: Arc<AtomicUsize>,
 }
 
-struct WorkerShutdown {
-    // Keep one slot free for shutdown, even when the operation queue is full.
-    permit: Mutex<Option<mpsc::OwnedPermit<WorkerMessage>>>,
-    completed: watch::Receiver<Option<Result<(), String>>>,
+struct FtsReadPool {
+    readers: Vec<FtsReader>,
+    next: AtomicUsize,
 }
 
-/// Cloneable async handle to a dedicated SQLite worker thread.
+impl FtsReadPool {
+    /// Picks the reader with the fewest searches in flight. The rotating start
+    /// spreads ties, and `min_by_key` keeps the first minimum it sees.
+    fn least_loaded(&self) -> Option<&FtsReader> {
+        let len = self.readers.len();
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % len.max(1);
+        self.readers
+            .iter()
+            .cycle()
+            .skip(start)
+            .take(len)
+            .min_by_key(|reader| reader.in_flight.load(Ordering::Relaxed))
+    }
+}
+
+/// Counts one search until its job finishes on the reader or is dropped.
+struct InFlight(Arc<AtomicUsize>);
+
+impl InFlight {
+    fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Cloneable async handle to SQLite workers with bounded request queues.
 ///
-/// Dropping all clones closes the bounded channel and shuts down the worker
-/// thread cleanly without blocking the Tokio reactor.
+/// One worker serializes writes and policy reads. File-backed WAL stores can
+/// serve FTS5 searches on separate read-only workers.
 #[derive(Clone)]
 pub struct AsyncSqliteStore {
-    tx: mpsc::Sender<WorkerMessage>,
-    shutdown: Arc<WorkerShutdown>,
+    writer: SqliteWorker,
+    fts_readers: Option<Arc<FtsReadPool>>,
 }
 
 impl fmt::Debug for AsyncSqliteStore {
@@ -112,100 +148,83 @@ impl AsyncSqliteStore {
             .await
     }
 
-    /// Opens a file-backed SQLite store on a dedicated worker thread.
+    /// Opens a file-backed SQLite store on a dedicated writer thread.
+    ///
+    /// It also tries to open up to four read-only WAL connections for FTS5
+    /// searches, limited by the available parallelism. Opening a reader can
+    /// fail, for example when the path goes through a symlink, which
+    /// `SQLITE_OPEN_NOFOLLOW` rejects. The store then keeps the readers that
+    /// did open, and with none it runs searches on the writer.
+    /// [`StoreHealth::fts_readers`] reports how many readers are active.
     pub async fn open(path: &Path) -> Result<Self, CoreError> {
-        Self::spawn_worker(Some(path.to_path_buf())).await
+        let writer =
+            SqliteWorker::open(Source::Writer(path.to_path_buf()), WORKER_QUEUE_CAPACITY).await?;
+        let limit = std::thread::available_parallelism()
+            .map_or(1, |count| count.get())
+            .min(FTS_READER_LIMIT);
+        let mut readers = Vec::with_capacity(limit);
+        for _ in 0..limit {
+            // Readers are optional; `StoreHealth::fts_readers` exposes the count.
+            let Ok(worker) = SqliteWorker::open(
+                Source::Reader(path.to_path_buf()),
+                FTS_READER_QUEUE_CAPACITY,
+            )
+            .await
+            else {
+                break;
+            };
+            readers.push(FtsReader {
+                worker,
+                in_flight: Arc::new(AtomicUsize::new(0)),
+            });
+        }
+        let fts_readers = (!readers.is_empty()).then(|| {
+            Arc::new(FtsReadPool {
+                readers,
+                next: AtomicUsize::new(0),
+            })
+        });
+        Ok(Self {
+            writer,
+            fts_readers,
+        })
     }
 
     /// Opens an in-memory SQLite store on a dedicated worker thread for tests.
     pub async fn open_in_memory() -> Result<Self, CoreError> {
-        Self::spawn_worker(None).await
-    }
-
-    async fn spawn_worker(path: Option<PathBuf>) -> Result<Self, CoreError> {
-        let (tx, mut rx) = mpsc::channel(WORKER_QUEUE_CAPACITY + 1);
-        let shutdown_permit = tx.clone().try_reserve_owned().map_err(|_| {
-            CoreError::Storage("failed to reserve SQLite worker shutdown slot".to_owned())
-        })?;
-        let (init_tx, init_rx) = oneshot::channel::<Result<(), CoreError>>();
-        let (completed_tx, completed) = watch::channel(None);
-
-        std::thread::Builder::new()
-            .name("nexus-sqlite-worker".to_owned())
-            .spawn(move || {
-                let store = match path {
-                    Some(ref db_path) => SqliteStore::open(db_path),
-                    None => SqliteStore::open_in_memory(),
-                };
-                let store = match store {
-                    Ok(store) => {
-                        let _ = init_tx.send(Ok(()));
-                        store
-                    }
-                    Err(err) => {
-                        let _ = init_tx.send(Err(err));
-                        return;
-                    }
-                };
-
-                while let Some(message) = rx.blocking_recv() {
-                    match message {
-                        WorkerMessage::Run(job) => job(&store),
-                        WorkerMessage::Shutdown => {
-                            rx.close();
-                            let optimized = store.optimize_on_close();
-                            let closed = store.close();
-                            completed_tx.send_replace(Some(
-                                closed.and(optimized).map_err(|err| err.to_string()),
-                            ));
-                            return;
-                        }
-                    }
-                }
-            })
-            .map_err(|err| CoreError::storage("failed to spawn sqlite worker thread", err))?;
-
-        init_rx.await.map_err(|_| {
-            CoreError::Storage("sqlite worker exited during initialization".into())
-        })??;
-
         Ok(Self {
-            tx,
-            shutdown: Arc::new(WorkerShutdown {
-                permit: Mutex::new(Some(shutdown_permit)),
-                completed,
-            }),
+            writer: SqliteWorker::open(Source::Memory, WORKER_QUEUE_CAPACITY).await?,
+            fts_readers: None,
         })
     }
 
     /// Drains accepted operations and waits up to `timeout` for SQLite to close.
     ///
     /// The first call rejects new work on all clones. If the deadline expires,
-    /// draining continues on the worker and a later call can await the same
-    /// outcome. A maintenance error is reported after closing the connection.
+    /// draining continues on the workers and a later call can await the same
+    /// outcome. A maintenance error is reported after closing the connections.
     pub async fn shutdown(&self, timeout: Duration) -> Result<(), CoreError> {
-        if let Some(permit) = self
-            .shutdown
-            .permit
-            .lock()
-            .map_err(|_| CoreError::Storage("SQLite worker admission lock poisoned".to_owned()))?
-            .take()
-        {
-            permit.send(WorkerMessage::Shutdown);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut result = self.writer.start_shutdown();
+        if let Some(pool) = &self.fts_readers {
+            for reader in &pool.readers {
+                result = result.and(reader.worker.start_shutdown());
+            }
         }
+        result = result.and(self.writer.wait_closed(deadline).await);
+        if let Some(pool) = &self.fts_readers {
+            for reader in &pool.readers {
+                result = result.and(reader.worker.wait_closed(deadline).await);
+            }
+        }
+        result
+    }
 
-        let mut completed = self.shutdown.completed.clone();
-        let result = tokio::time::timeout(timeout, completed.wait_for(Option::is_some))
-            .await
-            .map_err(|_| CoreError::Storage("SQLite worker shutdown exceeded its deadline".into()))?
-            .map_err(|_| {
-                CoreError::Storage("SQLite worker exited before confirming shutdown".into())
-            })?;
-        match result.as_ref() {
-            Some(Ok(())) => Ok(()),
-            Some(Err(error)) => Err(CoreError::Storage(error.clone())),
-            None => Err(CoreError::Storage("SQLite shutdown result missing".into())),
-        }
+    async fn run<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&SqliteStore) -> Result<T, CoreError> + Send + 'static,
+    ) -> Result<T, CoreError> {
+        self.writer.run(op).await
     }
 
     /// Refreshes SQLite planner statistics at startup of a long-lived connection.
@@ -213,42 +232,14 @@ impl AsyncSqliteStore {
         self.run(SqliteStore::optimize_on_open).await
     }
 
-    async fn run<T: Send + 'static>(
-        &self,
-        op: impl FnOnce(&SqliteStore) -> Result<T, CoreError> + Send + 'static,
-    ) -> Result<T, CoreError> {
-        let closed = || CoreError::Storage("SQLite worker is closed to new operations".to_owned());
-        let admission = || {
-            self.shutdown
-                .permit
-                .lock()
-                .map_err(|_| CoreError::Storage("SQLite worker admission lock poisoned".to_owned()))
-        };
-        if admission()?.is_none() {
-            return Err(closed());
-        }
-        let permit = self.tx.reserve().await.map_err(|_| closed())?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let job: StoreJob = Box::new(move |store| {
-            let _ = reply_tx.send(op(store));
-        });
-        {
-            // Serialize enqueueing with the shutdown marker. Reserving space
-            // above does not count as accepting the operation.
-            let admission = admission()?;
-            if admission.is_none() {
-                return Err(closed());
-            }
-            permit.send(WorkerMessage::Run(job));
-        }
-        reply_rx
-            .await
-            .map_err(|_| CoreError::Storage("sqlite worker dropped response".to_owned()))?
-    }
-
     /// Runs a non-blocking health check on the underlying SQLite database.
     pub async fn health_check(&self) -> Result<StoreHealth, CoreError> {
-        self.run(SqliteStore::health_check).await
+        let mut health = self.run(SqliteStore::health_check).await?;
+        health.fts_readers = self
+            .fts_readers
+            .as_ref()
+            .map_or(0, |pool| pool.readers.len());
+        Ok(health)
     }
 
     /// Ensures a logical session exists in storage.
@@ -372,6 +363,20 @@ impl AsyncSqliteStore {
         max_event_id: Option<EventId>,
     ) -> Result<Vec<SessionEvent>, CoreError> {
         let query = query.into();
+        if let Some(reader) = self
+            .fts_readers
+            .as_ref()
+            .and_then(|pool| pool.least_loaded())
+        {
+            let busy = InFlight::new(&reader.in_flight);
+            return reader
+                .worker
+                .run(move |store| {
+                    let _busy = busy;
+                    store.search_events_fts_snapshot(&session_id, &query, limit, max_event_id)
+                })
+                .await;
+        }
         self.run(move |s| s.search_events(&session_id, &query, limit, max_event_id))
             .await
     }
@@ -964,7 +969,160 @@ mod tests {
     use std::future::Future;
     use std::task::{Context, Waker};
 
+    use tokio::sync::oneshot;
+
     use super::*;
+
+    #[tokio::test]
+    async fn wal_search_observes_committed_events_while_writer_is_busy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("search.db");
+        let store = AsyncSqliteStore::open(&path).await?;
+        let id = SessionId::new("search-session")?;
+        let event_id = seed_searchable_event(&store, &id).await?;
+        let clone = store.clone();
+        let (entered, busy) = oneshot::channel();
+        let (release, resume) = oneshot::channel::<()>();
+        let stalled = tokio::spawn(async move {
+            clone
+                .run(move |_| {
+                    let _ = entered.send(());
+                    let _ = resume.blocking_recv();
+                    Ok(())
+                })
+                .await
+        });
+        busy.await?;
+
+        let matches = tokio::time::timeout(
+            Duration::from_secs(2),
+            store.search_events(id.clone(), "searchable", 5, Some(event_id)),
+        )
+        .await;
+        drop(release);
+        stalled.await??;
+        assert_eq!(
+            matches??.first().map(|found| found.event_id),
+            Some(event_id)
+        );
+        assert!(store.health_check().await?.permissions_restricted);
+        store.shutdown(Duration::from_secs(2)).await?;
+        assert!(
+            store
+                .clone()
+                .search_events(id, "searchable", 5, None)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    async fn seed_searchable_event(
+        store: &AsyncSqliteStore,
+        id: &SessionId,
+    ) -> Result<EventId, Box<dyn std::error::Error>> {
+        use kat0_nexus_core::session::{Criticality, EventKind, TurnId};
+
+        store.ensure_session(id.clone(), None, 1).await?;
+        let event = store
+            .append_event(NewSessionEvent {
+                session_id: id.clone(),
+                turn_id: TurnId::new("turn-search")?,
+                runtime_id: RuntimeId::new("test")?,
+                model_id: None,
+                kind: EventKind::UserPrompt,
+                criticality: Criticality::Compressible,
+                content: "Searchable WAL event".into(),
+                created_at_ms: 2,
+            })
+            .await?;
+        Ok(event.event_id)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_store_without_readers_searches_on_the_writer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let target = root.join("target.db");
+        let link = root.join("link.db");
+        AsyncSqliteStore::open(&target)
+            .await?
+            .shutdown(Duration::from_secs(2))
+            .await?;
+        std::os::unix::fs::symlink(&target, &link)?;
+
+        let store = AsyncSqliteStore::open(&link).await?;
+        assert!(store.fts_readers.is_none());
+        assert_eq!(store.health_check().await?.fts_readers, 0);
+        let id = SessionId::new("symlink-session")?;
+        let event_id = seed_searchable_event(&store, &id).await?;
+        let matches = store.search_events(id, "searchable", 5, None).await?;
+        assert_eq!(matches.first().map(|found| found.event_id), Some(event_id));
+        store.shutdown(Duration::from_secs(2)).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn searches_avoid_a_reader_that_is_still_busy() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("least-loaded.db");
+        let store = AsyncSqliteStore::open(&path).await?;
+        let Some(pool) = store.fts_readers.clone() else {
+            return Err("file-backed WAL store opened without FTS readers".into());
+        };
+        assert_eq!(store.health_check().await?.fts_readers, pool.readers.len());
+        if pool.readers.len() < 2 {
+            // One reader cannot show the selection policy on this host.
+            store.shutdown(Duration::from_secs(2)).await?;
+            return Ok(());
+        }
+        let id = SessionId::new("least-loaded-session")?;
+        let event_id = seed_searchable_event(&store, &id).await?;
+
+        let Some(busy) = pool.least_loaded() else {
+            return Err("reader pool is empty".into());
+        };
+        let counter = Arc::clone(&busy.in_flight);
+        let guard = InFlight::new(&counter);
+        let (entered, started) = oneshot::channel();
+        let (release, resume) = oneshot::channel::<()>();
+        let worker = busy.worker.clone();
+        let stalled = tokio::spawn(async move {
+            worker
+                .run(move |_| {
+                    let _guard = guard;
+                    let _ = entered.send(());
+                    let _ = resume.blocking_recv();
+                    Ok(())
+                })
+                .await
+        });
+        started.await?;
+
+        // Round-robin would send one of these searches to the stalled reader.
+        for _ in 0..pool.readers.len() * 2 {
+            let matches = tokio::time::timeout(
+                Duration::from_secs(2),
+                store.search_events(id.clone(), "searchable", 5, None),
+            )
+            .await??;
+            assert_eq!(matches.first().map(|found| found.event_id), Some(event_id));
+        }
+        drop(release);
+        stalled.await??;
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        assert!(
+            pool.readers
+                .iter()
+                .all(|reader| reader.in_flight.load(Ordering::Relaxed) == 0)
+        );
+        store.shutdown(Duration::from_secs(2)).await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn shutdown_drains_a_full_queue_and_can_be_awaited_again()
@@ -990,12 +1148,7 @@ mod tests {
 
         let session_id = SessionId::new("accepted-before-shutdown")?;
         for _ in 1..WORKER_QUEUE_CAPACITY {
-            assert!(
-                store
-                    .tx
-                    .try_send(WorkerMessage::Run(Box::new(|_| {})))
-                    .is_ok()
-            );
+            assert!(store.writer.try_enqueue_noop());
         }
         let accepted = store.ensure_session(session_id.clone(), None, 1000);
         tokio::pin!(accepted);
@@ -1005,7 +1158,7 @@ mod tests {
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_pending()
         );
-        assert_eq!(store.tx.capacity(), 0);
+        assert_eq!(store.writer.free_slots(), 0);
         let waiting = store.list_sessions();
         tokio::pin!(waiting);
         assert!(

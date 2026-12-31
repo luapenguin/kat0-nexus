@@ -171,4 +171,47 @@ lectores WAL solo si p99 supera 25 ms en las tres (una décima del intervalo
 de refresco). Evaluar el limitador de CPU por separado si al menos el 10 %
 de tareas de CPU en `spawn_blocking` esperan más de 25 ms hasta empezar en
 cada ejecución. Así se separa saturación sostenida de picos aislados y del
-tiempo de cómputo. Son criterios de decisión internos, pendientes de medición.
+tiempo de cómputo. Son los criterios internos de decisión para E5.
+
+### Decisión de E5
+
+La espera p99 del escritor superó 25 ms en las tres corridas de la línea
+base. La variante con lectores WAL redujo ese p99 a alrededor de 1 ms y
+mejoró la latencia de búsqueda FTS5 y de prompt. La búsqueda FTS5, también
+cuando se usa para recall o handoff, usa hasta cuatro conexiones de solo
+lectura con colas acotadas. Cada búsqueda va al lector con menos búsquedas
+en curso y usa una transacción breve. Las escrituras, los listados, las
+lecturas de políticas y la auditoría siguen en la conexión escritora. Las
+bases en memoria y las conexiones sin un lector WAL disponible resuelven
+la búsqueda en el escritor. `StoreHealth::fts_readers` y
+`kat0-nexus doctor` informan de cuántos lectores están activos.
+
+La medición conserva la capacidad de caché de 16 y la admisión actual de
+tareas de CPU a `spawn_blocking`. [Metodología y resultados](../benchmarks/e5/README.md)
+
+El cambio no mejora todas las métricas. Se aceptan estas contrapartidas:
+
+- **Mediana del escritor.** El p50 de la espera del escritor subió de
+  unos 0,12 ms a 0,20–0,22 ms. La explicación probable es que los turnos
+  ya no esperan detrás de las búsquedas y sus escrituras llegan más
+  juntas. El aumento es inferior a 0,1 ms, queda muy lejos del umbral de
+  25 ms y llega junto a una caída del p99 de 177–187 ms a menos de 1,1 ms.
+- **Cola de los lectores.** Parte de la contención pasa a los lectores.
+  Su espera registró un p99 de 197–238 ms, y un 43–46 % de las 2 011
+  búsquedas de cada corrida esperó más de 25 ms. Ese p99 es unas cuatro
+  veces el p99 de extremo a extremo de FTS5 (52 ms), lo que indica que la
+  cola larga se concentra en las 91 búsquedas de handoff de cada corrida.
+  Así, contribuye al p99 del prompt, de 544–587 ms frente a 872 ms en la
+  línea base. Elegir el lector con menos carga en lugar de uno rotatorio
+  no cambió estos valores, por lo que la cola procede de la profundidad
+  de las ráfagas y no del reparto. Ampliar el pool o reservar un lector
+  para el handoff solo se evaluará si una carga real lo justifica.
+- **Cobertura de CPU.** La decisión sobre CPU se apoya solo en los dos
+  puntos de `turn/handoff.rs`, con 155 muestras por corrida. Los otros
+  siete puntos de CPU del plan no se ejercitaron: `commands.rs`,
+  `permissions/authority.rs`, `redaction.rs`,
+  `session_handlers/images.rs`, `terminal_output.rs` y los dos de
+  `mcp/src/output.rs`. Queda como riesgo residual que alguno sature el
+  pool bloqueante con cargas de imágenes, salidas de terminal o salidas
+  MCP grandes. Si una medición posterior supera el umbral en esos puntos,
+  la decisión del limitador de CPU deberá revisarse.

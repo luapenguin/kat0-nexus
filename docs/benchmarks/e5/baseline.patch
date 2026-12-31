@@ -1,0 +1,442 @@
+--- a/crates/acp/Cargo.toml
++++ b/crates/acp/Cargo.toml
+@@ -48,3 +48,7 @@
+ 
+ [lints]
+ workspace = true
++
++[[test]]
++name = "e5_measure"
++path = "tests/e5_measure.rs"
+--- a/crates/acp/src/lib.rs
++++ b/crates/acp/src/lib.rs
+@@ -9,6 +9,19 @@
+ //! and clean child process-group teardown on `EOF`.
+ 
+ #![forbid(unsafe_code)]
++
++// Temporary E5 instrumentation. Measure blocking-pool wait, not work duration.
++macro_rules! e5_spawn_blocking {
++    ($work:expr) => {{
++        let queued = std::time::Instant::now();
++        let work = $work;
++        tokio::task::spawn_blocking(move || {
++            tracing::info!(target: "nexus_e5_cpu", site = file!(),
++                wait_ns = queued.elapsed().as_nanos() as u64);
++            work()
++        })
++    }};
++}
+ 
+ mod commands;
+ mod config_options;
+--- a/crates/acp/src/commands.rs
++++ b/crates/acp/src/commands.rs
+@@ -381,7 +381,7 @@
+         .map(|ev| ev.content)
+         .collect();
+     let pending_count = pending_contents.len();
+-    let est_tokens: usize = tokio::task::spawn_blocking(move || {
++    let est_tokens: usize = e5_spawn_blocking!(move || {
+         pending_contents
+             .iter()
+             .map(|content| count_tokens(content))
+--- a/crates/acp/src/permissions/authority.rs
++++ b/crates/acp/src/permissions/authority.rs
+@@ -1190,7 +1190,7 @@
+             let (output, blob) = if !is_error && redacted_output.len() > MAX_MCP_INLINE_BYTES {
+                 let text = redacted_output.to_owned();
+                 let (preview, blob) = if text.len() > REDACT_BLOCKING_THRESHOLD_BYTES {
+-                    match tokio::task::spawn_blocking(move || {
++                    match e5_spawn_blocking!(move || {
+                         spill_output(text, MAX_MCP_PREVIEW_BYTES)
+                     })
+                     .await
+--- a/crates/acp/src/redaction.rs
++++ b/crates/acp/src/redaction.rs
+@@ -11,7 +11,7 @@
+     if input.len() <= REDACT_BLOCKING_THRESHOLD_BYTES {
+         return redactor.redact(&input);
+     }
+-    tokio::task::spawn_blocking(move || redactor.redact(&input))
++    e5_spawn_blocking!(move || redactor.redact(&input))
+         .await
+         .unwrap_or_else(|_| "[output omitted: redaction failed]".to_owned())
+ }
+--- a/crates/acp/src/server/session_handlers/images.rs
++++ b/crates/acp/src/server/session_handlers/images.rs
+@@ -133,7 +133,7 @@
+             (image.approx_decoded_bytes() == decoded_bytes).then_some(image)
+         };
+         let image = if encoded_len > kat0_nexus_core::redaction::REDACT_BLOCKING_THRESHOLD_BYTES {
+-            tokio::task::spawn_blocking(validate).await.ok()??
++            e5_spawn_blocking!(validate).await.ok()??
+         } else {
+             validate()?
+         };
+--- a/crates/acp/src/server/turn/handoff.rs
++++ b/crates/acp/src/server/turn/handoff.rs
+@@ -325,7 +325,7 @@
+     redactor: &SharedRedactor,
+ ) -> Result<HandoffPackage, JsonRpcError> {
+     let sources = Arc::clone(sources);
+-    tokio::task::spawn_blocking(move || sources.build(&retrieved_events))
++    e5_spawn_blocking!(move || sources.build(&retrieved_events))
+         .await
+         .map_err(|err| {
+             core_to_rpc(
+@@ -543,7 +543,7 @@
+     }
+ 
+     // Offload CPU-bound BPE token counting over potentially large blobs to blocking pool.
+-    tokio::task::spawn_blocking(move || {
++    e5_spawn_blocking!(move || {
+         let mut refs = Vec::with_capacity(fetched_blobs.len());
+         let mut saved_tokens = 0usize;
+         for (hash, bytes) in fetched_blobs {
+--- a/crates/acp/src/terminal_output.rs
++++ b/crates/acp/src/terminal_output.rs
+@@ -19,7 +19,7 @@
+         return normalize(output, &redactor, max_bytes, suffix_only);
+     }
+     let exit_code = output.exit_code;
+-    tokio::task::spawn_blocking(move || normalize(output, &redactor, max_bytes, suffix_only))
++    e5_spawn_blocking!(move || normalize(output, &redactor, max_bytes, suffix_only))
+         .await
+         .unwrap_or_else(|_| MediatedCommandOutput {
+             exit_code,
+--- /dev/null
++++ b/crates/acp/tests/e5_measure.rs
+@@ -0,0 +1,230 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++
++//! Temporary benchmark for the E5 acceptance gate.
++
++#![allow(dead_code)]
++
++mod support;
++
++use std::collections::BTreeMap;
++use std::sync::{Arc, Mutex, PoisonError};
++use std::time::Duration;
++
++use kat0_nexus_core::config::NexusConfig;
++use kat0_nexus_core::redaction::SecretRedactor;
++use kat0_nexus_core::session::{Criticality, EventKind, RuntimeId, SessionId, TurnId};
++use kat0_nexus_core::traits::NewSessionEvent;
++use kat0_nexus_store::{AsyncSqliteStore, take_e5_worker_wait};
++use serde_json::{Value, json};
++use support::fake_acp_client::TestResult;
++use support::mock_runtime::{MockRuntimeAdapter, build_test_server};
++use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
++use tokio::task::JoinSet;
++use tokio::time::{Instant, timeout};
++use tracing::field::{Field, Visit};
++use tracing_subscriber::layer::{Context, SubscriberExt};
++use tracing_subscriber::{Layer, Registry};
++
++const SESSIONS: usize = 32;
++
++#[derive(Default)]
++struct CpuSample {
++    site: String,
++    wait: u64,
++}
++
++impl Visit for CpuSample {
++    fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
++    fn record_str(&mut self, field: &Field, value: &str) {
++        if field.name() == "site" {
++            self.site = value.to_owned();
++        }
++    }
++    fn record_u64(&mut self, field: &Field, value: u64) {
++        if field.name() == "wait_ns" {
++            self.wait = value;
++        }
++    }
++}
++
++type Samples = Arc<Mutex<BTreeMap<String, Vec<u64>>>>;
++
++struct MeasureCpu(Samples);
++
++impl Layer<Registry> for MeasureCpu {
++    fn enabled(&self, meta: &tracing::Metadata<'_>, _: Context<'_, Registry>) -> bool {
++        meta.target() == "nexus_e5_cpu"
++    }
++
++    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, Registry>) {
++        let mut sample = CpuSample::default();
++        event.record(&mut sample);
++        self.0.lock().unwrap_or_else(PoisonError::into_inner)
++            .entry(sample.site).or_default().push(sample.wait);
++    }
++}
++
++fn percentiles(samples: &[u64]) -> Value {
++    let mut sorted = samples.to_vec();
++    sorted.sort_unstable();
++    let select = |percent: usize| -> f64 {
++        sorted.get((sorted.len() * percent).div_ceil(100).saturating_sub(1))
++            .map_or(0.0, |&value| value as f64 / 1_000_000.0)
++    };
++    json!({"n":sorted.len(),"p50_ms":select(50),"p99_ms":select(99),
++        "over_25ms":sorted.iter().filter(|&&n| n>25_000_000).count()})
++}
++
++async fn send(writer: &mut (impl AsyncWriteExt + Unpin), value: Value) -> TestResult<()> {
++    writer.write_all(format!("{value}\n").as_bytes()).await?;
++    Ok(())
++}
++
++async fn response(reader: &mut Lines<impl AsyncBufReadExt + Unpin>) -> TestResult<Value> {
++    loop {
++        let line = timeout(Duration::from_secs(10), reader.next_line()).await??.ok_or("unexpected EOF")?;
++        let frame: Value = serde_json::from_str(&line)?;
++        if frame.get("method").is_none() && frame.get("id").is_some() {
++            if frame.get("error").is_some() {
++                return Err(format!("ACP error: {}", frame["error"]).into());
++            }
++            return Ok(frame);
++        }
++    }
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn measure_e5() -> TestResult<()> {
++    let seconds = std::env::var("NEXUS_E5_SECONDS").unwrap_or_else(|_| "60".into()).parse::<u64>()?;
++    let cache = std::env::var("NEXUS_E5_CACHE").unwrap_or_else(|_| "16-default".into());
++    let samples = Samples::default();
++    tracing::subscriber::set_global_default(Registry::default().with(MeasureCpu(Arc::clone(&samples))))?;
++    let temp = tempfile::tempdir()?;
++    let workspace = temp.path().join("workspace");
++    std::fs::create_dir(&workspace)?;
++    let store = AsyncSqliteStore::open(&temp.path().join("measure.db")).await?;
++    let mut config = NexusConfig::default();
++    config.mcp.enabled = false;
++    config.orchestrator.default_agent = "codex".into();
++    let adapter = Arc::new(MockRuntimeAdapter::new("codex","Mock","mock","Mock",vec![],"")?);
++    let alternate = Arc::new(MockRuntimeAdapter::new("antigravity","Mock","alt","Alt",vec![],"")?);
++    let server = build_test_server(config, store.clone(), vec![adapter,alternate], SecretRedactor::default(), false).await?;
++    let (client, connection) = tokio::io::duplex(1 << 20);
++    let (server_in, server_out) = tokio::io::split(connection);
++    let server = tokio::spawn(async move { server.serve_io(BufReader::new(server_in), server_out).await });
++    let (client_in, mut writer) = tokio::io::split(client);
++    let mut reader = BufReader::new(client_in).lines();
++    send(&mut writer,json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1}})).await?;
++    response(&mut reader).await?;
++    let mut ids = Vec::new();
++    let runtime = RuntimeId::new("codex")?;
++    for number in 0..SESSIONS {
++        send(&mut writer,json!({"jsonrpc":"2.0","id":number+1,"method":"session/new",
++            "params":{"cwd":workspace,"mcpServers":[]}})).await?;
++        let frame = response(&mut reader).await?;
++        ids.push(SessionId::new(frame["result"]["sessionId"].as_str().ok_or("missing sessionId")?)?);
++    }
++    for (number, id) in ids.iter().enumerate() {
++        for event in 0..96 {
++            store.append_event(NewSessionEvent {
++                session_id: id.clone(), turn_id: TurnId::new(format!("seed-{event}"))?,
++                runtime_id: runtime.clone(), model_id: Some("mock".into()),
++                kind: if event % 2 == 0 { EventKind::UserPrompt } else { EventKind::AssistantMessage },
++                criticality: Criticality::Compressible,
++                content: format!("History session {number}, entry {event}. {}", [
++                    "keyboard layout and environment configuration",
++                    "index refresh and pagination test coverage",
++                    "scheduler cancellation and boundary handling",
++                    "workspace retrieval and session diagnostics",
++                ][event%4].repeat(8)),
++                created_at_ms: 1_790_000_000_000 + i64::try_from(event)?,
++            }).await?;
++        }
++    }
++    take_e5_worker_wait();
++    samples.lock().unwrap_or_else(PoisonError::into_inner).clear();
++    let start = Instant::now();
++    let mut interval = tokio::time::interval(Duration::from_secs(1));
++    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
++    let mut read = BTreeMap::<&str, Vec<u64>>::new();
++    let mut prompts = Vec::new();
++    let mut turns = 0;
++    for wave in 0..seconds {
++        interval.tick().await;
++        if wave > 0 {
++            let index = (wave - 1) as usize % SESSIONS;
++            let model = if (wave - 1) as usize / SESSIONS % 2 == 0 { "antigravity:alt" } else { "codex:mock" };
++            send(&mut writer,json!({"jsonrpc":"2.0","id":500,"method":"session/set_config_option",
++                "params":{"sessionId":ids[index].as_str(),"configId":"model","value":model}})).await?;
++            response(&mut reader).await?;
++        }
++        let sent = Instant::now();
++        let write = async {
++            for (lane, id) in ids.iter().enumerate() {
++                let text = format!("Review the workspace retrieval diagnostics for lane {lane} and sample {wave}. {}",
++                    "Report the index behavior and outline boundary tests. ".repeat(20));
++                send(&mut writer,json!({"jsonrpc":"2.0","id":1000+lane,"method":"session/prompt",
++                    "params":{"sessionId":id.as_str(),"prompt":[{"type":"text","text":text}]}})).await?;
++            }
++            Ok::<_,Box<dyn std::error::Error + Send + Sync>>(())
++        };
++        let receive = async {
++            for _ in 0..SESSIONS {
++                let frame = response(&mut reader).await?;
++                if frame["result"]["stopReason"] != "end_turn" {
++                    return Err(format!("unexpected prompt result: {frame}").into());
++                }
++                prompts.push(sent.elapsed().as_nanos() as u64);
++                turns += 1;
++            }
++            Ok::<_,Box<dyn std::error::Error + Send + Sync>>(())
++        };
++        let lookup = async {
++            let mut tasks = JoinSet::new();
++            for (lane, id) in ids.iter().enumerate() {
++                let id = id.clone();
++                let store = store.clone();
++                tasks.spawn(async move {
++                    let start = Instant::now();
++                    let matches = store.search_events(id.clone(), "workspace retrieval diagnostics", 8, None).await?;
++                    if matches.is_empty() {
++                        return Err(kat0_nexus_core::error::CoreError::Runtime("no FTS matches".into()));
++                    }
++                    let fts = start.elapsed().as_nanos() as u64;
++                    let start = Instant::now();
++                    let name = match lane % 4 {
++                        0 => { store.get_session_summary(id).await?; "summary" }
++                        1 => { store.latest_event_id(id).await?; "latest" }
++                        2 => { store.list_runtime_sessions(id).await?; "native" }
++                        _ => { store.list_checkpoints(id).await?; "checkpoints" }
++                    };
++                    Ok((fts,name,start.elapsed().as_nanos() as u64))
++                });
++            }
++            while let Some(result) = tasks.join_next().await {
++                let (fts, name, wait) = result??;
++                read.entry("fts5").or_default().push(fts);
++                read.entry(name).or_default().push(wait);
++            }
++            Ok::<_,Box<dyn std::error::Error + Send + Sync>>(())
++        };
++        tokio::try_join!(write, receive, lookup)?;
++    }
++    // Include the quiet tail of the last wave in the measurement window.
++    tokio::time::sleep_until(start+Duration::from_secs(seconds)).await;
++    let worker = take_e5_worker_wait();
++    let samples = samples.lock().unwrap_or_else(PoisonError::into_inner);
++    let cpu = samples.values().flatten().copied().collect::<Vec<_>>();
++    assert!(!worker.is_empty());
++    assert!(!cpu.is_empty());
++    assert_eq!(turns, seconds as usize * SESSIONS);
++    println!("E5_RESULT {}",json!({"capacity":cache,"turns":turns,"seconds":start.elapsed().as_secs_f64(),
++        "queue":percentiles(&worker),"cpu":percentiles(&cpu),"prompts":percentiles(&prompts),
++        "cpu_sites":samples.iter().map(|(k,v)|(k,percentiles(v))).collect::<BTreeMap<_,_>>(),
++        "reads":read.iter().map(|(k,v)|(k,percentiles(v))).collect::<BTreeMap<_,_>>()
++    }));
++    drop(samples);
++    writer.shutdown().await?;
++    server.await??;
++    Ok(())
++}
+--- a/crates/mcp/src/lib.rs
++++ b/crates/mcp/src/lib.rs
+@@ -14,6 +14,19 @@
+ //! configurations read-only without modifying user files.
+ 
+ #![forbid(unsafe_code)]
++
++// Temporary E5 instrumentation. Measure blocking-pool wait, not work duration.
++macro_rules! e5_spawn_blocking {
++    ($work:expr) => {{
++        let queued = std::time::Instant::now();
++        let work = $work;
++        tokio::task::spawn_blocking(move || {
++            tracing::info!(target: "nexus_e5_cpu", site = file!(),
++                wait_ns = queued.elapsed().as_nanos() as u64);
++            work()
++        })
++    }};
++}
+ 
+ mod broker;
+ mod bypass;
+--- a/crates/mcp/src/output.rs
++++ b/crates/mcp/src/output.rs
+@@ -22,7 +22,7 @@
+     if input.len() <= REDACT_BLOCKING_THRESHOLD_BYTES {
+         return redactor.redact(&input);
+     }
+-    tokio::task::spawn_blocking(move || redactor.redact(&input))
++    e5_spawn_blocking!(move || redactor.redact(&input))
+         .await
+         .unwrap_or_else(|_| "[output omitted: redaction failed]".to_owned())
+ }
+@@ -49,7 +49,7 @@
+         output = if output.len() <= REDACT_BLOCKING_THRESHOLD_BYTES {
+             compact_json(output, &redactor)
+         } else {
+-            tokio::task::spawn_blocking(move || compact_json(output, &redactor))
++            e5_spawn_blocking!(move || compact_json(output, &redactor))
+                 .await
+                 .unwrap_or_else(|_| "[output omitted: JSON processing failed]".to_owned())
+         };
+--- a/crates/store/src/lib.rs
++++ b/crates/store/src/lib.rs
+@@ -40,3 +40,6 @@
+     let store = sqlite::SqliteStore::open_bm25_benchmark()?;
+     f(&store)
+ }
++
++#[doc(hidden)]
++pub use async_store::take_e5_worker_wait;
+--- a/crates/store/src/async_store.rs
++++ b/crates/store/src/async_store.rs
+@@ -30,6 +30,13 @@
+ 
+ /// Upper bound on queued SQLite operations to provide explicit backpressure.
+ const WORKER_QUEUE_CAPACITY: usize = 256;
++static E5_WORKER_WAIT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
++
++/// Takes worker queue-wait samples for the temporary E5 benchmark.
++pub fn take_e5_worker_wait() -> Vec<u64> {
++    std::mem::take(&mut *E5_WORKER_WAIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
++}
++
+ 
+ type StoreJob = Box<dyn FnOnce(&SqliteStore) + Send + 'static>;
+ 
+@@ -229,9 +236,6 @@
+         }
+         let permit = self.tx.reserve().await.map_err(|_| closed())?;
+         let (reply_tx, reply_rx) = oneshot::channel();
+-        let job: StoreJob = Box::new(move |store| {
+-            let _ = reply_tx.send(op(store));
+-        });
+         {
+             // Serialize enqueueing with the shutdown marker. Reserving space
+             // above does not count as accepting the operation.
+@@ -239,6 +243,12 @@
+             if admission.is_none() {
+                 return Err(closed());
+             }
++            let queued = std::time::Instant::now();
++            let job: StoreJob = Box::new(move |store| {
++                let wait = queued.elapsed().as_nanos() as u64;
++                E5_WORKER_WAIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(wait);
++                let _ = reply_tx.send(op(store));
++            });
+             permit.send(WorkerMessage::Run(job));
+         }
+         reply_rx
+--- a/crates/store/src/sqlite.rs
++++ b/crates/store/src/sqlite.rs
+@@ -145,6 +145,9 @@
+         }
+ 
+         apply_migrations(&mut conn)?;
++        if let Some(capacity) = std::env::var("NEXUS_E5_CACHE").ok().and_then(|value| value.parse().ok()) {
++            conn.set_prepared_statement_cache_capacity(capacity);
++        }
+ 
+         Ok(Self {
+             conn: Mutex::new(conn),
