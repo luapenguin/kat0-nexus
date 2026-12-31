@@ -330,16 +330,10 @@ async fn apply_config_option_mutation(
     Ok(updated_options)
 }
 
-async fn cancel_sessions_and_handles(
+async fn cancel_native_handles(
     state: &ServerState,
-    session_ids: &[SessionId],
     active_handles: Vec<(SessionId, RuntimeId, NativeSessionHandle)>,
 ) {
-    if let Some(broker) = state.elicitation_broker() {
-        for sid in session_ids {
-            broker.cancel_session_elicitations(sid).await;
-        }
-    }
     for (sid, runtime_id, native_session) in active_handles {
         if let Some(adapter) = state.registry.adapter(&runtime_id) {
             let _ = adapter.cancel_turn(&sid, &native_session).await;
@@ -392,7 +386,7 @@ pub(super) async fn cancel_session(state: &ServerState, target_ids: &[SessionId]
         handles
     };
 
-    cancel_sessions_and_handles(state, target_ids, active_handles).await;
+    cancel_native_handles(state, active_handles).await;
 }
 
 pub(super) async fn handle_workspace_revoke_notification(
@@ -491,7 +485,7 @@ pub(super) async fn revoke_workspace_hot(
             mcp_mgr.revoke_session(sid).await;
         }
     }
-    cancel_sessions_and_handles(state, &revoked_sessions, active_handles).await;
+    cancel_native_handles(state, active_handles).await;
     // Reopening a logical session can load persisted native handles. Retire the
     // corresponding runtime slots so none of those handles can regain the old sandbox.
     for sid in &revoked_sessions {

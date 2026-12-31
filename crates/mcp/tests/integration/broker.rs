@@ -458,7 +458,11 @@ async fn builtin_session_recall_and_resolve_payload_ref_enforce_isolation_and_re
     assert_eq!(unbound.is_error, Some(true));
 
     client.cancel().await?;
-    let token = broker.issue_session_token(sid_a, CanonicalWorkspaceRoot::new("/workspace-a")?)?;
+    let token = broker.issue_session_token(
+        sid_a,
+        CanonicalWorkspaceRoot::new("/workspace-a")?,
+        &tokio_util::sync::CancellationToken::new(),
+    )?;
     let mut cfg = StreamableHttpClientTransportConfig::with_uri(broker.endpoint_url());
     cfg.auth_header = Some(token.expose_secret().to_owned());
     let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), cfg);
@@ -771,8 +775,16 @@ async fn stage2_broker_per_session_isolation_origin_body_limit_qualified_grants_
         too_big.status()
     );
 
-    let tok_a = broker.issue_session_token(sid_a.clone(), ws_a.clone())?;
-    let tok_b = broker.issue_session_token(sid_b.clone(), ws_b.clone())?;
+    let tok_a = broker.issue_session_token(
+        sid_a.clone(),
+        ws_a.clone(),
+        &tokio_util::sync::CancellationToken::new(),
+    )?;
+    let tok_b = broker.issue_session_token(
+        sid_b.clone(),
+        ws_b.clone(),
+        &tokio_util::sync::CancellationToken::new(),
+    )?;
     assert_eq!(
         shared_redactor.redact(tok_a.expose_secret()),
         "[REDACTED]",
@@ -1318,8 +1330,11 @@ async fn broker_deadline_excludes_approval_and_bounds_upstream_execution()
         LocalHttpBroker::start_scoped(BrokerBindTarget::ephemeral_loopback(), true, scoped_service)
             .await?;
     let ws = CanonicalWorkspaceRoot::new("/workspace/negotiated-timeout")?;
-    let scoped_token =
-        scoped_broker.issue_session_token(SessionId::new("negotiated-session")?, ws)?;
+    let scoped_token = scoped_broker.issue_session_token(
+        SessionId::new("negotiated-session")?,
+        ws,
+        &tokio_util::sync::CancellationToken::new(),
+    )?;
     let negotiated_resp = http
         .post(scoped_broker.endpoint_url())
         .bearer_auth(scoped_token.expose_secret())
@@ -1473,8 +1488,16 @@ async fn broker_http_cancel_and_disconnect_drop_pending_approval_without_invokin
     let ws_c = ws.clone();
     let session_a = SessionId::new("mcp-cancel-session-a")?;
     let session_b = SessionId::new("mcp-cancel-session-b")?;
-    let token_a = broker.issue_session_token(session_a.clone(), ws.clone())?;
-    let token_b = broker.issue_session_token(session_b.clone(), ws)?;
+    let token_a = broker.issue_session_token(
+        session_a.clone(),
+        ws.clone(),
+        &tokio_util::sync::CancellationToken::new(),
+    )?;
+    let token_b = broker.issue_session_token(
+        session_b.clone(),
+        ws,
+        &tokio_util::sync::CancellationToken::new(),
+    )?;
     let http = reqwest::Client::new();
     let post_with = |tok: &SecretString, body: Value| {
         http.post(broker.endpoint_url())
@@ -1597,7 +1620,11 @@ async fn broker_http_cancel_and_disconnect_drop_pending_approval_without_invokin
     wait_dropped(before_b_revoke + 64).await?;
     drop(responses);
     let session_c = SessionId::new("mcp-cancel-session-c")?;
-    let token_c = broker.issue_session_token(session_c.clone(), ws_c.clone())?;
+    let token_c = broker.issue_session_token(
+        session_c.clone(),
+        ws_c.clone(),
+        &tokio_util::sync::CancellationToken::new(),
+    )?;
     let mut recovered_all = Vec::with_capacity(64);
     for idx in 1..=64_u64 {
         let resp = post_with(
@@ -1618,7 +1645,8 @@ async fn broker_http_cancel_and_disconnect_drop_pending_approval_without_invokin
     // Case D1: Post-header SSE body drop alone (no notifications/cancelled) triggers
     // rmcp's CancelOnDisconnect -> RequestContext.ct -> drops approval with 0 upstream calls.
     let session_d = SessionId::new("mcp-cancel-session-d")?;
-    let token_d = broker.issue_session_token(session_d, ws_c)?;
+    let token_d =
+        broker.issue_session_token(session_d, ws_c, &tokio_util::sync::CancellationToken::new())?;
     let post_header_resp = post_with(
         &token_d,
         json!({"jsonrpc":"2.0","id":4001,"method":"tools/call","params":{"name":"cancel_tool"}}),
@@ -1812,8 +1840,16 @@ async fn broker_64_negotiated_approvals_do_not_block_tools_list_cancel_or_fail_f
     let ws = CanonicalWorkspaceRoot::new("/workspace/sat-negotiated")?;
     let session_a = SessionId::new("mcp-sat-session-a")?;
     let session_b = SessionId::new("mcp-sat-session-b")?;
-    let token_a = broker.issue_session_token(session_a.clone(), ws.clone())?;
-    let token_b = broker.issue_session_token(session_b.clone(), ws)?;
+    let token_a = broker.issue_session_token(
+        session_a.clone(),
+        ws.clone(),
+        &tokio_util::sync::CancellationToken::new(),
+    )?;
+    let token_b = broker.issue_session_token(
+        session_b.clone(),
+        ws,
+        &tokio_util::sync::CancellationToken::new(),
+    )?;
     let http = reqwest::Client::new();
     let endpoint = broker.endpoint_url().to_owned();
 
@@ -2002,6 +2038,7 @@ async fn broker_bounds_concurrent_body_reads_fail_fast_and_recovers_on_disconnec
     let token = broker.issue_session_token(
         session.clone(),
         CanonicalWorkspaceRoot::new("/workspace/ingress")?,
+        &tokio_util::sync::CancellationToken::new(),
     )?;
     let endpoint = broker.endpoint_url().to_owned();
     let authority = endpoint

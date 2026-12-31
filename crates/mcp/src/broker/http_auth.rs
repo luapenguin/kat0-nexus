@@ -390,13 +390,14 @@ impl LocalHttpBroker {
     /// Issues an isolated per-session Bearer token bound permanently to
     /// `(session_id, workspace_root)` so concurrent ACP sessions on this broker
     /// never share workspace grant scope or `session_recall` visibility (`S-H7`).
+    /// Reuses a live binding for the same logical session and workspace.
+    /// Closing the owning session cancels the binding and invalidates its token.
     pub fn issue_session_token(
         &self,
         session_id: SessionId,
         workspace_root: CanonicalWorkspaceRoot,
+        session_cancellation: &CancellationToken,
     ) -> Result<SecretString, CoreError> {
-        let token = generate_ephemeral_session_token()?;
-        let key = *blake3::hash(token.expose_secret().as_bytes()).as_bytes();
         let mut guard = self
             .session_tokens
             .write()
@@ -405,6 +406,16 @@ impl LocalHttpBroker {
             return Err(CoreError::PermissionDenied(
                 "MCP broker was revoked".to_owned(),
             ));
+        }
+        if session_cancellation.is_cancelled() {
+            return Err(CoreError::PermissionDenied("MCP session was closed".into()));
+        }
+        if let Some(entry) = guard.values().find(|entry| {
+            entry.binding.identity.session_id == session_id
+                && entry.binding.identity.workspace_root == workspace_root
+                && !entry.binding.revoked.is_cancelled()
+        }) {
+            return Ok(entry.token.clone());
         }
         Self::revoke_matching(&mut guard, &self.inflight_requests, |identity| {
             identity.session_id == session_id
@@ -415,6 +426,9 @@ impl LocalHttpBroker {
                 limit: MAX_ACTIVE_SESSION_TOKENS,
             });
         }
+        let revoked = session_cancellation.child_token();
+        let token = generate_ephemeral_session_token()?;
+        let key = *blake3::hash(token.expose_secret().as_bytes()).as_bytes();
         let redaction = self
             .service
             .redactor()
@@ -428,7 +442,7 @@ impl LocalHttpBroker {
                         session_id,
                         workspace_root,
                     },
-                    revoked: CancellationToken::new(),
+                    revoked,
                     _redaction: Arc::new(redaction),
                 },
             },
@@ -590,8 +604,9 @@ async fn require_local_auth(
             .read()
             .unwrap_or_else(PoisonError::into_inner);
         guard.get(&provided_hash).and_then(|entry| {
-            constant_time_eq(provided.as_bytes(), entry.token.expose_secret().as_bytes())
-                .then(|| entry.binding.clone())
+            (!entry.binding.revoked.is_cancelled()
+                && constant_time_eq(provided.as_bytes(), entry.token.expose_secret().as_bytes()))
+            .then(|| entry.binding.clone())
         })
     };
 

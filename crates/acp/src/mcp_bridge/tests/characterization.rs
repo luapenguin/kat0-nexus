@@ -44,6 +44,7 @@ struct PausedWriter {
     store: AsyncSqliteStore,
     boundary: Gate,
     pause: Option<PauseAt>,
+    recall: Option<Arc<Gate>>,
 }
 
 impl McpGrantStore for PausedWriter {
@@ -96,7 +97,12 @@ impl SessionRecallStore for PausedWriter {
         limit: usize,
         max: Option<EventId>,
     ) -> BoxFuture<'_, Result<Vec<SessionEvent>, CoreError>> {
-        SessionRecallStore::search_events(&self.store, id, query, limit, max)
+        Box::pin(async move {
+            if let Some(recall) = &self.recall {
+                recall.pause().await;
+            }
+            SessionRecallStore::search_events(&self.store, id, query, limit, max).await
+        })
     }
 
     fn get_payload_blob(
@@ -119,6 +125,21 @@ impl SessionRecallStore for PausedWriter {
 struct Upstream {
     in_flight: Gate,
     calls: AtomicU64,
+    abandoned: Notify,
+}
+
+// Signals when the broker drops an upstream call before it finishes.
+struct AbandonOnDrop<'a> {
+    abandoned: &'a Notify,
+    finished: bool,
+}
+
+impl Drop for AbandonOnDrop<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.abandoned.notify_one();
+        }
+    }
 }
 
 impl McpUpstreamClient for Upstream {
@@ -148,7 +169,12 @@ impl McpUpstreamClient for Upstream {
     ) -> BoxFuture<'_, Result<McpToolInvocationResult, CoreError>> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::Relaxed);
+            let mut guard = AbandonOnDrop {
+                abandoned: &self.abandoned,
+                finished: false,
+            };
             self.in_flight.pause().await;
+            guard.finished = true;
             Ok(McpToolInvocationResult {
                 text: "inspection-finished".into(),
                 structured: None,
@@ -186,6 +212,41 @@ impl Interleaving {
             Self::CancelInFlight => None,
         }
     }
+
+    // Progressive discovery also exposes `nexus_search_tools`, whose
+    // concurrency with a cancelled turn E4 criterion 25 checks.
+    const fn discovery_mode(self) -> ToolDiscoveryMode {
+        match self {
+            Self::CancelInFlight => ToolDiscoveryMode::Progressive,
+            _ => ToolDiscoveryMode::Direct,
+        }
+    }
+}
+
+// Extracts the JSON-RPC response from a JSON or SSE broker body.
+fn rpc_response(body: &str) -> Result<Value, Box<dyn std::error::Error>> {
+    if let Ok(value) = serde_json::from_str::<Value>(body) {
+        return Ok(value);
+    }
+    body.lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
+        .find(|value| value.get("id").is_some())
+        .ok_or_else(|| format!("no JSON-RPC response in {body}").into())
+}
+
+// Asserts that a `tools/call` body is a successful tool result.
+fn assert_tool_succeeded(body: &str) -> TestResult {
+    let response = rpc_response(body)?;
+    let result = response
+        .get("result")
+        .ok_or_else(|| format!("{response}"))?;
+    assert_ne!(
+        result.get("isError"),
+        Some(&Value::Bool(true)),
+        "{response}"
+    );
+    Ok(())
 }
 
 async fn start_broker(
@@ -193,6 +254,16 @@ async fn start_broker(
     gate: AcpMcpGate,
     writer: Arc<PausedWriter>,
     upstream: Arc<Upstream>,
+) -> Result<LocalHttpBroker, CoreError> {
+    start_broker_with(server, gate, writer, upstream, ToolDiscoveryMode::Direct).await
+}
+
+async fn start_broker_with(
+    server: &AcpServer,
+    gate: AcpMcpGate,
+    writer: Arc<PausedWriter>,
+    upstream: Arc<Upstream>,
+    discovery_mode: ToolDiscoveryMode,
 ) -> Result<LocalHttpBroker, CoreError> {
     let registry = ToolRegistry::new(vec![upstream]);
     assert!(registry.refresh().await.is_empty());
@@ -205,7 +276,7 @@ async fn start_broker(
         registry,
         McpBrokerServiceConfig {
             broker_budget: Duration::from_secs(10),
-            discovery_mode: ToolDiscoveryMode::Direct,
+            discovery_mode,
             permissions: McpPermissions::default(),
             read_only: false,
             limits: Default::default(),
@@ -233,22 +304,54 @@ async fn run_call(case: Interleaving) -> TestResult {
         ..
     } = setup_gate_with_store(None, store.clone()).await?;
     let _attempt = rpc.permissions.begin_attempt(&session_id);
+    let recall = matches!(case, Interleaving::CancelInFlight).then(|| Arc::new(Gate::default()));
     let writer = Arc::new(PausedWriter {
         store,
         boundary: Gate::default(),
         pause: case.pause(),
+        recall: recall.clone(),
     });
     let other = AsyncSqliteStore::open(&path).await?;
     let upstream = Arc::new(Upstream::default());
-    let mut broker = start_broker(&server, gate, writer.clone(), upstream.clone()).await?;
-    let token = broker.issue_session_token(session_id.clone(), root.clone())?;
-    let call = reqwest::Client::builder()
-        .no_proxy()
-        .build()?
-        .post(broker.endpoint_url())
-        .bearer_auth(token.expose_secret())
-        .header("accept", "application/json, text/event-stream")
-        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inspect"}}));
+    let mut broker = start_broker_with(
+        &server,
+        gate,
+        writer.clone(),
+        upstream.clone(),
+        case.discovery_mode(),
+    )
+    .await?;
+    let parent = server.state().sessions.lock().await[&session_id]
+        .cancellation
+        .clone();
+    let token = broker.issue_session_token(session_id.clone(), root.clone(), &parent)?;
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let send = |id, name, arguments| {
+        client.post(broker.endpoint_url())
+            .bearer_auth(token.expose_secret())
+            .header("accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}}))
+    };
+    let call = match case.discovery_mode() {
+        ToolDiscoveryMode::Progressive => send(
+            1,
+            kat0_nexus_mcp::PROGRESSIVE_CALL_TOOL,
+            json!({"name":"inspect","arguments":{}}),
+        ),
+        ToolDiscoveryMode::Direct => send(1, "inspect", json!({})),
+    };
+    let recall_response = async {
+        if recall.is_some() {
+            let body = send(2, "session_recall", json!({"query":"example"}))
+                .send()
+                .await?
+                .error_for_status()?
+                .text()
+                .await?;
+            assert_tool_succeeded(&body)?;
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
     let response = async {
         let body = call.send().await?.error_for_status()?.text().await?;
         Ok::<_, Box<dyn std::error::Error>>(body)
@@ -295,24 +398,56 @@ async fn run_call(case: Interleaving) -> TestResult {
             }
             Interleaving::CancelInFlight => {
                 upstream.in_flight.entered.notified().await;
+                let recall = recall.as_ref().ok_or("missing recall gate")?;
+                recall.entered.notified().await;
                 server.cancel_session_for_test(&session_id).await;
-                let sessions = server.state().sessions.lock().await;
-                let active = sessions[&session_id]
-                    .active_turn
-                    .as_ref()
-                    .ok_or("missing turn")?;
-                assert!(active.cancelled.is_cancelled());
+                assert!(!parent.is_cancelled());
+                recall.resume.notify_one();
+                {
+                    let sessions = server.state().sessions.lock().await;
+                    let active = sessions[&session_id]
+                        .active_turn
+                        .as_ref()
+                        .ok_or("missing turn")?;
+                    assert!(active.cancelled.is_cancelled());
+                }
+                // The turn branch drops the upstream call before it finishes.
+                upstream.abandoned.notified().await;
+                // Internal tools are bounded by the binding, not by the turn.
+                let search = send(
+                    3,
+                    kat0_nexus_mcp::PROGRESSIVE_SEARCH_TOOL,
+                    json!({"query":"inspect"}),
+                )
+                .send()
+                .await?
+                .error_for_status()?
+                .text()
+                .await?;
+                assert_tool_succeeded(&search)?;
+                assert!(search.contains("inspect"), "{search}");
+                // "Send now": the next turn reuses the same bearer.
+                let ping = client
+                    .post(broker.endpoint_url())
+                    .bearer_auth(token.expose_secret())
+                    .header("accept", "application/json, text/event-stream")
+                    .json(&json!({"jsonrpc":"2.0","id":4,"method":"ping"}))
+                    .send()
+                    .await?;
+                assert_eq!(ping.status(), reqwest::StatusCode::OK);
+                let reissued =
+                    broker.issue_session_token(session_id.clone(), root.clone(), &parent)?;
+                assert!(reissued.expose_secret() == token.expose_secret());
             }
         }
-        upstream.in_flight.resume.notify_one();
         Ok::<_, Box<dyn std::error::Error>>(())
     };
     let result = timeout(Duration::from_secs(5), async {
-        tokio::try_join!(response, control)
+        tokio::try_join!(response, control, recall_response)
     })
     .await;
     broker.shutdown().await;
-    let (body, ()) = result??;
+    let (body, (), ()) = result??;
     let grant = other
         .get_mcp_tool_grant(root.clone(), "local/inspect".into())
         .await?
@@ -364,7 +499,7 @@ async fn run_call(case: Interleaving) -> TestResult {
         }
         Interleaving::CancelInFlight => {
             assert_eq!(calls, 1);
-            assert!(body.contains("inspection-finished"), "{body}");
+            assert!(body.contains("cancelled with its turn"), "{body}");
             assert_eq!(grant, None);
         }
     }
@@ -401,15 +536,15 @@ async fn session_approval_cancelled_after_commit_installs_no_session_grant() -> 
     run_call(Interleaving::CancelSessionAfterCommit).await
 }
 
-// E0(f). Invert in E4 when the call gets a child of the turn token.
+// E4 inverts the E0(f) characterization (criteria 21 and 25).
 #[tokio::test]
-async fn e0_session_cancel_does_not_stop_an_in_flight_mcp_call() -> TestResult {
+async fn session_cancel_stops_an_in_flight_mcp_call() -> TestResult {
     run_call(Interleaving::CancelInFlight).await
 }
 
-// E0(g). In E4 both late requests must fail before reaching the client.
+// E4 inverts the E0(g) characterization.
 #[tokio::test(start_paused = true)]
-async fn e0_late_elicitation_after_cancel_or_close_still_waits_for_the_client() -> TestResult {
+async fn late_elicitation_after_cancel_or_close_is_never_sent() -> TestResult {
     use kat0_nexus_core::runtime::RuntimeHostMediator;
 
     for close in [false, true] {
@@ -450,20 +585,14 @@ async fn e0_late_elicitation_after_cancel_or_close_still_waits_for_the_client() 
                 "url": "https://example.com/confirm"
             }),
         );
-        tokio::pin!(late);
         let started = Instant::now();
-        let frame = tokio::select! {
-            frame = out_rx.recv() => frame.ok_or("missing elicitation")?,
-            result = &mut late => return Err(format!("early completion: {result:?}").into()),
-        };
-        assert_eq!(frame["method"], "elicitation/create");
-        assert_eq!(frame["params"]["sessionId"], session_id.as_str());
-        let result = timeout(Duration::from_secs(121), late).await?;
+        let result = timeout(Duration::from_secs(1), late).await?;
         assert!(
-            matches!(&result, Err(CoreError::PermissionDenied(message)) if message.contains("deadline")),
+            matches!(&result, Err(CoreError::PermissionDenied(message)) if message.contains("cancelled")),
             "{result:?}"
         );
-        assert!(started.elapsed() >= Duration::from_secs(120));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert!(out_rx.try_recv().is_err());
     }
     Ok(())
 }
@@ -488,10 +617,15 @@ async fn approval_completing_after_turn_change_fails_as_expired() -> TestResult 
         store: AsyncSqliteStore::open(&path).await?,
         boundary: Gate::default(),
         pause: None,
+        recall: None,
     });
     let upstream = Arc::new(Upstream::default());
     let mut broker = start_broker(&server, gate, writer, upstream.clone()).await?;
-    let token = broker.issue_session_token(session_id.clone(), root)?;
+    let token = broker.issue_session_token(
+        session_id.clone(),
+        root,
+        &tokio_util::sync::CancellationToken::new(),
+    )?;
     let call = reqwest::Client::builder()
         .no_proxy()
         .build()?
@@ -533,5 +667,291 @@ async fn approval_completing_after_turn_change_fails_as_expired() -> TestResult 
         body.contains("MCP approval expired with its originating turn."),
         "{body}"
     );
+    Ok(())
+}
+
+async fn ping(
+    broker: &LocalHttpBroker,
+    token: &secrecy::SecretString,
+) -> Result<reqwest::StatusCode, Box<dyn std::error::Error>> {
+    Ok(reqwest::Client::builder()
+        .no_proxy()
+        .build()?
+        .post(broker.endpoint_url())
+        .bearer_auth(token.expose_secret())
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc":"2.0","id":"ping","method":"ping"}))
+        .send()
+        .await?
+        .status())
+}
+
+// E4 criteria 20-22 through ACP. The harness has no MCP manager, so
+// `revoke_session_tokens` never runs: only the session token revokes.
+#[tokio::test]
+async fn session_cancel_keeps_the_mcp_bearer_and_close_revokes_it() -> TestResult {
+    let GateHarness {
+        server,
+        gate,
+        session_id,
+        root,
+        _temp: temp,
+        ..
+    } = setup_gate(None).await?;
+    let writer = Arc::new(PausedWriter {
+        store: AsyncSqliteStore::open(&temp.path().join("grants-close.db")).await?,
+        boundary: Gate::default(),
+        pause: None,
+        recall: None,
+    });
+    let mut broker = start_broker(&server, gate, writer, Arc::new(Upstream::default())).await?;
+    let state = server.state();
+    let parent = state.sessions.lock().await[&session_id]
+        .cancellation
+        .clone();
+    let token = broker.issue_session_token(session_id.clone(), root.clone(), &parent)?;
+    let result = async {
+        assert_eq!(ping(&broker, &token).await?, reqwest::StatusCode::OK);
+
+        server.cancel_session_for_test(&session_id).await;
+        assert_eq!(ping(&broker, &token).await?, reqwest::StatusCode::OK);
+        let reissued = broker.issue_session_token(session_id.clone(), root.clone(), &parent)?;
+        assert!(reissued.expose_secret() == token.expose_secret());
+
+        crate::session_lifecycle::handle_session_close(
+            state,
+            json!({"sessionId":session_id.as_str()}),
+        )
+        .await
+        .map_err(|e| e.message)?;
+        assert!(parent.is_cancelled());
+        assert_eq!(
+            ping(&broker, &token).await?,
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert!(
+            broker
+                .issue_session_token(session_id.clone(), root.clone(), &parent)
+                .is_err()
+        );
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }
+    .await;
+    broker.shutdown().await;
+    result
+}
+
+// E4 criterion 23: the new runtime reuses the bearer and its calls resolve
+// the new turn.
+#[tokio::test]
+async fn runtime_switch_keeps_the_mcp_binding_operational() -> TestResult {
+    let GateHarness {
+        server,
+        rpc,
+        mut out_rx,
+        gate,
+        session_id,
+        root,
+        _temp: temp,
+        ..
+    } = setup_gate(None).await?;
+    let _attempt = rpc.permissions.begin_attempt(&session_id);
+    let writer = Arc::new(PausedWriter {
+        store: AsyncSqliteStore::open(&temp.path().join("grants-switch.db")).await?,
+        boundary: Gate::default(),
+        pause: None,
+        recall: None,
+    });
+    let upstream = Arc::new(Upstream::default());
+    let mut broker = start_broker(&server, gate, writer, upstream.clone()).await?;
+    let state = server.state();
+    let parent = state.sessions.lock().await[&session_id]
+        .cancellation
+        .clone();
+    let token = broker.issue_session_token(session_id.clone(), root.clone(), &parent)?;
+    let previous = {
+        let mut sessions = state.sessions.lock().await;
+        let session = sessions.get_mut(&session_id).ok_or("missing session")?;
+        let previous = session.active_turn.take().ok_or("missing turn")?;
+        previous.cancelled.cancel();
+        let runtime_id = RuntimeId::new("agy")?;
+        session.lifecycle = TurnLifecycle::Running {
+            turn_id: TurnId::new("turn-2")?,
+        };
+        session.active_turn = Some(ActiveTurn {
+            model_id: "gemini-test".to_owned(),
+            runtime_id: runtime_id.clone(),
+            native_session: NativeSessionHandle {
+                runtime_id,
+                native_session_id: "native-2".to_owned(),
+            },
+            cancelled: tokio_util::sync::CancellationToken::new(),
+        });
+        previous.cancelled
+    };
+    // The new runtime start issues its credentials again.
+    let switched = broker.issue_session_token(session_id.clone(), root.clone(), &parent)?;
+    assert!(switched.expose_secret() == token.expose_secret());
+
+    let call = reqwest::Client::builder()
+        .no_proxy()
+        .build()?
+        .post(broker.endpoint_url())
+        .bearer_auth(switched.expose_secret())
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inspect"}}));
+    let response = async {
+        let body = call.send().await?.error_for_status()?.text().await?;
+        Ok::<_, Box<dyn std::error::Error>>(body)
+    };
+    let control = async {
+        let request = out_rx.recv().await.ok_or("missing permission request")?;
+        assert_eq!(request["method"], "session/request_permission");
+        rpc.resolve_response(
+            request["id"].clone(),
+            Some(json!({"outcome":{"outcome":"selected","optionId":"allow_once"}})),
+            None,
+        );
+        upstream.in_flight.entered.notified().await;
+        upstream.in_flight.resume.notify_one();
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let result = timeout(Duration::from_secs(5), async {
+        tokio::try_join!(response, control)
+    })
+    .await;
+    broker.shutdown().await;
+    let (body, ()) = result??;
+    assert!(previous.is_cancelled());
+    assert!(!parent.is_cancelled());
+    assert_eq!(upstream.calls.load(Ordering::Relaxed), 1);
+    assert!(body.contains("inspection-finished"), "{body}");
+    assert_tool_succeeded(&body)
+}
+
+// E4 criterion 26: a client cancelling its `tools/call` cuts only that call.
+#[tokio::test]
+async fn cancelling_an_mcp_call_keeps_its_turn() -> TestResult {
+    let GateHarness {
+        server,
+        rpc,
+        mut out_rx,
+        gate,
+        session_id,
+        root,
+        _temp: temp,
+        ..
+    } = setup_gate(None).await?;
+    let _attempt = rpc.permissions.begin_attempt(&session_id);
+    let writer = Arc::new(PausedWriter {
+        store: AsyncSqliteStore::open(&temp.path().join("grants-call-cancel.db")).await?,
+        boundary: Gate::default(),
+        pause: None,
+        recall: None,
+    });
+    let upstream = Arc::new(Upstream::default());
+    let mut broker = start_broker(&server, gate, writer, upstream.clone()).await?;
+    let state = server.state();
+    let parent = state.sessions.lock().await[&session_id]
+        .cancellation
+        .clone();
+    let token = broker.issue_session_token(session_id.clone(), root.clone(), &parent)?;
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let post = |body: Value| {
+        client
+            .post(broker.endpoint_url())
+            .bearer_auth(token.expose_secret())
+            .header("accept", "application/json, text/event-stream")
+            .json(&body)
+    };
+    let call =
+        post(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"inspect"}}));
+    let response = async {
+        let body = call.send().await?.error_for_status()?.text().await?;
+        Ok::<_, Box<dyn std::error::Error>>(body)
+    };
+    let control = async {
+        let request = out_rx.recv().await.ok_or("missing permission request")?;
+        assert_eq!(request["method"], "session/request_permission");
+        rpc.resolve_response(
+            request["id"].clone(),
+            Some(json!({"outcome":{"outcome":"selected","optionId":"allow_once"}})),
+            None,
+        );
+        upstream.in_flight.entered.notified().await;
+        post(json!({
+            "jsonrpc":"2.0",
+            "method":"notifications/cancelled",
+            "params":{"requestId":7,"reason":"client cancelled the call"}
+        }))
+        .send()
+        .await?
+        .error_for_status()?;
+        upstream.abandoned.notified().await;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let result = timeout(Duration::from_secs(5), async {
+        tokio::try_join!(response, control)
+    })
+    .await;
+    let bearer = ping(&broker, &token).await;
+    broker.shutdown().await;
+    let (body, ()) = result??;
+    assert!(body.contains("cancelled"), "{body}");
+    assert_eq!(upstream.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(bearer?, reqwest::StatusCode::OK);
+    assert!(!parent.is_cancelled());
+    let sessions = state.sessions.lock().await;
+    let session = sessions.get(&session_id).ok_or("missing session")?;
+    let active = session.active_turn.as_ref().ok_or("missing turn")?;
+    assert!(!active.cancelled.is_cancelled());
+    assert!(matches!(session.lifecycle, TurnLifecycle::Running { .. }));
+    Ok(())
+}
+
+// E4 activity 9: an elicitation needs the running turn of its own runtime.
+#[tokio::test]
+async fn elicitation_outside_the_running_turn_is_never_sent() -> TestResult {
+    use kat0_nexus_core::runtime::RuntimeHostMediator;
+
+    for idle in [false, true] {
+        let GateHarness {
+            server,
+            session_id,
+            turn,
+            mut out_rx,
+            ..
+        } = setup_gate(None).await?;
+        let state = server.state();
+        state.client_capabilities.write().await.elicitation_form = true;
+        let runtime_id = if idle {
+            let mut sessions = state.sessions.lock().await;
+            let session = sessions.get_mut(&session_id).ok_or("missing session")?;
+            session.lifecycle = TurnLifecycle::Idle;
+            session.active_turn = None;
+            turn.runtime_id
+        } else {
+            RuntimeId::new("agy")?
+        };
+        let manager = state.permission_manager().ok_or("missing mediator")?;
+        let result = timeout(
+            Duration::from_secs(1),
+            manager.request_elicitation(
+                session_id.clone(),
+                runtime_id,
+                json!({
+                    "mode": "form",
+                    "message": "Pick one",
+                    "requestedSchema": {"type":"object","properties":{}}
+                }),
+            ),
+        )
+        .await?;
+        assert!(
+            matches!(&result, Err(CoreError::PermissionDenied(message)) if message.contains("cancelled")),
+            "{result:?}"
+        );
+        assert!(out_rx.try_recv().is_err());
+    }
     Ok(())
 }

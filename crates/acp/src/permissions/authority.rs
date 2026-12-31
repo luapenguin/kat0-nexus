@@ -27,7 +27,7 @@ use kat0_nexus_core::session::{ContentHash, Criticality, EventKind, RuntimeId, S
 use kat0_nexus_core::time::now_epoch_ms;
 use kat0_nexus_core::traits::{McpSessionIdentity, McpTurnContext, NewSessionEvent};
 use kat0_nexus_mcp::{
-    MAX_MCP_INLINE_BYTES, MAX_MCP_PREVIEW_BYTES, McpCallAdmission, ToolEventRecorder,
+    MAX_MCP_INLINE_BYTES, MAX_MCP_PREVIEW_BYTES, McpCallAdmission, ResolvedTurn, ToolEventRecorder,
 };
 use kat0_nexus_store::{AsyncSqliteStore, RevocationDelta};
 use tokio::time::Instant;
@@ -465,6 +465,10 @@ impl PermissionAuthority {
     /// can inspect active logical turns without introducing a cycle.
     pub(crate) fn bind_server_state(&self, state: Weak<ServerState>) {
         let _ = self.server_state.set(state);
+    }
+
+    pub(super) fn server_state(&self) -> Option<Arc<ServerState>> {
+        self.server_state.get().and_then(Weak::upgrade)
     }
 
     fn lock(&self) -> MutexGuard<'_, AuthorityState> {
@@ -1086,7 +1090,7 @@ impl ToolEventRecorder for PermissionAuthority {
     fn resolve_turn(
         &self,
         identity: Option<&McpSessionIdentity>,
-    ) -> BoxFuture<'_, Result<Option<McpTurnContext>, CoreError>> {
+    ) -> BoxFuture<'_, Result<Option<ResolvedTurn>, CoreError>> {
         let identity = identity.cloned();
         Box::pin(async move {
             let Some(identity) = identity else {
@@ -1102,24 +1106,26 @@ impl ToolEventRecorder for PermissionAuthority {
                     "MCP call has no authenticated session".to_owned(),
                 ));
             };
-            if let Some(state) = self.server_state.get().and_then(Weak::upgrade) {
+            if let Some(state) = self.server_state() {
                 let active = {
                     let sessions = state.sessions.lock().await;
                     sessions.get(&identity.session_id).and_then(|session| {
                         if session.cwd == identity.workspace_root
                             && let TurnLifecycle::Running { turn_id } = &session.lifecycle
                             && let Some(active) = &session.active_turn
+                            && !active.cancelled.is_cancelled()
                         {
                             return Some((
                                 turn_id.clone(),
                                 active.runtime_id.clone(),
                                 active.model_id.clone(),
+                                active.cancelled.child_token(),
                             ));
                         }
                         None
                     })
                 };
-                if let Some((turn_id, runtime_id, model_id)) = active {
+                if let Some((turn_id, runtime_id, model_id, cancel)) = active {
                     let workspace_trusted = if let Some(manager) = state.permission_manager() {
                         manager
                             .native_sandbox_policy(&identity.session_id, &identity.workspace_root)
@@ -1128,12 +1134,15 @@ impl ToolEventRecorder for PermissionAuthority {
                     } else {
                         false
                     };
-                    return Ok(Some(McpTurnContext {
-                        session: identity,
-                        turn_id,
-                        runtime_id,
-                        model_id,
-                        workspace_trusted,
+                    return Ok(Some(ResolvedTurn {
+                        context: McpTurnContext {
+                            session: identity,
+                            turn_id,
+                            runtime_id,
+                            model_id,
+                            workspace_trusted,
+                        },
+                        cancel,
                     }));
                 }
             }

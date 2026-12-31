@@ -10,8 +10,8 @@
 //! - Redacts user-facing messages through [`SecretRedactor`].
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use kat0_nexus_core::capabilities::NegotiatedClientCapabilities;
@@ -23,18 +23,44 @@ use kat0_nexus_core::jsonrpc::build_notification;
 use kat0_nexus_core::redaction::SharedRedactor;
 use kat0_nexus_core::session::SessionId;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+use tokio::sync::{RwLock, mpsc};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
-use crate::outbound_rpc::OutboundClientRpc;
+use crate::outbound_rpc::{OutboundClientRpc, OutboundRpcError};
 use crate::updates::emit_state_update;
 
 const ELICITATION_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct PendingElicitation {
     tracking_id: u64,
-    elicitation_id: Option<String>,
-    mode: ElicitationMode,
-    cancel_tx: oneshot::Sender<()>,
+    cancellation: CancellationToken,
+}
+
+struct TrackingGuard<'a> {
+    broker: &'a ElicitationBroker,
+    session_id: &'a SessionId,
+    tracking_id: u64,
+}
+
+impl Drop for TrackingGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .broker
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entries) = active.get_mut(self.session_id) {
+            entries.retain(|entry| entry.tracking_id != self.tracking_id);
+            if entries.is_empty() {
+                active.remove(self.session_id);
+            }
+        }
+    }
+}
+
+pub(super) fn elicitation_cancelled() -> CoreError {
+    CoreError::PermissionDenied("elicitation cancelled with its turn".into())
 }
 
 /// Manages active ACP `elicitation/create` requests per logical session,
@@ -75,13 +101,16 @@ impl ElicitationBroker {
     }
 
     /// Validates, redacts, and mediates an `elicitation/create` (`form` or `url`)
-    /// request to the frontend ACP client, aborting immediately if `session/cancel`
-    /// arrives for `session_id`.
+    /// request to the frontend ACP client until the originating turn is cancelled.
     pub(crate) async fn create_elicitation(
         &self,
         session_id: &SessionId,
         mut params: Value,
+        cancellation: CancellationToken,
     ) -> Result<Value, CoreError> {
+        if cancellation.is_cancelled() {
+            return Err(elicitation_cancelled());
+        }
         let validated = validate_elicitation_request(&params)?;
         let caps = *self.client_capabilities.read().await;
         match validated.mode {
@@ -110,44 +139,54 @@ impl ElicitationBroker {
         redact_elicitation_params(&mut params, &self.redactor);
 
         let tracking_id = self.next_tracking_id.fetch_add(1, Ordering::Relaxed);
-        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-        {
-            let mut guard = self.active.lock().await;
-            guard
-                .entry(session_id.clone())
-                .or_default()
-                .push(PendingElicitation {
-                    tracking_id,
-                    elicitation_id: validated.elicitation_id.clone(),
-                    mode: validated.mode,
-                    cancel_tx,
-                });
-        }
-
-        emit_state_update(caps, &self.out_tx, session_id, "requires_action").await;
-
-        let rpc_future = self
-            .rpc
-            .send_request("elicitation/create", params, ELICITATION_TIMEOUT);
-        let result = tokio::select! {
-            resp = rpc_future => resp.map_err(|err| CoreError::PermissionDenied(err.to_string())),
-            _ = cancel_rx => {
-                // `cancel_session_elicitations` already emitted `elicitation/complete`
-                // once for cancelled URL elicitations (avoiding duplicate notifications).
-                Err(CoreError::PermissionDenied(
-                    "elicitation cancelled by session/cancel".to_owned(),
-                ))
-            }
+        self.active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(session_id.clone())
+            .or_default()
+            .push(PendingElicitation {
+                tracking_id,
+                cancellation: cancellation.clone(),
+            });
+        let _tracking = TrackingGuard {
+            broker: self,
+            session_id,
+            tracking_id,
         };
 
-        self.remove_tracking(session_id, tracking_id).await;
-        if result.is_ok()
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(elicitation_cancelled()),
+            () = emit_state_update(caps, &self.out_tx, session_id, "requires_action") => {}
+        }
+
+        let deadline = Instant::now() + ELICITATION_TIMEOUT;
+        let mut enqueued = false;
+        let result = self
+            .rpc
+            .request_with_enqueue(
+                "elicitation/create",
+                params,
+                ELICITATION_TIMEOUT,
+                Some(&cancellation),
+                || {
+                    enqueued = true;
+                    Ok(Some(deadline))
+                },
+            )
+            .await;
+
+        if enqueued
+            && (result.is_ok() || matches!(result, Err(OutboundRpcError::Cancelled)))
             && validated.mode == ElicitationMode::Url
             && let Some(ref eid) = validated.elicitation_id
         {
             self.complete_url_elicitation(eid).await;
         }
-        result
+        result.map_err(|err| match err {
+            OutboundRpcError::Cancelled => elicitation_cancelled(),
+            other => CoreError::PermissionDenied(other.to_string()),
+        })
     }
 
     /// Emits the ACP `elicitation/complete` notification for a finished or
@@ -159,33 +198,19 @@ impl ElicitationBroker {
                 "elicitationId": elicitation_id,
             }),
         );
-        let _ = self.out_tx.send(notif).await;
+        self.rpc.deliver_cleanup(notif).await;
     }
 
-    /// Cancels every pending elicitation bound to `session_id` (invoked on
-    /// `session/cancel` and hot workspace revocation).
-    pub(crate) async fn cancel_session_elicitations(&self, session_id: &SessionId) {
-        let pending = {
-            let mut guard = self.active.lock().await;
-            guard.remove(session_id).unwrap_or_default()
-        };
+    /// Cancels every pending elicitation bound to a closing session.
+    pub(crate) fn cancel_session_elicitations(&self, session_id: &SessionId) {
+        let pending = self
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(session_id)
+            .unwrap_or_default();
         for item in pending {
-            let _ = item.cancel_tx.send(());
-            if item.mode == ElicitationMode::Url
-                && let Some(eid) = item.elicitation_id
-            {
-                self.complete_url_elicitation(&eid).await;
-            }
-        }
-    }
-
-    async fn remove_tracking(&self, session_id: &SessionId, tracking_id: u64) {
-        let mut guard = self.active.lock().await;
-        if let Some(entries) = guard.get_mut(session_id) {
-            entries.retain(|e| e.tracking_id != tracking_id);
-            if entries.is_empty() {
-                guard.remove(session_id);
-            }
+            item.cancellation.cancel();
         }
     }
 }
@@ -224,6 +249,7 @@ mod tests {
                         "url": "https://example.com/authorize",
                         "message": "Complete authorization in browser."
                     }),
+                    CancellationToken::new(),
                 )
                 .await
         });
@@ -238,7 +264,7 @@ mod tests {
         }
         let create_id = create_id.ok_or("missing elicitation/create request id")?;
 
-        broker.cancel_session_elicitations(&sid).await;
+        broker.cancel_session_elicitations(&sid);
         let outcome = req_task.await?;
         assert!(outcome.is_err());
         assert_eq!(rpc.pending_len(), 0);

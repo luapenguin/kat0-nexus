@@ -455,7 +455,7 @@ pub(crate) async fn handle_session_close(
 
     if let Some(broker) = state.elicitation_broker() {
         for sid in &to_close {
-            broker.cancel_session_elicitations(sid).await;
+            broker.cancel_session_elicitations(sid);
         }
     }
     if let Some(perm_mgr) = state.permission_manager() {

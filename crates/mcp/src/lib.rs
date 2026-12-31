@@ -33,7 +33,7 @@ use kat0_nexus_core::permissions::PermissionDecision;
 pub use broker::{
     LocalHttpBroker, McpApproval, McpApprovalCompletion, McpApprovalOutcome, McpApprovalRequest,
     McpBrokerService, McpBrokerServiceConfig, McpBrokerStores, McpCallAdmission, McpCallGate,
-    NoopToolEventRecorder, ToolEventRecorder, qualified_tool_key, serve_stdio_bridge,
+    NoopToolEventRecorder, ResolvedTurn, ToolEventRecorder, qualified_tool_key, serve_stdio_bridge,
 };
 pub use bypass::{
     DuplicateMcpWarning, detect_duplicate_mcp_configs, detect_workspace_mcp_duplicates,

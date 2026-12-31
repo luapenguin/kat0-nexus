@@ -76,15 +76,25 @@ sustituye al watch en el contexto de terminal, en el veto a `may_replay`
 junto a actividad, entrega y `attempt.prompted()`, y como token ya cancelado
 cuando falta turno activo.
 
-Hoy `BrokerSessionBinding::revoked` es raíz. ACP entregará el token de sesión
-para crear su hijo. El binding se cancela al cerrar, en EOF o por revocación
-explícita de raíz mediante `revoke_workspace_hot`. Cancelar un turno conserva
-el bearer HTTP. En E2 PermissionAuthority implementará `ToolEventRecorder`
-sin cambiar aún el contrato. En E4 `resolve_turn` entregará en un tipo de MCP
-el contexto `McpTurnContext` intacto (PartialEq, Eq) y el `child_token()` del
-turno. Solo `execute_target_tool` añade esa rama a `race_with_cancellation`,
-conservando binding, request_ct y http_cancel_ct. La elicitación tardía
-deberá descartarse tras cancelar o cerrar.
+ACP entrega el token de sesión al broker al emitir las credenciales. El
+binding MCP es hijo de ese token y se cancela al cerrar la sesión o en EOF.
+`revoke_workspace_hot` sigue revocando explícitamente los bindings afectados.
+Cancelar un turno conserva el bearer HTTP, que también se reutiliza al
+cambiar de runtime dentro de la misma sesión y raíz.
+
+`PermissionAuthority::resolve_turn` entrega `ResolvedTurn`, un tipo de MCP
+que contiene `McpTurnContext` y un hijo del token del turno. Solo las llamadas
+mediadas a herramientas locales usan esa señal, junto al binding de sesión
+y las señales por petición y por transporte HTTP. La admisión observa la
+cancelación del turno para conservar la auditoría de cualquier commit ya
+confirmado. La elicitación usa otro hijo del turno, conserva el plazo de
+120 segundos y se descarta antes de llegar al cliente si el turno ya se
+canceló o cerró, si la sesión no está en `Running` o si el runtime que la
+pide no es el del turno activo. Liberar el turno al terminar
+(`release_turn_slot`) también cancela su token, de modo que las llamadas MCP
+y elicitaciones que aún lo conservan se cortan sin afectar a la sesión ni a
+su binding. Cancelar una sola llamada (`notifications/cancelled`) corta solo
+esa petición y conserva el turno.
 
 Desde E2, `PermissionAuthority::resolve_turn` (su implementación de
 `ToolEventRecorder`, que sustituye a `AcpMcpEventRecorder`) deniega y audita

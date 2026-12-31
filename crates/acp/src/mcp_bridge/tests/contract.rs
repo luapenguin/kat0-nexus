@@ -152,7 +152,11 @@ async fn broker_calls_are_audited_and_admitted_by_the_authority() -> TestResult 
     let mut broker =
         LocalHttpBroker::start_scoped(BrokerBindTarget::ephemeral_loopback(), true, service)
             .await?;
-    let token = broker.issue_session_token(session_id, root.clone())?;
+    let token = broker.issue_session_token(
+        session_id,
+        root.clone(),
+        &tokio_util::sync::CancellationToken::new(),
+    )?;
     let allowed = |tool: &str| format!("permission_evaluated:codex:mcp:{SERVER}/{tool}:ticket=");
 
     let result = async {

@@ -8,6 +8,8 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 - `session/cancel` and hot workspace revocation now cancel the active turn and every prompt already queued for the session, including prompts waiting in the optional `session.max_queued_prompts` queue, which previously ran afterwards. The session itself stays open, so a prompt sent after the cancellation ("Send now") still runs. Cancelling a turn also closes its outstanding permission requests and their synthetic cards.
 
+- Cancelling or finishing an ACP turn now stops its in-flight broker tool calls and elicitations. Late elicitations, and elicitations that arrive outside the requesting runtime's running turn, are refused before reaching the client. Cancelling a single MCP call (`notifications/cancelled`) does not cancel its turn. The MCP bearer stays valid for the next turn and across runtime switches. Closing the session, disconnecting ACP, or revoking workspace access invalidates its MCP binding.
+
 ## [0.6.0] - 2026-12-30
 
 ### Added

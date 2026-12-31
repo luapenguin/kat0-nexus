@@ -222,19 +222,35 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
             .await?;
     }
     let session_a = broker_mgr
-        .injections_for_session(SessionId::new("a")?, workspace_a.clone())
+        .injections_for_session(
+            SessionId::new("a")?,
+            workspace_a.clone(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
         .await?;
     let session_a_nested = broker_mgr
-        .injections_for_session(SessionId::new("a-nested")?, workspace_a_nested)
+        .injections_for_session(
+            SessionId::new("a-nested")?,
+            workspace_a_nested,
+            &tokio_util::sync::CancellationToken::new(),
+        )
         .await?;
     let session_b = broker_mgr
-        .injections_for_session(SessionId::new("b")?, workspace_b.clone())
+        .injections_for_session(
+            SessionId::new("b")?,
+            workspace_b.clone(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
         .await?;
 
     broker_mgr.revoke_workspace(&workspace_a).await?;
 
     let session_c = broker_mgr
-        .injections_for_session(SessionId::new("c")?, workspace_b.clone())
+        .injections_for_session(
+            SessionId::new("c")?,
+            workspace_b.clone(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
         .await?;
     let http = reqwest::Client::new();
     for (injections, expected) in [
@@ -286,7 +302,11 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
 
     let sdk_session = SessionId::new("sdk-session")?;
     broker_mgr
-        .injections_for_session(sdk_session.clone(), workspace_b.clone())
+        .injections_for_session(
+            sdk_session.clone(),
+            workspace_b.clone(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
         .await?;
     let sdk_identity = kat0_nexus_core::traits::McpSessionIdentity {
         session_id: sdk_session.clone(),
@@ -314,7 +334,11 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
     for i in 0..50 {
         let session = SessionId::new(format!("cycle-{i}"))?;
         let injections = broker_mgr
-            .injections_for_session(session.clone(), workspace_b.clone())
+            .injections_for_session(
+                session.clone(),
+                workspace_b.clone(),
+                &tokio_util::sync::CancellationToken::new(),
+            )
             .await?;
         assert!(injections[0].ephemeral_token().is_some());
         broker_mgr.revoke_session(&session).await;
@@ -326,13 +350,18 @@ async fn local_mcp_manager_supports_none_individual_and_broker_modes()
             .injections_for_session(
                 SessionId::new(format!("capacity-{i}"))?,
                 workspace_b.clone(),
+                &tokio_util::sync::CancellationToken::new(),
             )
             .await?;
     }
     assert_eq!(redactor.ephemeral_token_count(), 256);
     assert!(matches!(
         broker_mgr
-            .injections_for_session(SessionId::new("overflow")?, workspace_b)
+            .injections_for_session(
+                SessionId::new("overflow")?,
+                workspace_b,
+                &tokio_util::sync::CancellationToken::new()
+            )
             .await,
         Err(CoreError::BudgetExceeded {
             requested: 257,
