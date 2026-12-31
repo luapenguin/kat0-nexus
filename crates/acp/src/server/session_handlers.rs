@@ -371,6 +371,7 @@ pub(super) async fn handle_session_new(
         tracing::debug!(session_id = %session_id, traceparent = %tp, "created ACP session with propagated W3C traceparent");
     }
 
+    let mut reservation = state.session_registry.reserve(&session_id).await?;
     state
         .store
         .ensure_session(session_id.clone(), Some(cwd.clone()), now_epoch_ms())
@@ -387,6 +388,7 @@ pub(super) async fn handle_session_new(
         let mut session_state =
             LogicalSessionState::new(cwd, selection, false, &state.cancellation);
         session_state.additional_roots = root_set.additional().to_vec();
+        reservation.publish(&session_state.cancellation);
         sessions.insert(session_id.clone(), session_state);
     }
 
@@ -498,6 +500,7 @@ pub(super) async fn handle_session_load(
         tracing::debug!(session_id = %session_id, traceparent = %tp, "loading ACP session with propagated W3C traceparent");
     }
 
+    let mut reservation = state.session_registry.reserve(&session_id).await?;
     let summary = state
         .store
         .get_session_summary(session_id.clone())
@@ -554,6 +557,7 @@ pub(super) async fn handle_session_load(
         let notice_cwd = cwd.clone();
         entry.cwd = cwd;
         entry.additional_roots = root_set.additional().to_vec();
+        reservation.publish(&entry.cancellation);
         for (handle, status) in persisted_runtime_sessions {
             if status == RuntimeSessionStatus::Active {
                 entry

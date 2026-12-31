@@ -31,7 +31,7 @@ use kat0_nexus_runtimes::jsonrpc::write_bounded_frame;
 use kat0_nexus_store::AsyncSqliteStore;
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::elicitation::ElicitationBroker;
@@ -50,6 +50,8 @@ pub(crate) use session_handlers::process_client_forwarded_mcp_state;
 #[cfg(test)]
 pub(crate) use state::ActiveTurn;
 pub(crate) use state::{LogicalSessionState, ServerState, TurnLifecycle};
+
+use self::dispatch::SessionRegistry;
 
 use self::config_and_cancel::{handle_set_config_option, handle_set_mode, revoke_workspace_hot};
 use self::session_handlers::{
@@ -80,9 +82,6 @@ pub struct AcpServer {
     state: Arc<ServerState>,
     tracer: WireTracer,
     external_configs: ExternalAgentConfigPaths,
-    revocation: Mutex<()>,
-    #[cfg(test)]
-    prompt_task_peak: std::sync::atomic::AtomicUsize,
 }
 
 impl AcpServer {
@@ -127,9 +126,6 @@ impl AcpServer {
             )),
             tracer,
             external_configs: ExternalAgentConfigPaths::default(),
-            revocation: Mutex::new(()),
-            #[cfg(test)]
-            prompt_task_peak: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -355,34 +351,35 @@ impl AcpServer {
     }
 
     async fn handle_sync_request(
-        &self,
+        state: &Arc<ServerState>,
         out_tx: &mpsc::Sender<Value>,
         id: Value,
         method: &str,
         params: Value,
+        cancellation: Option<&tokio_util::sync::CancellationToken>,
     ) -> (Value, Vec<Value>) {
         let mut post_notifications = Vec::new();
         let outcome = match method {
-            "initialize" => handle_initialize(&self.state, &params).await,
-            "auth/status" => handle_auth_status(&self.state).await,
-            "session/new" => match handle_session_new(&self.state, params).await {
+            "initialize" => handle_initialize(state, &params).await,
+            "auth/status" => handle_auth_status(state).await,
+            "session/new" => match handle_session_new(state, params).await {
                 Ok((val, post)) => {
                     post_notifications = post;
                     Ok(val)
                 }
                 Err(err) => Err(err),
             },
-            "session/load" => match handle_session_load(&self.state, out_tx, params).await {
+            "session/load" => match handle_session_load(state, out_tx, params).await {
                 Ok((val, post)) => {
                     post_notifications = post;
                     Ok(val)
                 }
                 Err(err) => Err(err),
             },
-            "session/list" => handle_session_list(&self.state, params).await,
+            "session/list" => handle_session_list(state, params).await,
             "session/resume" => {
-                let catalog = self.state.catalog.latest(&self.state.registry).await;
-                match handle_session_resume(&self.state, out_tx, params, catalog).await {
+                let catalog = state.catalog.latest(&state.registry).await;
+                match handle_session_resume(state, out_tx, params, catalog).await {
                     Ok((val, post)) => {
                         post_notifications = post;
                         Ok(val)
@@ -390,10 +387,10 @@ impl AcpServer {
                     Err(err) => Err(err),
                 }
             }
-            "session/close" => handle_session_close(&self.state, params).await,
+            "session/close" => handle_session_close(state, params, cancellation).await,
             "session/fork" => {
-                let catalog = self.state.catalog.latest(&self.state.registry).await;
-                match handle_session_fork(&self.state, params, catalog).await {
+                let catalog = state.catalog.latest(&state.registry).await;
+                match handle_session_fork(state, params, catalog).await {
                     Ok((val, post)) => {
                         post_notifications = post;
                         Ok(val)
@@ -401,14 +398,12 @@ impl AcpServer {
                     Err(err) => Err(err),
                 }
             }
-            "session/set_title" => handle_session_set_title(&self.state, out_tx, params).await,
-            "session/set_config_option" => {
-                handle_set_config_option(&self.state, out_tx, params).await
-            }
-            "session/set_mode" => handle_set_mode(&self.state, out_tx, params).await,
+            "session/set_title" => handle_session_set_title(state, out_tx, params).await,
+            "session/set_config_option" => handle_set_config_option(state, out_tx, params).await,
+            "session/set_mode" => handle_set_mode(state, out_tx, params).await,
             "_nexus/subagent/spawn" => {
-                let catalog = self.state.catalog.latest(&self.state.registry).await;
-                match handle_subagent_spawn(&self.state, out_tx, params, catalog).await {
+                let catalog = state.catalog.latest(&state.registry).await;
+                match handle_subagent_spawn(state, out_tx, params, catalog).await {
                     Ok((val, post)) => {
                         post_notifications = post;
                         Ok(val)
@@ -436,7 +431,7 @@ impl AcpServer {
         &self,
         root: &CanonicalWorkspaceRoot,
     ) -> Result<bool, CoreError> {
-        let _revoking = self.revocation.lock().await;
+        let _revoking = self.state.revocation.lock().await;
         revoke_workspace_hot(&self.state, root).await
     }
 }
@@ -471,15 +466,19 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let cwd = CanonicalWorkspaceRoot::new(temp.path().canonicalize()?.to_string_lossy())?;
         let session_id = SessionId::new("prompt-stress")?;
-        server.state.sessions.lock().await.insert(
-            session_id.clone(),
-            LogicalSessionState::new(
-                cwd,
-                SessionSelection::initial(&Default::default(), "test", false),
-                false,
-                &server.state.cancellation,
-            ),
-        );
+        server
+            .state
+            .register_test_session(
+                session_id.clone(),
+                LogicalSessionState::new(
+                    cwd,
+                    SessionSelection::initial(&Default::default(), "test", false),
+                    false,
+                    &server.state.cancellation,
+                ),
+            )
+            .await
+            .map_err(|err| err.message)?;
 
         let (client, connection) = tokio::io::duplex(64 * 1024);
         let (server_rx, server_tx) = tokio::io::split(connection);
@@ -512,7 +511,7 @@ mod tests {
         }
         tx.shutdown().await?;
         tokio::time::timeout(Duration::from_secs(5), serving).await???;
-        assert!(server.prompt_task_peak.load(Ordering::Relaxed) <= 1);
+        assert!(server.state.prompt_task_peak.load(Ordering::Relaxed) <= 1);
         Ok(())
     }
 }

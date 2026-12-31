@@ -219,9 +219,18 @@ pub(super) async fn reserve_turn_slot(
 }
 
 /// Releases the per-session turn lock and wakes the head of the prompt queue.
-pub(super) async fn release_turn_slot(state: &Arc<ServerState>, session_id: &SessionId) {
+pub(super) async fn release_turn_slot(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    finished_turn: &TurnId,
+) {
     let mut sessions = state.sessions.lock().await;
-    if let Some(session) = sessions.get_mut(session_id) {
+    if let Some(session) = sessions.get_mut(session_id)
+        && matches!(&session.lifecycle,
+            TurnLifecycle::Running { turn_id } | TurnLifecycle::Cancelling { turn_id }
+            if turn_id == finished_turn
+        )
+    {
         session.lifecycle = TurnLifecycle::Idle;
         if let Some(active) = session.active_turn.take() {
             active.cancelled.cancel();
@@ -317,12 +326,12 @@ mod tests {
                 );
                 assert!(claimed.send(position).await.is_ok());
                 assert!(released.await.is_ok());
-                release_turn_slot(&state, &session_id).await;
+                release_turn_slot(&state, &session_id, &turn_id).await;
             });
             registration.await?;
             tasks.push((advance, task));
         }
-        release_turn_slot(state, &session_id).await;
+        release_turn_slot(state, &session_id, &TurnId::new("initial")?).await;
         for (position, (advance, task)) in tasks.into_iter().enumerate() {
             assert_eq!(
                 tokio::time::timeout(Duration::from_secs(2), order.recv()).await?,
@@ -378,7 +387,20 @@ mod tests {
             .await
             .insert(session_id.clone(), session);
 
-        release_turn_slot(state, &session_id).await;
+        // A stale turn from a closed and reopened id must not release the current one.
+        release_turn_slot(state, &session_id, &TurnId::new("stale-turn")?).await;
+        assert!(!turn.is_cancelled());
+        {
+            let sessions = state.sessions.lock().await;
+            let session = sessions.get(&session_id).ok_or("missing session")?;
+            assert!(session.active_turn.is_some());
+            assert!(matches!(
+                &session.lifecycle,
+                TurnLifecycle::Running { turn_id } if turn_id.as_str() == "turn-1"
+            ));
+        }
+
+        release_turn_slot(state, &session_id, &TurnId::new("turn-1")?).await;
 
         assert!(turn.is_cancelled());
         assert!(mcp_call.is_cancelled());
