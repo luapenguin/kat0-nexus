@@ -1,6 +1,6 @@
 # ADR-0016 · Revocación entre procesos y admisión condicional
 
-**Estado** · Aceptada el 2026-12-29. Implementación prevista en E3 (v0.6.0).
+**Estado** · Aceptada el 2026-12-29. Implementada en E3 y publicada en v0.6.0.
 
 ## Contexto
 

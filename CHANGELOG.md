@@ -4,16 +4,20 @@ All notable changes to `kat0-nexus` are documented in this file, following [Keep
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-30
+
 ### Changed
 
 - `session/cancel` and hot workspace revocation now cancel the active turn and every prompt already queued for the session, including prompts waiting in the optional `session.max_queued_prompts` queue, which previously ran afterwards. The session itself stays open, so a prompt sent after the cancellation ("Send now") still runs. Cancelling a turn also closes its outstanding permission requests and their synthetic cards.
-
-- Cancelling or finishing an ACP turn now stops its in-flight broker tool calls and elicitations. Late elicitations, and elicitations that arrive outside the requesting runtime's running turn, are refused before reaching the client. Cancelling a single MCP call (`notifications/cancelled`) does not cancel its turn. The MCP bearer stays valid for the next turn and across runtime switches. Closing the session, disconnecting ACP, or revoking workspace access invalidates its MCP binding.
-
+- Cancelling or finishing an ACP turn now stops its in-flight broker tool calls and elicitations. Cancelling a single MCP call (`notifications/cancelled`) does not cancel its turn. The MCP bearer stays valid for the next turn and across runtime switches.
 - ACP queues session requests independently. A full queue returns JSON-RPC error `-32000` for that session while other sessions can continue. A session close follows earlier requests in that session's queue. Requests stay ordered within each session, but session creation and requests for different sessions are no longer ordered relative to each other.
 - Each ACP connection is limited to 512 open logical sessions, including subagents. Loading or resuming an already open session uses its existing slot. Opening another session at the limit returns `-32000`.
-
 - Closing the ACP connection cancels the revocation watcher. Session queues get up to one second to drain before the remaining ones are aborted, and aborted prompt tasks get up to one more second to stop before SQLite shuts down.
+
+### Security
+
+- Refuse late elicitations, and elicitations that arrive outside the requesting runtime's running turn, before they reach the client.
+- Invalidate a session's MCP broker binding when the session closes, the ACP connection ends, or workspace access is revoked.
 
 ## [0.6.0] - 2026-12-30
 
