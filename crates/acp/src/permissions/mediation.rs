@@ -30,7 +30,9 @@ use kat0_nexus_core::unicode::{
 use kat0_nexus_runtimes::WorkspaceSandbox;
 use serde_json::Value;
 
+use crate::elicitation::elicitation_cancelled;
 use crate::redaction::redact_async;
+use crate::server::TurnLifecycle;
 use crate::terminal_output::normalize_for_model;
 use crate::terminal_stream::{LiveTerminalRunParams, run_sandbox_command_with_live_terminal};
 
@@ -352,12 +354,31 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
     fn request_elicitation(
         &self,
         session_id: SessionId,
-        _runtime_id: RuntimeId,
+        runtime_id: RuntimeId,
         params: Value,
     ) -> BoxFuture<'_, Result<Value, CoreError>> {
         Box::pin(async move {
+            let state = self
+                .authority
+                .server_state()
+                .ok_or_else(elicitation_cancelled)?;
+            let cancellation = {
+                let sessions = state.sessions.lock().await;
+                let session = sessions
+                    .get(&session_id)
+                    .ok_or_else(elicitation_cancelled)?;
+                let active = session
+                    .active_turn
+                    .as_ref()
+                    .filter(|active| {
+                        matches!(session.lifecycle, TurnLifecycle::Running { .. })
+                            && active.runtime_id == runtime_id
+                    })
+                    .ok_or_else(elicitation_cancelled)?;
+                active.cancelled.child_token()
+            };
             self.elicitation_broker
-                .create_elicitation(&session_id, params)
+                .create_elicitation(&session_id, params, cancellation)
                 .await
         })
     }

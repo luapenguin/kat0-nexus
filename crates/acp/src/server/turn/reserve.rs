@@ -223,7 +223,9 @@ pub(super) async fn release_turn_slot(state: &Arc<ServerState>, session_id: &Ses
     let mut sessions = state.sessions.lock().await;
     if let Some(session) = sessions.get_mut(session_id) {
         session.lifecycle = TurnLifecycle::Idle;
-        session.active_turn = None;
+        if let Some(active) = session.active_turn.take() {
+            active.cancelled.cancel();
+        }
         session.reserved_cancellation = None;
         wake_next_prompt(session);
     }
@@ -329,6 +331,63 @@ mod tests {
             assert!(advance.send(()).is_ok());
             task.await?;
         }
+        Ok(())
+    }
+
+    // E4 P-7 (C): a finished turn cuts the MCP calls and elicitations that
+    // still hold its token, while the session and its MCP binding survive.
+    #[tokio::test]
+    async fn releasing_the_slot_cancels_the_finished_turn_but_not_its_session()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = AcpServer::new(
+            NexusConfig::default(),
+            AsyncSqliteStore::open_in_memory().await?,
+            AgentRegistry::with_adapters(Vec::new(), 0, None),
+            SecretRedactor::default(),
+            WireTracer::new(false, 512, SecretRedactor::default())?,
+        );
+        let state = &server.state;
+        let session_id = SessionId::new("finished-turn")?;
+        let root = tempfile::tempdir()?;
+        let cwd = CanonicalWorkspaceRoot::new(root.path().canonicalize()?.to_string_lossy())?;
+        let mut session = LogicalSessionState::new(
+            cwd,
+            SessionSelection::initial(&Default::default(), "codex", false),
+            false,
+            &state.cancellation,
+        );
+        let runtime_id = RuntimeId::new("codex")?;
+        let turn = CancellationToken::new();
+        let mcp_call = turn.child_token();
+        let binding = session.cancellation.child_token();
+        session.lifecycle = TurnLifecycle::Running {
+            turn_id: TurnId::new("turn-1")?,
+        };
+        session.active_turn = Some(crate::server::ActiveTurn {
+            model_id: "test".to_owned(),
+            runtime_id: runtime_id.clone(),
+            native_session: NativeSessionHandle {
+                runtime_id,
+                native_session_id: "native-1".to_owned(),
+            },
+            cancelled: turn.clone(),
+        });
+        state
+            .sessions
+            .lock()
+            .await
+            .insert(session_id.clone(), session);
+
+        release_turn_slot(state, &session_id).await;
+
+        assert!(turn.is_cancelled());
+        assert!(mcp_call.is_cancelled());
+        assert!(!binding.is_cancelled());
+        let sessions = state.sessions.lock().await;
+        let session = sessions.get(&session_id).ok_or("missing session")?;
+        assert!(session.active_turn.is_none());
+        assert!(!session.cancellation.is_cancelled());
+        assert!(matches!(session.lifecycle, TurnLifecycle::Idle));
         Ok(())
     }
 }

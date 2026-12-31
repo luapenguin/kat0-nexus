@@ -20,6 +20,7 @@ use rmcp::model::{CallToolRequestParams, ClientConfig, Implementation};
 use secrecy::ExposeSecret;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     LocalHttpBroker, McpBrokerService, McpBrokerServiceConfig, McpBrokerStores, McpCallGate,
@@ -152,9 +153,21 @@ async fn http_sdk_and_stdio_dispatch_through_the_same_gate()
         session_id: SessionId::new("transport-contract")?,
         workspace_root: CanonicalWorkspaceRoot::new("/workspace")?,
     };
-    let token =
-        http.issue_session_token(identity.session_id.clone(), identity.workspace_root.clone())?;
+    let connection = CancellationToken::new();
+    let session = connection.child_token();
+    let token = http.issue_session_token(
+        identity.session_id.clone(),
+        identity.workspace_root.clone(),
+        &session,
+    )?;
     let binding = http.sdk_binding(&identity)?;
+    let reinjected = http.issue_session_token(
+        identity.session_id.clone(),
+        identity.workspace_root.clone(),
+        &session,
+    )?;
+    assert!(token.expose_secret() == reinjected.expose_secret());
+    assert!(!binding.revoked.is_cancelled());
     let client = reqwest::Client::builder().no_proxy().build()?;
 
     let (server_io, client_io) = tokio::io::duplex(16 * 1024);
@@ -196,6 +209,40 @@ async fn http_sdk_and_stdio_dispatch_through_the_same_gate()
     assert_eq!(gate.decisions.load(Ordering::Relaxed), 6);
     assert_eq!(gate.admissions.load(Ordering::Relaxed), 3);
     assert_eq!(upstream.0.load(Ordering::Relaxed), 3);
+    let revoked_workspace = McpSessionIdentity {
+        session_id: SessionId::new("hot-revoke")?,
+        workspace_root: CanonicalWorkspaceRoot::new("/other-workspace")?,
+    };
+    let other_session = connection.child_token();
+    http.issue_session_token(
+        revoked_workspace.session_id.clone(),
+        revoked_workspace.workspace_root.clone(),
+        &other_session,
+    )?;
+    let other_binding = http.sdk_binding(&revoked_workspace)?;
+    http.revoke_workspace_tokens(&revoked_workspace.workspace_root);
+    assert!(other_binding.revoked.is_cancelled());
+    assert!(!other_session.is_cancelled());
+    assert!(!binding.revoked.is_cancelled());
+
+    // EOF cancels the parent, with no explicit broker revocation.
+    connection.cancel();
+    assert!(binding.revoked.is_cancelled());
+    let ping = json!({"jsonrpc":"2.0","id":2,"method":"ping"});
+    let response = client
+        .post(http.endpoint_url())
+        .bearer_auth(token.expose_secret())
+        .header("accept", "application/json, text/event-stream")
+        .json(&ping)
+        .send()
+        .await?;
+    assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert!(http.service().sdk_message(&binding, ping).await.is_err());
+    assert!(
+        http.issue_session_token(identity.session_id, identity.workspace_root, &session)
+            .is_err()
+    );
+
     stdio.cancel().await?;
     server.cancel().await?;
     http.shutdown().await;

@@ -254,6 +254,15 @@ pub trait McpCallGate: Send + Sync {
     }
 }
 
+/// Active turn attribution and a child token for a single mediated MCP call.
+#[derive(Debug, Clone)]
+pub struct ResolvedTurn {
+    /// Domain context used to authorize and attribute the call.
+    pub context: McpTurnContext,
+    /// Cancels the call when the originating turn ends or is cancelled.
+    pub cancel: CancellationToken,
+}
+
 /// Audit/event sink recording authorized MCP tool calls and redacted results
 /// into the Event Store.
 pub trait ToolEventRecorder: Send + Sync {
@@ -261,7 +270,7 @@ pub trait ToolEventRecorder: Send + Sync {
     fn resolve_turn(
         &self,
         _session: Option<&McpSessionIdentity>,
-    ) -> BoxFuture<'_, Result<Option<McpTurnContext>, CoreError>> {
+    ) -> BoxFuture<'_, Result<Option<ResolvedTurn>, CoreError>> {
         Box::pin(async { Ok(None) })
     }
 

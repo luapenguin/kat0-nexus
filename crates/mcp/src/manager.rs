@@ -407,11 +407,12 @@ impl LocalMcpManager {
 
     /// Builds session-scoped MCP server injections where every managed local
     /// HTTP broker carries a dedicated ephemeral Bearer token permanently bound
-    /// to `(session_id, workspace_root)` (`S-H7`).
+    /// to `(session_id, workspace_root)` and cancelled with the owning session (`S-H7`).
     pub async fn injections_for_session(
         &self,
         session_id: SessionId,
         workspace_root: CanonicalWorkspaceRoot,
+        session_cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<Vec<McpServerInjection>, CoreError> {
         let brokers = self.brokers.lock().await;
         if brokers.is_empty() {
@@ -422,10 +423,11 @@ impl LocalMcpManager {
             match inj {
                 McpServerInjection::LoopbackHttp { name, url, .. } => {
                     if let Some(managed) = brokers.iter().find(|b| &b.server_name == name) {
-                        let token = match managed
-                            .broker
-                            .issue_session_token(session_id.clone(), workspace_root.clone())
-                        {
+                        let token = match managed.broker.issue_session_token(
+                            session_id.clone(),
+                            workspace_root.clone(),
+                            session_cancellation,
+                        ) {
                             Ok(token) => token,
                             Err(err) => {
                                 for broker in brokers.iter() {

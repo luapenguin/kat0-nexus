@@ -83,6 +83,7 @@ async fn race_with_cancellation<T, Fut>(
     explicit_binding: Option<&BrokerSessionBinding>,
     request_ct: Option<&CancellationToken>,
     http_cancel_ct: Option<&CancellationToken>,
+    turn_ct: Option<&CancellationToken>,
     future: Fut,
 ) -> Result<T, Box<CallToolResponse>>
 where
@@ -106,11 +107,18 @@ where
             None => std::future::pending::<()>().await,
         }
     };
+    let turn_cancel_fut = async {
+        match turn_ct {
+            Some(ct) => ct.cancelled().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
     tokio::select! {
         biased;
         () = revoked_fut => Err(Box::new(tool_error_response("MCP session token was revoked"))),
         () = request_cancel_fut => Err(Box::new(tool_error_response("Local MCP tool call was cancelled."))),
         () = http_cancel_fut => Err(Box::new(tool_error_response("Local MCP tool call was cancelled."))),
+        () = turn_cancel_fut => Err(Box::new(tool_error_response("Local MCP tool call was cancelled with its turn."))),
         value = future => Ok(value),
     }
 }
@@ -259,20 +267,9 @@ impl McpBrokerService {
         target_name: &str,
         arguments: Option<&Map<String, Value>>,
         explicit_binding: Option<&BrokerSessionBinding>,
+        turn: Option<McpTurnContext>,
     ) -> Result<PreparedToolCall, Box<CallToolResponse>> {
         let workspace_root = self.resolve_workspace_root(explicit_binding);
-        let turn = match self
-            .recorder
-            .resolve_turn(explicit_binding.map(|binding| &binding.identity))
-            .await
-        {
-            Ok(turn) => turn,
-            Err(err) => {
-                return Err(Box::new(tool_error_response(
-                    self.redact_str(&err.to_string()),
-                )));
-            }
-        };
         let Some(descriptor) = self.registry.describe(target_name).await else {
             return Err(Box::new(tool_error_response(format!(
                 "unknown local MCP tool '{target_name}'; call {PROGRESSIVE_SEARCH_TOOL} to inspect available tools"
@@ -372,7 +369,9 @@ impl McpBrokerService {
                 .await
                 .ok()
                 .flatten();
-            if current.as_ref() != Some(turn) {
+            if !current
+                .is_some_and(|current| current.context == *turn && !current.cancel.is_cancelled())
+            {
                 return Err(expired_approval());
             }
         }
@@ -386,6 +385,7 @@ impl McpBrokerService {
         binding: Option<&BrokerSessionBinding>,
         request_ct: Option<&CancellationToken>,
         http_cancel_ct: Option<&CancellationToken>,
+        turn_ct: Option<&CancellationToken>,
     ) -> Result<ExecutionPermit<McpCall>, Box<CallToolResponse>> {
         let (outcome, completion) = approval.unzip();
         let completion = completion.flatten();
@@ -415,6 +415,7 @@ impl McpBrokerService {
             let binding_ct = binding.map(|binding| binding.revoked.clone());
             let request_ct = request_ct.cloned();
             let http_cancel_ct = http_cancel_ct.cloned();
+            let turn_ct = turn_ct.cloned();
             let approval_live = approval_live.clone();
             let cancelled = Arc::new(move || {
                 revoked.load(Ordering::Acquire)
@@ -425,6 +426,9 @@ impl McpBrokerService {
                         .as_ref()
                         .is_some_and(CancellationToken::is_cancelled)
                     || http_cancel_ct
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                    || turn_ct
                         .as_ref()
                         .is_some_and(CancellationToken::is_cancelled)
                     || approval_live.as_ref().is_some_and(|live| !live())
@@ -661,14 +665,36 @@ impl McpBrokerService {
 
         let pre_start = Instant::now();
         let pre_deadline = pre_start + self.config.broker_budget;
-        let prepared = match race_with_cancellation(
+        let prepare = async {
+            let resolved = self
+                .recorder
+                .resolve_turn(explicit_binding.map(|binding| &binding.identity))
+                .await
+                .map_err(|err| Box::new(tool_error_response(self.redact_str(&err.to_string()))))?;
+            let (turn, turn_ct) = resolved.map(|turn| (turn.context, turn.cancel)).unzip();
+            // The outer race covers binding and request cancellation while resolving
+            // the turn. Once resolved, the inner race also watches its child token.
+            let prepared = race_with_cancellation(
+                None,
+                None,
+                None,
+                turn_ct.as_ref(),
+                self.prepare_target_tool_call(
+                    target_name,
+                    arguments.as_ref(),
+                    explicit_binding,
+                    turn,
+                ),
+            )
+            .await??;
+            Ok::<_, Box<CallToolResponse>>((prepared, turn_ct))
+        };
+        let (prepared, turn_ct) = match race_with_cancellation(
             explicit_binding,
             request_ct,
             http_cancel_ct,
-            timeout_at(
-                pre_deadline,
-                self.prepare_target_tool_call(target_name, arguments.as_ref(), explicit_binding),
-            ),
+            None,
+            timeout_at(pre_deadline, prepare),
         )
         .await
         {
@@ -696,8 +722,7 @@ impl McpBrokerService {
             }
             PermissionDecision::Ask => {
                 // Human approval runs outside `broker_budget` and is bounded only
-                // by session revocation, transport/request cancellation, and the
-                // ACP attempt defensive cap.
+                // by turn and transport cancellation and the ACP attempt cap.
                 let prompt = self.gate.prepare_approval(McpApprovalRequest {
                     server_name: prepared.descriptor.server_name.clone(),
                     tool_name: prepared.descriptor.name.clone(),
@@ -706,8 +731,14 @@ impl McpBrokerService {
                     workspace_root: prepared.workspace_root.clone(),
                     turn: prepared.turn.clone(),
                 });
-                match race_with_cancellation(explicit_binding, request_ct, http_cancel_ct, prompt)
-                    .await
+                match race_with_cancellation(
+                    explicit_binding,
+                    request_ct,
+                    http_cancel_ct,
+                    turn_ct.as_ref(),
+                    prompt,
+                )
+                .await
                 {
                     Ok(Ok(outcome)) => Some(outcome),
                     Ok(Err(err)) => {
@@ -723,7 +754,7 @@ impl McpBrokerService {
         // Compute one single absolute execution deadline after approval completes
         // so unrelated concurrent approvals never extend an in-flight upstream call.
         let exec_deadline = Instant::now() + remaining_budget;
-        let post_phase = async move {
+        let post_phase = async {
             let permit = match self
                 .admit_target_tool(
                     &prepared,
@@ -731,20 +762,35 @@ impl McpBrokerService {
                     explicit_binding,
                     request_ct,
                     http_cancel_ct,
+                    turn_ct.as_ref(),
                 )
                 .await
             {
                 Ok(permit) => permit,
                 Err(response) => return Ok(*response),
             };
-            self.invoke_upstream(permit, prepared, arguments, exec_deadline)
-                .await
+            // Admission observes turn cancellation through its transactional
+            // liveness check. Let it finish and close the approval before
+            // racing upstream execution, so a committed grant is audited.
+            match race_with_cancellation(
+                None,
+                None,
+                None,
+                turn_ct.as_ref(),
+                self.invoke_upstream(permit, prepared, arguments, exec_deadline),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(cancelled) => Ok(*cancelled),
+            }
         };
 
         match race_with_cancellation(
             explicit_binding,
             request_ct,
             http_cancel_ct,
+            None,
             timeout_at(exec_deadline, post_phase),
         )
         .await
@@ -1027,6 +1073,7 @@ impl McpBrokerService {
             explicit_binding,
             request_ct,
             http_cancel_ct,
+            None,
             timeout_at(deadline, future),
         )
         .await
@@ -1357,7 +1404,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use crate::broker::ToolEventRecorder;
+        use crate::broker::{ResolvedTurn, ToolEventRecorder};
         use crate::client::{McpToolInvocationResult, McpUpstreamClient};
         use kat0_nexus_core::error::CoreError;
         use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
@@ -1427,9 +1474,14 @@ mod tests {
             fn resolve_turn(
                 &self,
                 _: Option<&McpSessionIdentity>,
-            ) -> BoxFuture<'_, Result<Option<McpTurnContext>, CoreError>> {
+            ) -> BoxFuture<'_, Result<Option<ResolvedTurn>, CoreError>> {
                 let ctx = self.0.clone();
-                Box::pin(async move { Ok(Some(ctx)) })
+                Box::pin(async move {
+                    Ok(Some(ResolvedTurn {
+                        context: ctx,
+                        cancel: CancellationToken::new(),
+                    }))
+                })
             }
             fn record_tool_exchange<'a>(
                 &'a self,
@@ -1511,7 +1563,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use crate::broker::{McpCallGate, ToolEventRecorder};
+        use crate::broker::{McpCallGate, ResolvedTurn, ToolEventRecorder};
         use crate::client::{McpToolInvocationResult, McpUpstreamClient};
         use kat0_nexus_core::error::CoreError;
         use kat0_nexus_core::permissions::{
@@ -1663,8 +1715,13 @@ mod tests {
             fn resolve_turn(
                 &self,
                 _: Option<&McpSessionIdentity>,
-            ) -> BoxFuture<'_, Result<Option<McpTurnContext>, CoreError>> {
-                Box::pin(async move { Ok(self.0.lock().await.clone()) })
+            ) -> BoxFuture<'_, Result<Option<ResolvedTurn>, CoreError>> {
+                Box::pin(async move {
+                    Ok(self.0.lock().await.clone().map(|context| ResolvedTurn {
+                        context,
+                        cancel: CancellationToken::new(),
+                    }))
+                })
             }
             fn record_tool_exchange<'a>(
                 &'a self,
@@ -1989,7 +2046,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::sync::Notify;
 
-        use crate::broker::{McpCallGate, ToolEventRecorder};
+        use crate::broker::{McpCallGate, ResolvedTurn, ToolEventRecorder};
         use crate::client::{McpToolInvocationResult, McpUpstreamClient};
         use kat0_nexus_core::error::CoreError;
         use kat0_nexus_core::permissions::CanonicalWorkspaceRoot;
@@ -2062,9 +2119,14 @@ mod tests {
             fn resolve_turn(
                 &self,
                 _: Option<&McpSessionIdentity>,
-            ) -> BoxFuture<'_, Result<Option<McpTurnContext>, CoreError>> {
+            ) -> BoxFuture<'_, Result<Option<ResolvedTurn>, CoreError>> {
                 let turn = self.0.clone();
-                Box::pin(async move { Ok(Some(turn)) })
+                Box::pin(async move {
+                    Ok(Some(ResolvedTurn {
+                        context: turn,
+                        cancel: CancellationToken::new(),
+                    }))
+                })
             }
             fn record_tool_exchange<'a>(
                 &'a self,

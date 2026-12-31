@@ -96,29 +96,38 @@ async fn start_and_register_native_session(
     reasoning: Option<&str>,
 ) -> Result<NativeSessionHandle, JsonRpcError> {
     let injections = match state.mcp_manager() {
-        Some(mgr) => match mgr
-            .injections_for_session(session_id.clone(), cwd.clone())
-            .await
-        {
-            Ok(scoped) => scoped,
-            Err(err) => {
-                tracing::warn!(
-                    session_id = %session_id,
-                    "failed issuing session MCP credentials: {}", state.redactor.redact(&err.to_string())
-                );
-                let caps = *state.client_capabilities.read().await;
-                let notice = crate::updates::build_ephemeral_notice(
-                    caps,
-                    session_id,
-                    "warning",
-                    "MCP unavailable for this session",
-                    "Session credentials could not be issued. This runtime was started without MCP servers.",
-                    &state.redactor.snapshot(),
-                );
-                let _ = out_tx.send(notice).await;
-                Vec::new()
+        Some(mgr) => {
+            let cancellation = state
+                .sessions
+                .lock()
+                .await
+                .get(session_id)
+                .map(|session| session.cancellation.clone())
+                .ok_or_else(|| JsonRpcError::new(ERR_INVALID_PARAMS, "Unknown sessionId"))?;
+            match mgr
+                .injections_for_session(session_id.clone(), cwd.clone(), &cancellation)
+                .await
+            {
+                Ok(scoped) => scoped,
+                Err(err) => {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        "failed issuing session MCP credentials: {}", state.redactor.redact(&err.to_string())
+                    );
+                    let caps = *state.client_capabilities.read().await;
+                    let notice = crate::updates::build_ephemeral_notice(
+                        caps,
+                        session_id,
+                        "warning",
+                        "MCP unavailable for this session",
+                        "Session credentials could not be issued. This runtime was started without MCP servers.",
+                        &state.redactor.snapshot(),
+                    );
+                    let _ = out_tx.send(notice).await;
+                    Vec::new()
+                }
             }
-        },
+        }
         None => Vec::new(),
     };
     if let Some(mgr) = state.mcp_manager()
