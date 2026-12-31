@@ -142,3 +142,25 @@ No se repitió la prueba manual de la frontera `on-request` de Codex, que
 requiere un cliente ACP interactivo. La revocación entre procesos se cubre con
 las pruebas deterministas de dos conexiones SQLite; ningún runtime real la
 ejercita por sí mismo.
+
+## Etapa 4. Árbol de cancelación, colas por sesión y `SessionRegistry`
+
+Validado el 2026-12-30 con cuentas reales sobre el árbol de `development`
+posterior a `eb298f5` (0.6.0 + E4, metadatos de 0.7.0), con `codex` 0.180.0,
+`agy` 1.6.6 y `claude` 2.1.358, en workspaces temporales y sin modificar
+`~/.claude`, `~/.codex`, `~/.gemini` ni Zed:
+
+- `real_installed_runtimes_discover_models` y
+  `real_claude_initialize_contract`: en verde.
+- `real_codex_antigravity_round_trip` (`codex:gpt-6-luna` →
+  `antigravity:gemini-4-neon` → Codex): en verde. Los tres turnos pasan por la
+  cola de su sesión y por el token de turno de E4 sin regresiones.
+- `real_claude_project_permissions_do_not_bypass_host`: en verde y concluyente
+  (Claude intentó la lectura bloqueada sin revelar el canario).
+- `real_claude_auto_broker_and_sandboxed_bash`: en verde
+  (`nexus_search_tools` por el broker SDK y `Bash` en *sandbox*).
+
+No se repitió la prueba manual de la frontera `on-request` de Codex, que
+requiere un cliente ACP interactivo. La cancelación de turnos y de colas, la
+cota de 512 sesiones y el apagado por EOF se cubren con pruebas deterministas;
+ninguna prueba real cancela un turno en curso.

@@ -4,7 +4,7 @@
 
 A session-centric, multi-provider agent orchestrator written in **Rust** (Edition 2024) for **Zed Editor** and any **ACP (Agent Client Protocol)**-compatible client.
 
-> **Status:** `v0.6.0` release — all four pillars are implemented, verified with `kat0-pipeline` and security/resilience contract tests, and packaged as a single native Rust binary with no Node.js, Python, or Go runtime dependencies in the core. Includes session permission modes and scoped session grants, Antigravity context usage forwarding, capability-gated Fast Mode and Context Window controls, disk-verified `<active_files>` handoff maps, and opt-in cross-session `<workspace_hints>` local workspace memory.
+> **Status:** `v0.7.0` release — all four pillars are implemented, verified with `kat0-pipeline` and security/resilience contract tests, and packaged as a single native Rust binary with no Node.js, Python, or Go runtime dependencies in the core. Includes session permission modes and scoped session grants, Antigravity context usage forwarding, capability-gated Fast Mode and Context Window controls, disk-verified `<active_files>` handoff maps, and opt-in cross-session `<workspace_hints>` local workspace memory.
 
 ## What problem does it solve?
 
@@ -30,6 +30,20 @@ A session-centric, multi-provider agent orchestrator written in **Rust** (Editio
   - Claude Code 2.1.353+ (`claude -p` over stream-JSON, with text and image turns, host-mediated tools, and scoped local MCP)
   - OpenCode (`opencode acp`, planned)
 - **Local MCP support (optional):** Individual local STDIO / loopback (`127.0.0.1`) Streamable HTTP MCP servers or a local centralized MCP broker.
+
+## Upgrading to v0.7.0
+
+This release keeps SQLite schema `v14` and configuration schema versions `1`
+and `2`, with no database migration. It changes how ACP dispatches requests:
+
+- Requests are queued per session. A full queue returns JSON-RPC error
+  `-32000` for that session only, and other sessions keep running.
+- Requests stay ordered within a session, but requests for different sessions
+  and session creation are no longer ordered relative to each other.
+- Each ACP connection allows at most 512 open logical sessions, including
+  subagents. Opening another one returns `-32000`.
+- `session/cancel` and hot workspace revocation also cancel the prompts already
+  queued for the session.
 
 ## Upgrading to v0.6.0
 
@@ -216,7 +230,7 @@ kat0-pipeline export-release --github --force
 kat0-pipeline export-release --github --check
 ```
 
-The [release workflow](.github/workflows/release.yml) (exported from `release.toml` and `workflows/`) publishes when a pushed tag matches the workspace version in `Cargo.toml` (for example, `v0.6.0`). Before pushing the tag, run the workflow manually on the intended release ref. It verifies and packages that ref without publishing and uploads `release-bundle`, containing all four archives, `SHA256SUMS.txt`, and `release-notes.md`. After that run passes, review the bundle and obtain explicit approval before creating and pushing the matching tag from the same commit. Keep `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md` (under a version heading such as `## [0.6.0] - YYYY-MM-DD`), `registry/kat0-nexus/agent.json`, `registry/registry.json`, and the tag in sync. The workflow runs verification before building locked binaries for Linux and macOS (x86-64 and ARM64). Every archive includes the binary, `LICENSE`, and `README.md`. Download the archives and `SHA256SUMS.txt` from the same release and run `sha256sum -c SHA256SUMS.txt --ignore-missing` to verify the archives you downloaded.
+The [release workflow](.github/workflows/release.yml) (exported from `release.toml` and `workflows/`) publishes when a pushed tag matches the workspace version in `Cargo.toml` (for example, `v0.7.0`). Before pushing the tag, run the workflow manually on the intended release ref. It verifies and packages that ref without publishing and uploads `release-bundle`, containing all four archives, `SHA256SUMS.txt`, and `release-notes.md`. After that run passes, review the bundle and obtain explicit approval before creating and pushing the matching tag from the same commit. Keep `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md` (under a version heading such as `## [0.7.0] - YYYY-MM-DD`), `registry/kat0-nexus/agent.json`, `registry/registry.json`, and the tag in sync. The workflow runs verification before building locked binaries for Linux and macOS (x86-64 and ARM64). Every archive includes the binary, `LICENSE`, and `README.md`. Download the archives and `SHA256SUMS.txt` from the same release and run `sha256sum -c SHA256SUMS.txt --ignore-missing` to verify the archives you downloaded.
 
 Tests against real runtimes require installed and authenticated `codex`, `agy`, or `claude` binaries, may consume account quota, and are marked `#[ignore]`. See [real-runtime validation](docs/real-runtime-validation.md) (in Spanish) for the commands and safety precautions.
 
